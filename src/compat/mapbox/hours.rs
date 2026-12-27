@@ -1,0 +1,80 @@
+use serde::Serialize;
+
+use crate::compat::hours::{Clock, Week, Weekday};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct OpenHours {
+    periods: Vec<Period>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Period {
+    open: Moment,
+    close: Moment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Moment {
+    day: u8,
+    time: String,
+}
+
+impl Moment {
+    fn at(day: Weekday, minutes: u16) -> Self {
+        let clock = Clock::at(day, minutes);
+        Self {
+            day: clock.sunday_number,
+            time: format!("{:02}{:02}", clock.hour, clock.minute),
+        }
+    }
+}
+
+impl OpenHours {
+    pub(super) fn parse(value: &str) -> Option<Self> {
+        let week = Week::parse(value)?;
+        let mut days = week.days().collect::<Vec<_>>();
+        days.sort_by_key(|(day, _)| day.sunday_number());
+        let periods = days
+            .into_iter()
+            .flat_map(|(day, spans)| {
+                spans.iter().map(move |span| Period {
+                    open: Moment::at(day, span.open()),
+                    close: Moment::at(day, span.close()),
+                })
+            })
+            .collect();
+        Some(Self { periods })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn weekly_rules_are_periods_from_sunday() {
+        let hours = OpenHours::parse("Mo-Fr 08:00-18:00; Sa 09:00-13:00,14:00-02:00; Su off")
+            .expect("plain rules");
+        let periods = serde_json::to_value(hours).expect("json")["periods"].clone();
+        assert_eq!(periods.as_array().map(Vec::len), Some(7));
+        assert_eq!(
+            periods[0],
+            json!({"open": {"day": 1, "time": "0800"}, "close": {"day": 1, "time": "1800"}})
+        );
+        assert_eq!(
+            periods[6],
+            json!({"open": {"day": 6, "time": "1400"}, "close": {"day": 0, "time": "0200"}})
+        );
+        let late = OpenHours::parse("Fr-Mo 10:00-24:00; Su off").expect("plain rules");
+        assert_eq!(
+            serde_json::to_value(late).expect("json")["periods"][0],
+            json!({"open": {"day": 1, "time": "1000"}, "close": {"day": 2, "time": "0000"}})
+        );
+        assert_eq!(
+            OpenHours::parse("24/7").map(|hours| hours.periods.len()),
+            Some(7)
+        );
+    }
+}

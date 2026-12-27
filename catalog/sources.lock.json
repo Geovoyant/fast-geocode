@@ -1,0 +1,54 @@
+{
+  "geofabrik": {
+    "index": "https://download.geofabrik.de/index-v1-nogeom.json",
+    "index_sha256": "4b511f02f869a1a5ecfd7d4455e1f2285a93beb4bb9bad6bc343acb4d103668f",
+    "planet": "https://planet.openstreetmap.org/pbf/planet-latest.osm.pbf",
+    "fetched": "2026-11-20T19:09:18Z",
+    "snapshot": "upstream/geofabrik.json",
+    "sha256": "129f897568abe30ca2eb63c917525c8ec1b05fba233d5923c0619edb6d0d6322"
+  },
+  "geofabrik-outlines": {
+    "index": "https://download.geofabrik.de/index-v1.json",
+    "index_sha256": "790338ad234c488aa48051af60384f90804e94bb73df58475d06c98ad7b0ffb7",
+    "fetched": "2026-12-08T15:28:00Z",
+    "snapshot": "upstream/geofabrik-outlines.json",
+    "sha256": "c120678d87b94fa320933a90d845e27bcf5b8d8994ba2e7d0867b55a9d711aa3"
+  },
+  "id-tagging-schema": {
+    "package": "https://registry.npmjs.org/@openstreetmap/id-tagging-schema/latest",
+    "version": "7.3.0",
+    "fetched": "2026-11-05T22:24:49Z",
+    "snapshot": "upstream/id-tagging-schema.json",
+    "sha256": "7751b614bc717108e28ca61abf7336d61617eb041ed72921994021576e426bd6"
+  },
+  "id-tagging-schema-words": {
+    "version": "7.3.0",
+    "fetched": "2026-11-14T05:20:54Z",
+    "snapshot": "upstream/id-tagging-schema-words.json",
+    "sha256": "13743de8709fe65032c097064cd1146e341e46ece3f82632f5cc4c5a3605bcc7"
+  },
+  "openaddresses": {
+    "api": "https://batch.openaddresses.io/api/data",
+    "fetched": "2026-10-16T20:55:21Z",
+    "snapshot": "upstream/openaddresses.json",
+    "sha256": "3347508d8847c7c3a751e2352fe36dc3f7583f0696114ca78fd607724fa6263e"
+  },
+  "organicmaps": {
+    "repository": "https://github.com/organicmaps/organicmaps",
+    "commit": "9897ffaf05436322e61eb966e5e335feeafe0600",
+    "file": "data/categories.txt",
+    "licence": "Apache-2.0",
+    "fetched": "2026-11-14T05:19:59Z",
+    "snapshot": "upstream/organicmaps.json",
+    "sha256": "45580f882e855f2a454e7b6418f74d1afb0083957d0941f1081f9f84f8162fa2"
+  },
+  "overture": {
+    "release": "2026-09-23.1",
+    "bucket": "s3://overturemaps-us-west-2/release/2026-09-23.1/",
+    "boundaries": "https://download.geofabrik.de/index-v1.json",
+    "boundaries_sha256": "9b1d170b09eee255c0e56925788eb367646397c1ba1882f36b4c5c79133691fc",
+    "fetched": "2026-10-16T21:24:29Z",
+    "snapshot": "upstream/overture.json",
+    "sha256": "92a058c354983743ba47bc6d4ffb9a3fa9d06b4cf35155412e1abc23acbd9f3f"
+  }
+}

@@ -1,0 +1,3703 @@
+# Decisions
+
+Why parts of og are built the way they are, and what was tried before.
+Each entry names the code it governs, says what og does, lists what was rejected and why, and keeps the evidence that decided it.
+Change or delete an entry in the same pull request that changes its code.
+
+## Search invariants
+
+### Equivalent spelling variants share a listing attempt
+
+Where. `listing_attempts` in `src/search/listing.rs`.
+
+A small area can be written with or without its field marker.
+Both readings may ask for exactly the same stored streets and number.
+Counting the spelling variants before skipping duplicates could exhaust the four attempts before the parent lot was tried.
+For Sōja the query without a prefecture fell back to the city centre while a fielded request found number 923.
+Addresses and parcels now count distinct street and number lookups in the original order, preserving the same work limit.
+
+### A longer town name and a different street type leave both parts uncertain
+
+Where. `src/search/names.rs`.
+
+A longer place name can explain a shortened town when the street itself agrees.
+A different street type removes that corroboration.
+For a recognized street and locality with no placed match, the requested locality leads as a marked alternative.
+Pairing Lambton Drive with Bishop Auckland displaced Auckland for a query about Lambton Quay.
+Synthetic towns check both street types, the longer town and the short town with and without punctuation.
+
+### A fallback house can leave several towns with the same name
+
+Where. `stated_after` in `src/search/answer.rs`.
+
+When the house, street and town agree but the region differs, the house stays first and marked.
+Street alternatives in other namesake towns can have identical labels even though the towns are different.
+A matching street without the requested house represents its locality once, unless a better answer already represents it.
+Comparing rendered labels would discard distinct towns and retaining the streets would repeat the same suggestion.
+The permutation test changes which town has the house and which has just the street, then checks every small page size.
+A stated place or namesake town added this way obeys the bounding box, the layer and the countries of the request, as every other answer does.
+
+### A small page is a prefix of the default address search
+
+Where. `TextSearcher::search_at` in `src/search/mod.rs`.
+
+A caller asking for fewer than ten answers receives the requested prefix after the ordinary search has ranked, marked and deduplicated the candidates.
+Taking one extra candidate before applying the minimum window gave ten candidates at limits one through nine but eleven at limit ten.
+That difference selected Nantes instead of Toulouse on the same street and changed the street in Belém.
+Changing only the HTTP route would leave the library and its other callers ranking different sets.
+The same-name postcode fixture checks the returned prefix and the planet properties compare the first record, fallback mark and accuracy at several limits.
+
+### Street words and unit fields need independent evidence
+
+Where. `readings.rs`, `plan.rs`, `judging.rs`, `names.rs` and `structured_search.rs` under `src/search`.
+
+A street type followed by an abbreviated title can introduce a street name if the dictionary holds the full name.
+Expanding every occurrence of St as street lost the stated town in a Paris address.
+An attached direction after a street type stays with the street, while a field break preserves a separate place.
+A numbered street with a consistent town reading takes precedence over a reading that consumes the whole numbered street as a unit.
+Discarding all readings with an unusual unit split would sometimes leave no interpretation.
+A unit or street type alone also cannot supply a place name in front of a town and region.
+In the Litchfield query the house number and Drive matched an unrelated address after the parser treated the street name as an unmatched unit.
+The house needs street evidence beyond that type when its unit is unmatched.
+Where the only context is postal, the structured index can supply the location from its existing postcode keys.
+Searching the street alone had lost the correct number among same-named streets.
+
+### A named place keeps its geographic meaning
+
+Where. `placement.rs` and `place_search.rs` under `src/search`.
+
+Splitting a written multiword region must preserve the already resolved region.
+A region is evidence of its own identity even if it has no parent at the same level.
+On place search a bare name with no recorded prominence can also name a business exactly.
+Bypassing the area lookup for all bare names lost the ranked region and the two Columbus towns in the router tests.
+Those tests and the shared-name business property exercise both sides of the decision.
+
+### A listed block belongs to the address
+
+Where. `number_reading.rs` and `text_search.rs` under `src/search`.
+
+When a numbered block matches a stored street, the address reading can recover the number and distinguish the block from the locality that precedes it.
+Treating the block as another town removed the Kawasaki address from the search area.
+Listing the parent before the written small area selected its neighbour even when a closer house was available in the requested subdivision.
+The small-area property checks several nearby numbers with and without a prefecture.
+
+### Repeated candidates share lookup work within a query
+
+Where. `names.rs`, `answer.rs`, `placement.rs` and `rank_window.rs` under `src/search`, and `src/pack/places.rs`.
+
+A name part retains the area layers and name decisions for the duration of one query.
+A row can stand for a street and for an estimate, so the cache key includes the layer.
+Caching by row alone changed the estimate's name fit.
+Place lookup reads the row key during binary search, and identity can establish membership without testing every extent.
+House number matching considers ordinary and abbreviated matches ahead of units in a single traversal.
+Repeating parent and name reads for every candidate made common names costly.
+The cost tests grow the set of namesakes and check that repeated placements do not need repeated reads.
+
+## Parsing queries
+
+### A bare pair of whole numbers is not a position
+
+Where. `decimal` in `src/compat/position.rs`.
+
+A decimal query needs a decimal point in both numbers to count as a latitude and longitude.
+A bare whole number pair is a house number or a postcode more often than a degree.
+
+Rejected.
+
+- **Accept any two numbers in range as a position.** Whole numbers are far more often a house number or a postcode than a degree.
+
+### A district that is also a city is written as a locality in training rows
+
+Where. `context` in `src/builder/training.rs`.
+
+A district between a record's locality and region goes on the region side only when its name names no locality.
+Gütersloh is a city as well as its Kreis, and a query naming it means the city.
+A district with no locality below it is the locality an address names, as with a kreisfreie Stadt.
+A city that is a region of its own, such as Berlin or Hamburg, is the locality of the records in it that lie in no other.
+
+Rejected.
+
+- **Always write a district on the region side.** A name like Gütersloh would be labelled as a region when queries mean the city.
+
+Evidence.
+
+Gütersloh, Berlin, Hamburg, kreisfreie Stadt.
+The same rule is applied in the PlaceLayer::Region and PlaceLayer::District branches.
+
+### A query is decoded only under its candidate countries, never against a global reading
+
+Where. `countries` and `best` in `src/parse/lattice/decode.rs`.
+
+When dictionary hits and postcode matches point to a country, the lattice is read with that country's evidence and transitions only.
+The global fallback is used alone when the query points to no country.
+Each labelling is kept once, under the country that scores it best.
+Postcode shape alone does not pick the country, since five digits such as 72100 are valid in DE, FR, US, IT and ES.
+
+Rejected.
+
+- **Also score against a global reading.** A global reading leaves the country's evidence out.
+
+Evidence.
+
+72100 matches DE, FR, US, IT and ES but not CA.
+
+### A written number sign makes the number a flat or suite, never the house
+
+Where. `after_number_sign` and `is_number_in_parts` in `src/parse/lattice.rs`.
+
+A number written after "#" and after some other word ("District Ave #300") numbers a flat or suite, never the house, even though the search key drops the sign and leaves a bare number.
+Numbers written in parts ("993.5", "1384 1/2") are one house number, joined by dot or slash.
+Commas are a feature of the parse, never its rule.
+
+Rejected.
+
+- **Rely on the search key alone to read a number.** It drops the # sign so a suite number would look like a house number.
+
+### Admin aliases and numbered forms are only trusted where they are unambiguous
+
+Where. `finish`, `MIN_NUMBERED_NAMES` and `admin_types` in `src/parse/lattice/dictionary.rs`.
+
+An alias of admin areas without their type word joins the names of one field, unless it is already the name of an area of another field or names areas of two ('京都' of '京都府' and '京都市' is neither).
+Levels of one field count as one label, so 'ōta' of the ward 'ōta ku' and of the city 'ōta shi' is a locality either way, and the rest of the address tells the places apart.
+Names that only records state ('addr:city=東京') are no areas and are often the very area the alias names.
+A numbered form shared by at least 5 area names (MIN_NUMBERED_NAMES) is a kind of area ('#丁目'), not one name with a numeral in it ('四日市市'), so '5丁目' is still a place of a kind when the Pack lacks it by number.
+A name that also names a neighbourhood or block is dropped from the place lists, because the Pack holds every country, region, district and city but neighbourhoods and blocks only here and there ('中島町' of one city, '5丁目' of hundreds), so the address check cannot hold such a name to the rest of an address.
+A libpostal qualifier of an unspaced script or Hangul attaches after the name.
+Any other is a word after the name and never before it, because a word before a name cannot be told from the end of the field before it ('2 chome taitoku' is no 'taitoku' chome).
+
+Rejected.
+
+- **Treat a word before a name as its type.** It cannot be told from the end of the previous field, so 'chome' in '2 chome taitoku' would wrongly type 'taitoku'.
+- **Check addresses against names that also name neighbourhoods or blocks.** The Pack does not hold those levels completely, so the check would wrongly reject real addresses.
+
+Evidence.
+
+Examples from the comments are 京都 (京都府 and 京都市), ōta (ward ōta ku and city ōta shi), 中島町 of one city versus 5丁目 of hundreds, and 2 chome taitoku.
+
+### Glued street types need a stem of three letters
+
+Where. `MIN_GLUED_STEM_CHARS`, `Abbreviations::split_glued` and `Abbreviations::unglued` in `src/parse/lattice/abbreviations.rs`.
+
+Abbreviations are read both ways, so a query's str also looks up straße and training writes straße as str some of the time.
+In languages that glue the street type onto the name, a glued type is read off a word only when the stem keeps at least 3 characters, so hauptstr counts and estr does not.
+Phrases of several words are left out because they are written as words of their own.
+No code names a language, so every list is read the same way.
+
+Rejected.
+
+- **Read a glued type off any word ending in a variant.** A short stem like estr would be taken for a street type.
+
+Evidence.
+
+hauptstr versus estr.
+
+### Hand transliteration tables for kana, Cyrillic and Greek
+
+Where. `to_latin` in `src/util/transliterate.rs`.
+
+Latin forms of names in kana, Cyrillic and Greek come from small hand tables read sound by sound.
+Kana use Hepburn with long vowels written short as signs and maps write them (とうきょう is tokyo).
+Han characters have no one reading, so a name holding any is left alone, as is a name of any script without a table.
+The result is folded to ASCII like every other Latin name.
+
+Rejected.
+
+- **CLDR script-to-Latin transforms.** They write scholarly forms nobody types (selkovo for щёлково, athḗna, toukyou), read Japanese kanji as Mandarin, and have no Thai or any-script form.
+
+Evidence.
+
+selkovo for щёлково, athḗna, toukyou, and kanji read as Mandarin.
+
+### Lattice parser reads the span as written before other spellings and limits fuzzy matching
+
+Where. `Dictionaries::lookup`, `MIN_FUZZY_CHARS`, `MIN_FUZZY_POI_CHARS`, `SpanKey::dfa` and `is_unspaced` in `src/parse/lattice.rs`.
+
+A span is looked up as written first, and another spelling of it (the name without its type word, an abbreviation in full) is read only when the span names nothing, so "verwaltungsgemeinschaft stockach" is the district it names, not the city "stockach".
+Fuzzy lookup is skipped for spans under 4 characters because one edit turns most two- and three-letter words into many others, and for a one-token POI span under 6 characters because POI names are many and a short word is one edit from many venues.
+A span with a digit is never corrected, a span of all known words is no typo, and scripts written without spaces are never fuzzy because every character is a word so one edit names another place rather than a typo of this one.
+Fuzzy names must start with the key's first character, which typing errors seldom change.
+Scripts without spaces are split to one unit per character so "東京都千代田区" reads the same with spaces between its names, without them, or with a space after every character, and unit detection uses Unicode Script_Extensions so the prolonged sound mark "ー" and iteration mark "々" count while a digit does not.
+
+Rejected.
+
+- **Try all spellings of a span with equal priority.** "verwaltungsgemeinschaft stockach" would resolve to the city "stockach" instead of the district.
+- **Fuzzy lookup on short spans, POIs of one short word, or unspaced scripts.** One edit reaches many other names or places.
+
+### Parser training uses an 85,000-row basis and one epoch
+
+Where. `ROWS_PER_COUNTRY` and `EPOCHS` in `src/builder/training.rs`.
+
+The basis scales the sampling quotas for each record type in a country. Smaller samples use the rows available. The Pack trains once and embeds the resulting weights.
+
+On the saved planet sample, the 85,000 basis with the smaller typed-query mix presented 11,077,457 rows. With the French suffix retry, the one-epoch experiment scored 92,396 first results within 100 m out of 96,000 and trained in 16m 38s. The 200,000-basis, five-epoch reference scored 92,405 with the same retry and trained in 55m 58s. This experiment varied the recipe using the same saved geographic data.
+
+### Rows with no country are skipped when the Pack has countries
+
+Where. `train` in `src/builder/training.rs`.
+
+Records that lie in no country stand for a country only in a Pack that has none, such as a city extract cut inside its country's boundary.
+In a Pack that has countries they are only the strip an extract takes past a border, so their drawn rows are skipped.
+
+Rejected.
+
+- **Train on the no-country records beside the country ones.** They would take a whole country's share of rows, though they are only a border strip.
+
+Evidence.
+
+The skip is the in_countries check, which continues past the None country.
+
+### Every Pack trains on the typed queries of its own countries
+
+Where. `rows` and `Corpus` in `src/builder/training/typed.rs`, `train` in `src/builder/training.rs`, the release asset `typed-queries-2026-11.tsv.zst`.
+
+Besides the rows the writer renders from the Pack's records, every build trains on queries written the way people type them, with the label of each word.
+A line is taken when it was written in one of the countries the Pack's sample draws from, matched by the country's code or by the name of its country record.
+A planet Pack takes every line, and a city Pack the lines of its country.
+A Pack with no country records, such as a city cut inside its country's boundary, takes the countries that at least a tenth of its rendered rows are read in, as their addresses state them.
+A stable hash gives a whole query five or six presentations and a cut autocomplete query two or three. This retains the source examples and puts typed queries at about a third of the planet training rows.
+A word the labels tie to nothing may take any label but postcode, a filler word beside a number may be a name of nothing, a house number or a unit, and a word of the near list may be a name of nothing, a unit or a street.
+A row whose own country is among a query's candidate countries is read right only in that country.
+The file is a release asset of this repository, pinned by its size and SHA-256.
+A build downloads it into `<PACK>/typed-queries` before its first step, so a failed download stops the build before any work, and later builds read that copy.
+The build trains from the bytes it checked against the pin, never from a second read of the file.
+The release lists every source data set with its line count and licence.
+Tests train on a checked-in sample of every US line and 256 lines of each other country, which the crate does not ship.
+The build writes the version, checksum, source data sets, line counts and available licence metadata into the Pack section `parse/typed_queries` and into the build report.
+The lines come only from records outside the sealed and dev test folds of the parser evaluation, so those folds stay a fair test of every Pack.
+
+Rejected.
+
+- **Align the raw queries in every build.** The labels come from tying each query word to a field of the record it was written from, which reads the planet Pack and the record fields that a regional build has not got. The parts an unspaced word is cut into also depend on the Pack's dictionaries, so a regional Pack would label the same query another way. The labelled file is made once and read the same way by every build.
+- **Compile the file into the crate.** At 6.1 MB it took the 1.1.0 crate past the 10 MiB crates.io upload limit, and every library user downloaded and compiled training data only a build reads.
+- **Train on the rendered rows alone.** On the dev fold that gained A1 +1.7, A2 +4.2, A3 +1.6 and A4 +3.3 word accuracy over the weights trained before, against +6.5, +5.0, +6.5 and +8.8 with the typed queries.
+- **Typed rows once each beside 200,000 rendered rows a country.** Three times over at that size they scored A1 +5.6 and A4 +7.6 on the dev fold against +6.2 and +10.0 at a fifth of the size, because 16.6 million rendered rows drown 1.8 million typed ones.
+
+Evidence.
+
+Dev fold of the parser evaluation, word accuracy, planet Pack built from `planet-261026` with OpenAddresses, against the weights it shipped with.
+Weights trained by `train` on that Pack's sample are byte for byte the weights of the evaluation's own training run, A1 93.35 (+6.53), A2 95.21 (+4.98), A3 90.89 (+6.53), A4 87.65 (+8.82).
+Regional Packs built with this code, scored on the dev fold of their countries against the planet Pack with the same weights.
+Japan, `japan-261120` with the OpenAddresses Japan data sets, A1 +9.2, A2 +1.3, A3 +3.3, A4 +6.5.
+Monaco with OpenAddresses, A1 +0.0, A2 +0.0, A3 +3.8, A4 +6.5.
+The Monaco cut without OpenAddresses trained with 301 rendered rows and 25,668 typed rows. Its scores against the planet Pack changed by −6.4, +0.0, −0.8 and −1.9. With the same cut and F8 weights the changes were −9.5, −9.9, −3.3 and −7.2.
+Estonia, Latvia and Luxembourg in one Pack without OpenAddresses, A1 +1.5, A2 +0.8, A3 +1.4, A4 +2.0 over the three and Lithuania.
+
+### Golden queries gate every trained parser and hard queries fix its misreadings
+
+Where. `Readings`, `HARD_SHARE_PER_MILLE` and `applies` in `src/builder/training/readings.rs`, `train_with` in `src/builder/training.rs`, `src/parse/lattice/data/golden_readings.tsv` and `src/parse/lattice/data/hard_readings.tsv`.
+
+The weights are learned again from each Pack's own records, so a reading fixed in one Pack can flip in the next.
+Two checked-in files keep a fixed reading fixed, and both give each query its country, the label of each word and the issue or commit it came from.
+After training, the build reads every golden query with the new weights, and if one best reading has other labels or another country the build fails and names it.
+Every build trains on the hard queries beside the rendered and typed rows, and never holds one out, so a reading the parser got wrong is learned again at every training.
+The hard queries a Pack holds share one per mille of its other training rows between them, and each is trained at least once.
+A share keeps their weight the same against the rest of a training at any Pack size, where a fixed count of copies would swamp a small Pack and vanish in the planet one.
+One per mille is about 11,000 rows on the planet Pack's 11 million, over a thousand copies of each of the 7 hard queries, and 2 rows on a test Pack of 2,000, so it is felt in a large training and barely moves a small one.
+The share is not yet measured, since no Pack has been built with it, and is to be confirmed at the next real Pack training.
+A parser bug is fixed by adding its query to the hard queries, and the golden queries guard it once a training reads it right.
+A line counts in a Pack that holds its country, if it states one, and names every street, locality, region and country it labels, because a Pack without those names cannot read the query right.
+Hard rows do not count toward the 1,000 rows a Pack needs before it trains.
+
+Rejected.
+
+- **A fixed number of copies of each hard query.** The same count weighs differently in every Pack, so 32 copies of 7 queries are a tenth of a 2,000-row test Pack and lost among the planet Pack's 11 million rows.
+- **Edit a trained weight by hand.** The next training overwrites it, and nothing shows the edit is still needed.
+- **A postcode shape feature for each country.** The parser already has one, the `postcode_country` feature from `postcodes.tsv`, and "6049 EA" matches only NL there.
+- **Check every golden line in every Pack.** A Pack of one state or city cannot read a query naming places it lacks, so its build would fail for no fault of the weights.
+
+Evidence.
+
+On the planet Pack `planet-37044d9f`, all 15 golden queries read right and all 7 hard queries read wrong.
+"Hoofdstraat 37, 6049 EA Herten" reads as DE with "ea" as a word of nothing, and with ", Netherlands" it reads as NL.
+"Peterborough ON" reads right on the US and Canada Pack `us-ca-d58fece3` and wrong on the planet Pack, so the same code learns different readings from different records.
+
+### Street type abbreviations expand but St before a number or at the start is left as Saint
+
+Where. `expand_address_abbreviations` in `src/util/street_words.rs`.
+
+Indexed text and queries expand street type abbreviations and directions that follow a street type alike, so either spelling finds the other ("king st w" becomes "king street west").
+An initial or post-number "st" is left alone because there it is usually Saint ("St Clair Avenue", "12 St George Street").
+An English ordinal written out before a street type becomes its number ("fifth avenue" is "5th avenue", "twenty first street" is "21st street") but "first baptist church" keeps its word.
+The ordinal check runs after expansion so "fifth ave" finds its type too.
+
+Rejected.
+
+- **Always expand st to street.** At the start or after a number it is usually Saint.
+- **Convert every written ordinal to digits.** "first baptist church" would lose its word.
+
+### Training shard count is fixed at 4, not taken from the cores
+
+Where. `read_candidates`, `TRAIN_SHARDS` and `MIN_TRAIN_ROWS` in `src/builder/training.rs`.
+
+The Pack reader decodes the next small batch while the renderer works on the current batch, so one handoff covers several records.
+The renderer consumes records in candidate order so the random stream and previously seen names stay the same.
+Query phrases and house number markers are grouped by script once, keeping their original order so the same random choice selects the same text.
+Training runs four shards in parallel and averages their weights after the single epoch.
+More shards leave fewer rows for each model to learn from before averaging.
+The count is fixed instead of read from the core count so a build trains the same weights on every machine.
+A shared training ceiling leaves a fifth of the build budget above the fixed 512 MiB process reserve, capped at 8 GiB, outside resident lattice caches.
+Small builds already have the fixed reserve for untracked work, and Delaware at 256 MiB kept 238,866,253 lattice bytes resident without spilling.
+The caches reserve the known number of row slots for each shard and account for fuzzy corrections and free labels before admitting another row.
+A shard that crosses the ceiling goes to the existing indexed scratch file and replays the same shuffle.
+The historical planet training peak was 43,620 MiB RSS against 37,807 MiB tracked.
+At its 40,000 MiB budget the ceiling leaves about 7,898 MiB for that difference and transient work.
+A Pack that renders fewer than 1,000 rows skips training and parses with the built-in hand-set weights, because too few rows teach a model less than those weights already know.
+
+Rejected.
+
+- **Shard count equal to the number of cores.** The weights would differ from machine to machine, and more shards converge slower.
+- **Train on any Pack however small.** Under 1,000 rows the trained model knows less than the hand-set built-in weights.
+
+Evidence.
+
+TRAIN_SHARDS is 4 and MIN_TRAIN_ROWS is 1,000.
+
+### The postcode regex set gets an 8 MiB lazy DFA cache
+
+Where. `DFA_CACHE_BYTES` in `src/parse/lattice/postcode.rs`.
+
+The postcode patterns compile into one regex set whose lazy DFA cache may grow to 8 MiB a thread.
+The regex crate builds a lazy DFA only when its cache can hold the minimum the reverse NFA asks for, and the Unicode classes of every pattern make that minimum 2.9 MB.
+The cache grows only as far as it is used, so the higher limit costs nothing on a thread that needs less.
+
+Rejected.
+
+- **The default 2 MiB limit.** It is below what the set needs, so no lazy DFA is built and every span runs on the PikeVM, on every query with a digit.
+
+Evidence.
+
+The set needs 2.9 MB of cache before a lazy DFA is built.
+Without it the PikeVM is about 70 times slower.
+
+### The parser reports nesting and never drops a reading for it
+
+Where. `LatticeTagger::place_nesting`, `LatticeTagger::is_well_formed` and `LatticeTagger::band` in `src/parse/lattice.rs`.
+
+A reading whose places do not nest is kept as written and marked apart, and search judges each answer against its places.
+Only readings with two regions, two postcodes or two countries, or a house number with no numeral, are dropped.
+When a reading of the n-best is not well formed or is apart, the parser decodes a wider set of readings and keeps every well-formed one.
+The readings then come in two bands, each in score order, and the list is cut to the n-best after banding.
+The second band holds the apart readings whose towns are not verified, where a town segment has no id or two town segments do not nest.
+So the written reading of a wrong-state query keeps its place by score, and a reading that splits a street into towns never displaces one whose places nest ("21 Otter Cove, Georgina, Ontario").
+A place written twice with one id nests with itself, so a city-state written as town and region is one place.
+No score changes.
+
+Evidence.
+
+On 160 wrong-state queries the old replacement left the written reading out of the n-best 65 times, and the top reading was exact on 85.
+With the bands the written reading is missing on 3 and the top reading is exact on 147, with no town read as street (34 before).
+Controls stay at 147 of 160 exact, messy addresses at 285 of 300, and full addresses rise from 278 to 280.
+Without the bands, keeping apart readings in plain score order lowered the controls to 145 and lost register rows such as "9309 171st St East, Puyallup", where "east" and "puyallup" were read as two towns.
+
+### A query ending in a country is also read without it
+
+Where. `LatticeTagger::parse_explained` and `LatticeTagger::trailing_country` in `src/parse/lattice.rs`.
+
+A query that ends in a country the Pack knows by that name or code ("… K9H 2H7 CA", "… United States") is also read as the words before it, with the country labelled after them.
+The best readings of both are kept, so the words before the country keep the labels they have without it.
+
+Rejected.
+
+- **Read the country only as one more word of the query.** The model scores a country's code where it was trained to see it, so a code it rarely saw last can wreck the reading of every word before it.
+
+Evidence.
+
+"Peterborough ON" was read as a street and a locality.
+
+## Search
+
+### A flat or unit scores nothing and only breaks ties
+
+Where. `TextSearcher::house_number_query` in `src/search/queries.rs`, `QueryPlan::from_tagged` in `src/search/plan.rs` and `TieBreak` in `src/search/rank_window.rs`.
+
+A named unit finds its flat as written ("29/181") and scores what the house number does, never more.
+As a plan field it scores nothing and chooses among the addresses of one street in the tie-break.
+The unit is the one the plan read, never a word of the house number ("7 Vialou Street" is no unit 7).
+
+Rejected.
+
+- **Score the unit as ordinary query words.** A flat's number is rarer than the house's, so its own score would rank a street with many flats above the street the query names.
+  "Unit 2, 1 Balfour Street" was answered on a Balfour Road with a 2/1.
+
+### A Japanese address line and a free text address share the block listing
+
+Where. `search_variants` in `src/search/text_search.rs` and `japanese_listing` in `src/search/japanese.rs`.
+
+The listing applies the resolved city before collecting a limited window of addresses.
+A listing from all cities can fill that window with a common block name in other towns.
+A guessed number waits for the remaining readings to look for the written number.
+A numbered neighbourhood can be stored with numerals different from the ones typed.
+A place lookup checks the same numeral forms as the street listing and keeps the whole neighbourhood after a municipality boundary even when its name contains another place marker.
+In the 540 address replay on the planet Pack, 244 fielded answers lay within 100 metres of the supplied point, up from 194 on the original build.
+
+### A geocoded row refuses what search merely ranks down
+
+Where. `TextSearcher::geocode_address` in `src/search/fields.rs`.
+
+Geocoding a structured row is stricter than search.
+A hit outside the row's stated postcode is no answer, where in search it only ranks down.
+A street standing in for a missing number must have a given postcode confirmed by postcode data, not merely uncontradicted.
+A stated area must be confirmed and a name the Pack has never heard of neither confirms nor rejects.
+A row is judged by the same placement verdict as a query.
+It keeps only answers inside every stated place, or inside the stated town but outside its detail, and the stated places standing in when nothing else is kept.
+A district written where the town goes holds a house in any town of that district, for a row as for a query, since register rows often write the county or municipal district in the town field.
+A parse with no house number ("997" read as a unit) is not given as an exact house, because search would answer it with the street group's first address, a house the query never named.
+A weaker parse that reads the number as a unit or a word is refused for the same reason.
+
+Rejected.
+
+- **Accept the street stand-in as search does.** The query fell through to parses that matched another street, "10 Eruera Street" to "10 Kevin Street".
+
+### Another form of the written address is a reading, never a second search
+
+Where. `form_texts` and `TextSearcher::read_forms` in `src/search/readings.rs`.
+
+Other forms of the written address are read as more readings of the same request and searched in the same pool.
+They are a French number suffix joined to its number ("6 quater" as "6quater"), a number written in another form, the stored forms of a row's number, an ordinal before a street type written as its number with the type in full and abbreviated, and the streets of the town that an abbreviated street begins.
+They run only when no answer in the pool already reads the number and the street with no stated place unmatched, and no namesake outside the stated places was found, since a wrong-state query would otherwise run them on every namesake.
+A form's answer joins the pool only when it confirms the written address, and a number form that two different addresses confirm adds nothing.
+When the query has no focus and an answer missed its postcode, the stated postcode's own point is the focus of the forms.
+A neighbourhood written with its town is judged by the placement verdict and needs no form.
+
+Rejected.
+
+- **Run the whole search again for each form.** Each run had its own budget, so a numeric street form cost 240 to 840 ms and the neighbourhood retry ran on 73 of 160 wrong-state queries.
+
+### A street standing in for a number is placed on its line, not its centroid
+
+Where. `TextSearcher::place_on_street_line` and `TextSearcher::place_between_neighbours` in `src/search/estimate.rs`.
+
+A street answering for a missing house number is moved to the point halfway along its line by distance.
+The centroid is a fine label anchor but can sit off the street.
+A point along the line is on the street by construction.
+Halfway is measured by distance, not vertex count, so a densely drawn bend does not pull it in.
+A number with no record or range is placed between stated neighbours of its own parity, since odd and even numbers face each other on most streets.
+Both neighbours and the point between them must lie on a street of that name, so two streets sharing a name in one locality ("Victoria Street") never pair.
+The postcode the query names wins, then the closest numbers.
+
+Rejected.
+
+- **Use the street's centroid.** The centroid of an L-shaped or crescent road falls in the space the bend encloses, and on a long road it can be a kilometre from the pavement.
+
+### Areas may stand in for some required words, never all
+
+Where. `TextSearcher::subject_clauses` and `TextSearcher::build_query` in `src/search/queries.rs`.
+
+Words of an area the query states are searched there already, so the subject does not let that area absorb its own copy of a word.
+Areas may answer for some required subject words but never all of them.
+A word that only describes a street ("road") names nothing and cannot meet the required floor.
+Region, country and postcode parts only rank and never filter, because few records state the "ON" a query may write and a record's tags often state a different postcode than the one written.
+
+Rejected.
+
+- **Let areas answer for every required word.** Any street in Mount Eden would answer "10 Eden Road Mount Eden" read as one street name.
+- **Count describing words toward the required floor.** Any road in Christchurch would meet the floor for "Ponsonby Road, Christchurch".
+
+### Common-word completion scan is capped
+
+Where. `MAX_COMPLETION_SCAN` in `src/search/mod.rs` and `TextSearcher::common_completions` in `src/search/queries.rs`.
+
+Completing a typed prefix by the most common words reads the prefix terms only up to MAX_COMPLETION_SCAN and gives up past that.
+A one letter prefix such as "s" then stands only for "south".
+Index order stops at the expansion cap before common words on a planet Pack, so "mar" would never reach "market" without the common-word path.
+
+Rejected.
+
+- **Read every word of the prefix on every keystroke.** The prefix scan is paid per search per keystroke and is too slow for short prefixes.
+
+Evidence.
+
+A planet Pack holds 33,000 words of "mar" (7 ms to read) and 606,000 of "s" (210 ms).
+
+### Confidence and ranker models are sidecar files, not Pack sections
+
+Where. `Model` in `src/search/confidence.rs`; `Ranker` in `src/search/rank.rs`.
+
+The calibrated confidence model and the learned ranker are sidecar files beside the Pack file.
+A published Pack is immutable and mapped by the servers reading it, and a planet Pack is too large to copy for a few hundred bytes.
+The model is fit after the build, from data the build never sees, and may be refit at will.
+Each file names its Pack by fingerprint, and a Pack refuses a model fit to another, because a rebuilt Pack ranks differently.
+A Pack with no fitted model gives no confidence at all, not a made-up one.
+
+Rejected.
+
+- **Store the model as a Pack section.** The Pack is immutable and mapped by live servers, a planet Pack is too large to copy for a few hundred bytes, and the fit happens after the build.
+- **A default confidence for Packs without a model.** A made-up confidence would not be a calibrated probability.
+
+Evidence.
+
+The sidecar is named pack.confidence.json for pack.ogp, and the ranker is a sidecar in the same way.
+The Pack match is checked by Container::fingerprint.
+
+### Places are found through one place table beside the Pack
+
+Where. `src/pack/places.rs`; Resolve and Judge in `src/search/placement.rs`.
+
+Every named place of a Pack is one entry of a place table, kept as a sidecar file named pack.ogp.places beside the Pack.
+An entry holds the place's extent, the sorted list of context tuples it covers.
+Resolve finds the places a query names through the table, and two places nest when their extents share a tuple.
+Judge counts a record inside a stated place when its tuple lies in the place's extent.
+The table is tied to its Pack by fingerprint, and a server builds it when it is missing or stale, so there is one code path.
+The parse query command reads a table that matches its Pack and never builds one, so it runs on a read-only folder, and without a table it reports nesting as unchecked.
+A town name written on at least a fifth of the addresses of a tuple gives a Named entry holding that tuple.
+The fifth is low enough for the mailing name of an unincorporated area, written beside the county's own names, and high enough that a stray locality names nothing.
+
+Rejected.
+
+- **Build the table only by the pack places command.** A server would then need a second path for a Pack without one.
+- **A Named entry for any name written in a tuple.** One stray address would put a town where it is not.
+- **A Named share of one half.** A tuple whose addresses split between a mailing name and the incorporated town would name neither.
+
+Evidence.
+
+US-CA builds in 24 s and is 109 MB with 28,697 Named entries, and the planet builds in 117 s and is 920 MB with 247,954.
+Of the 29,000 addresses with postcode 84123, 17 write Salt Lake City, so no Named entry puts that postcode in Salt Lake City.
+
+### House numbers and short words are never typos
+
+Where. `allowed_edits` in `src/search/mod.rs` and `MIN_TYPO_CHARS` in `src/util/text.rs`.
+
+Words shorter than MIN_TYPO_CHARS and any word holding a digit are matched only as written.
+A house number, postcode, unit or route number is never a typo.
+Words of four to six characters allow one edit and longer ones two, and each replacement character from a wrong encoding counts on top.
+
+Rejected.
+
+- **Typo tolerance on numbers.** In a dense run of numbers every edit names another real address, so "12 Main St" is one edit from "13 Main St".
+  One edit also turns most words of two or three letters into many others.
+
+### Every answer is judged once against the stated places by area ids
+
+Where. `Placer::judge` in `src/search/placement.rs`.
+
+Each reading's stated town, its detail, a district written with the town, the region, the postcode and the countries are resolved once to area ids, keeping the ids that nest with each other.
+Every candidate of the text search is judged against them from its admin chain, read once per context tuple, and each stated level holds, partly holds, is silent, or contradicts.
+A candidate found by a lower reading is also judged by the best reading's places that its own reading does not resolve to a place.
+A lower reading that writes those words as a place that does not resolve ("arizona" read as a country the Pack lacks) takes the best reading's piece with the best reading's nesting, and that piece writes its part of the match.
+A detail adopted this way holds, partly holds or is silent, and never contradicts, since the lower reading may read its words as the street ("4634 boulevard St-Martin Ouest, Laval").
+A town partly holds a record in a longer town whose name holds its words ("Warwick" in West Warwick), a record in its postcode when it is that postcode's postal town, and a record near its point when it has no boundary.
+A town is silent for a record that lies in no town, no district and names no locality, and such a record is kept unmarked.
+A town known only by name has no boundary, so its home areas stand in for one.
+They are the district, or else the region, of each area record in the Pack that carries the name, read once per request.
+A record outside every home area contradicts the town.
+A record inside one contradicts only when its chain holds a town mapped as a polygon (Locality to SubNeighbourhood tier) that does not carry the name, and is silent otherwise ("506 Meherrin Run, Yorktown" in Bethel Manor, a point settlement in York County).
+When no area record of the name has a chain, nothing is proven and every record without the name is silent.
+Addresses that carry the name do not bound it, since such names are often used inside a town of another name ("CPG" on addresses in Prince George, "Lorton" in Kingstowne).
+A detail is a finer place written with its town ("Mount Eden, Auckland").
+A record in the town and in no other finer place is kept unmarked, with the locality partial.
+The verdict is the only judge of placement on the text search, and the answer carries it as its placement.
+
+Rejected.
+
+- **Judge by name sets.** Word subsets let a neighbouring town pass, and "IN" was read as India.
+- **Filter by level.** A region then held nothing, and 573 of 840 planet swapped queries were answered outside the stated region.
+
+### Neighbour search radii fit lots and divided roads
+
+Where. `NEIGHBOUR_STREET_RADIUS_M` in `src/search/estimate.rs`, `ROAD_SETBACK_M` and `STREET_DISK_M` in `src/search/mod.rs`.
+
+An address point may lie 100 m from its street, which covers the depth of nearly every lot including large buildings behind parking, while a point between addresses on two streets of one name lies far from both.
+A neighbour on a divided road may lie 200 m from the road line, since the line runs down the median and lots along either carriageway sit further.
+A street answer sits at the centre of the densest 100 m disk of its address points, since an answer within 100 m is the goal.
+Two pieces of one road are one answer, not a tie between two.
+
+Evidence.
+
+Lots sit 100 to 200 m from the line on the widest divided roads.
+
+### One Pack over several countries, filter narrows without ranking
+
+Where. `build` in `src/builder/osm.rs`, `parse_countries` in `src/http/server.rs`, `TextSearcher::countries_query` in `src/search/queries.rs` and `Filters` in `src/search/mod.rs`.
+
+One Pack covers several extracts.
+The four PBF passes run once per input because the node pass stores coordinates in id order, which only holds within one sorted PBF.
+All records land in the same sorters, so boundaries, record write, seal and parser training run once over everything.
+That keeps one text index with one set of collection statistics, so BM25 scores stay comparable across regions.
+The country filter narrows and does not rank, so a hit keeps the score it had unfiltered.
+Country and other filters are exact terms and ranges wrapped in a constant-score query at zero.
+They narrow what is answered and never rank it.
+The index and its collection statistics stay whole, so scores stay comparable across the countries in one Pack.
+Only the request's `countries` parameter reaches `Filters.countries`.
+A country written in the query is a stated place judged by the verdict, and no longer narrows the search.
+
+Rejected.
+
+- **A Runtime per country behind a router.** The scores being merged come from different indexes and are not comparable at all.
+- **A plain term query for the country filter.** It would add its own BM25 score to every hit, and that score depends on how many records the country holds, so the same query would rank differently filtered than unfiltered.
+  That brings the cross-index score comparison problem back inside one index.
+
+### Per-country confidence models are shrunk toward a pooled model
+
+Where. `COUNTRY_PRIOR`, `POOLED_RIDGE` and `fit_logistic` in `src/search/confidence.rs`.
+
+One pooled logistic model is fit over every country, and each country's model is held toward it by a prior of strength 10 per feature.
+At an even chance an example adds a quarter to the curvature, so a few dozen examples are needed to move a weight, and a country with a handful of examples keeps the pooled model.
+The pooled model has a ridge of 1 per feature so a feature the data never varies, or one that separates the examples perfectly, keeps a finite weight.
+The bias is left free.
+
+Rejected.
+
+- **Fit each country on its own.** A country with a handful of examples would get unstable weights.
+
+Evidence.
+
+COUNTRY_PRIOR is 10.0 and POOLED_RIDGE is 1.0.
+A Hessian diagonal of strength plus 1e-9 keeps the system solvable when nothing holds a weight.
+
+### The confidence model reads how each stated part matched, and refuses a version 1 fit
+
+Where. `FEATURE_NAMES`, `Features::inputs`, `observe` and `Model::load` in `src/search/confidence.rs`; `rate` in `src/search/mod.rs`; `holdout` and `Report` in `src/calibration.rs`.
+
+The confidence model has 39 inputs and its sidecar is format version 2.
+Beside the 23 inputs of version 1 it reads how the house number, street, unit, postcode, town, region and country the query states each matched the answer.
+It also reads which reading of the query found the answer, how far that reading's parser score lies below the first reading's, and whether the nearest different answer matched the same parts.
+Two answers can agree on the pass and the margin and still differ in whether the stated town held, which is what a caller most needs rated.
+The reading index is capped at MAX_READING and the parser gap is held between MIN_PARSE_GAP and 0, as the dropped word count and the margin are bounded.
+The parser score is an unnormalised path score, so an unbounded gap on a long query could pass anything calibration saw and drive the rating to 0 or 1.
+A gap that is not a number rates as the lowest gap, because a reading with no usable score cannot be called close to the first one.
+Calibration holds out every fifth location, not every fifth row.
+Every row at one quantized point, and every query written from those rows, falls on the same side of the split, and the ranker and the confidence model share the split.
+The report keeps the two sets apart.
+`fitted` and `held_out` each count their own rows, queries, examples and correct answers, and the Brier score and the country figures carry `held_out` in their names because they cover that set only.
+A version 1 sidecar is refused with the error that asks for a new fit.
+Calibration opens the Pack without reading either sidecar, so the fit that error asks for can replace a refused file, and the old files stay until the new ones are saved.
+Its weights were fitted to the margins, passes and eligibility of the ranker before the rework, and the Pack fingerprint cannot tell that the ranker changed under an unchanged Pack.
+No Pack carries a sidecar yet, so the refusal costs nothing.
+Focus is not an input, because calibration asks no focused query.
+
+Rejected.
+
+- **Load a version 1 model with the new weights at zero.** It would serve probabilities fitted to another ranker's margins as if they were calibrated, and it keeps a second read path for files that do not exist.
+- **Keep `has_focus` and `focus_band` as inputs.** With no focused query in calibration both columns are all zero, so the ridge holds their weights at exactly 0 and the inputs are dead when serving.
+- **Hold out every fifth row.** Two rows at one point, or two spellings of one address, would sit on both sides of the split and the held-out figures would flatter the model.
+- **Feed the reading index and the parser gap in raw.** One ridge strength would act on inputs of very different scale, and a value past the fitted range would extrapolate to a rating of 0 or 1.
+- **Report one `examples`, `correct`, `brier` and `countries`.** The counts covered both sets while the Brier score and the countries covered the held-out set, so dividing one by another mixed two populations.
+
+Evidence.
+
+FEATURES is 39, MODEL_VERSION is 2, MAX_READING is 8, MIN_PARSE_GAP is -8.0 and HELD_OUT_EVERY is 5.
+The three best readings of five hand-written queries on the US and Canada Pack lay at most 4.9 apart in parser score.
+The two bounds are a judgement from that small sample, and no model has been fitted with them yet.
+The tests are `a_sidecar_of_another_version_names_or_width_is_refused_with_the_refit_error`, `a_focus_does_not_change_the_rating_of_the_same_answer`, `a_reading_or_parse_gap_past_its_bound_rates_as_the_bound` and `variants_of_repeated_locations_share_the_same_holdout`.
+
+### Places used in more than 4096 cells keep only an extent
+
+Where. `PLACE_CELLS` and `direction_spellings` in `src/search/structured.rs`.
+
+A place used in more than PLACE_CELLS (4096) grid cells, such as a region or a large city, stores only its bounding extent.
+A cell list that long filters little that a box does not, and costs each query more to read.
+Separately, direction_spellings adds or removes a direction word at either end of a street name, but a name of one word besides the direction keeps it, because 'north street' is a name, not a direction.
+
+Rejected.
+
+- **Store every cell of every place.** A list that long filters little a box does not and costs a query more to read.
+
+### Ranker and confidence model apply only to numbered queries
+
+Where. `Numbered`, `rate` and `TextSearcher::search` in `src/search/mod.rs`.
+
+The calibrated ranker and the confidence model are fitted to queries that state a house number, so they order and rate only those.
+A query for a town or a street keeps the order its own words give, and a fallback is never rated by the model.
+On a calibrated Pack every fallback carries confidence 0, whether or not the query states a house number, because a fallback is by its own mark not what the query asked for.
+
+Rejected.
+
+- **Apply the ranker to every query.** It was fitted only on numbered addresses, so its order and ratings would be unfounded elsewhere.
+- **Leave a fallback unrated when the query states no house number.** The schema promises 0 on a fallback, and a caller that filters on confidence would pass the one answer marked as a stand-in.
+
+Evidence.
+
+The test is `a_fallback_rates_zero_whether_or_not_the_query_states_a_house_number`.
+
+### Road names join by words, with a 1,000 m link and a 3 letter glued type
+
+Where. `ROAD_LINK_M`, `MIN_GLUED_TYPE`, `StreetParts::of` and `RoadName::same_road` in `src/search/road.rs`.
+
+Two pieces of one road join when the names match and they lie within 1,000 m, which is farther than the gaps between address points along most roads and nearer than two roads of one name in one town usually are.
+A street type glued onto a name is split off only when at least 3 letters of it are glued, because the tables list one-letter endings that end many names.
+A word is split off a street name only while a word that names the street is left, so North Street is the name North and the type Street, never a direction and a type alone.
+A short type form may stand for more than one word, as st stands for street and saint.
+A direction only one name states does not tell two names apart, but two different directions do.
+
+Rejected.
+
+- **Split off every glued type ending.** One-letter endings end many names that are not types.
+- **Always peel direction and type words.** North Street would be left with a direction and a type and no name.
+
+Evidence.
+
+Examples are Roosevelt Boulevard against E ROOSEVELT BLVD, Pražská třída against Pražská tř., and hauptstr read as haupt str.
+The link distance is ROAD_LINK_M = 1_000.0.
+
+### One budget per request, counted in work
+
+Where. `Request` and `Budget` in `src/search/request.rs`, and `walk` in `src/search/top.rs`.
+
+Each API call makes one `Request` and passes it to every stage and nested call, so they share one count of walked documents and one memo.
+A request walks at most `MAX_WALKED` (350,000) documents, about what 300 ms walked on the measured hardware.
+A walk adds what it read to the request every 4,096 documents and stops once the budget is spent, answering from the documents it read, so no request walks more than `MAX_WALKED` plus 4,096.
+The search stops starting new walks after 65,536 record block reads on its worker.
+The meter counts block accesses, including cache hits, so it measures work independently of disk latency.
+The last batch and the records needed to present the results can take the count past the threshold.
+The neighbour search uses the same walk and the same area limits as the request.
+The postcode distance used to select a candidate window comes from the middle of the indexed extent.
+Judge still uses the record itself for the final placement.
+Reading the point from every record in a large result set spent the read budget before reaching the house in "190 Route du Château 40330".
+The distance test checks that selecting the window reads no record blocks.
+A pipeline run (the search, the stand-in search and each retry of the same request) runs at most `MAX_SEARCHES` (16) searches, best reading first, so the count cuts the readings least likely to answer.
+The first search of a run always runs, and once the documents are spent it walks nothing.
+The wall clock only times the whole lookup out with a 503, so an answer never depends on how loaded the machine is.
+
+Rejected.
+
+- **A 300 ms budget per call.** A loaded machine cut readings an idle one searched, so answers changed with load (7 known-issues verdicts and 12 of 7,983 register tops), and nested calls each started a fresh budget.
+- **One search count shared by the retries.** The main search spends its 16 searches on a query that only a retry reading answers, so the row retry of a number written with its block was lost; it is shared once the retries become readings.
+
+### Search keys use the Latin-ASCII table, and exact keys keep accents
+
+Where. `search_key`, `exact_key`, `split` and `replaced_characters` in `src/util/fold.rs`.
+
+A search key is NFKC, lower case and Latin letters written in ASCII by the CLDR Latin-ASCII table (lodz for łódź, strasse for straße, orsted for ørsted).
+Decomposing and dropping marks alone would leave ł, ø, ß, æ, đ and ı as they are because they carry no mark.
+The exact key keeps accents (NFC, lower case), so a query spelling a name exactly ranks it above a plainer namesake (Taupō over Taupo).
+Words are runs of letters and digits, and a mark continues the word before it, so a decomposed wa+macron+naka is one word.
+A replacement character (a letter a wrong encoding lost, as in Ch?teauneuf for Châteauneuf) stays inside its word, one edit from the letter, so a typo tier can reach it, and a run of only replacement characters is a gap.
+Conjoining jamo compose only across letters, so a word written with them has no key a query can equal.
+
+Rejected.
+
+- **Decompose and strip combining marks only.** Letters such as ł, ø, ß, æ, đ and ı carry no mark and would stay unfolded.
+- **Drop the replacement character or treat it as a word break.** It would cut Châteauneuf in two instead of staying one edit from the real spelling.
+
+Evidence.
+
+lodz, strasse, orsted, Taupō versus Taupo, Châteauneuf with a replacement character.
+
+### Stated places are the parser's place pieces, resolved to area ids
+
+Where. `Placer::resolve` in `src/search/placement.rs`, and `TextSearcher::place_runs` and `TextSearcher::postal_town` in `src/search/queries.rs`.
+
+A Locality piece is looked up among areas and a Region piece among regions, by its written key, the parser's correction, its expanded key and its joined initials, and it holds the ids all these forms find.
+Each id's tier comes from its record's layer.
+A form of a Locality piece that finds no id but is the whole name of some place in the Pack is judged by name as a town known only by name ("St John" is also "Saint John").
+A record holds such a piece when any form holds it and contradicts it only when every form does, and a form with ids is never judged by name, so a namesake does not hold by carrying the name.
+A form that names no place is no form, so a street type read into the town ("2nd St Neola") adds nothing.
+A Locality piece that is no area as a whole is read as the names in it, longest first.
+Pieces that share an id or nest keep the ids that nest.
+When the parser reports that a reading's places do not nest, or no id of a piece nests with another piece, every piece keeps all its ids.
+An outer and an inner town become the town and its detail.
+Neighbours named in one part ("Serfaus Fiss Ladis") count as one town that any of them holds when each has ids, none names only regions, and no two nest.
+A Locality piece or name that names only regions is the region, and when it repeats the written region its locality part is written from the region ("1 Pariser Platz, Berlin, Berlin").
+A two-letter word after a stated town, with nothing but a postcode or a country after it, is the stated region when the parser labelled it other or locality and a region whose subdivision code ends in it lies in a country where the town has an id ("100 Main Street, Columbus, IN").
+A two-letter word the parser labelled country is read the same way when its own country is not covered by the Pack, or when the town has ids and none lies in that country ("springfield ma" is Massachusetts, while "123 Main St, Toronto, CA" stays Canada).
+For that word the town may be the whole subject of a reading that has no house number and no other town ("springfield, ma").
+A two-letter word names a country only by its own country code, never through another name of a country.
+The parser's labels stay as they are, so a code it labelled street keeps that label, and a two-letter word that is the only place word keeps the parser's reading ("Main St, LA").
+A town also holds an address that names it while no area of its chain carries the name, the mailing town.
+A postal town is found from the Pack's own addresses, so no table of postal towns is needed ("Alexandria, VA 22310" is a postal town over part of Fairfax County).
+A town with no boundary partly holds the records whose few nearest settlements mapped only as a point include it.
+A district that is the finest stated place holds every record whose chain holds it ("22 Bruce Street West, Huron" in Goderich).
+A district that holds a town of the same name holds only a record that lies in no town (Providence County, Woonsocket).
+A Region piece written with no town is also looked up among areas, and a record that one of those towns holds by the town rules holds the piece ("1364 East Bonnie Brae St, Ontario" in Ontario, California).
+A district written with a town ("Cranston, Providence") holds by chain membership.
+A name without an id is judged by whole name when the index knows it as an area word, and only ranks otherwise.
+
+Rejected.
+
+- **Read place words again from the raw text.** Fifteen resolvers disagreed with each other and with the parser.
+- **Treat any name word as the area.** Dayton's node would then be a sign that Clayton is Dayton, and the name of a county that holds many towns would stand for one of them.
+
+Evidence.
+
+Bootle is a town with no boundary of its own, and its streets lie only in Sefton's.
+Seaforth in Huron East and Grey Lynn in Auckland have no boundary but an address can state them.
+The parser labels a region code after a town as a region in 71 of 80 own-state queries and 38 of 80 wrong-state ones, and as other or locality in most of the rest.
+"47 Douglas Avenue, St John, NB" found only St. John and St. John's under the written key, so the house in Saint John was judged outside until the expanded form counted.
+Of 215 register pieces that gain a form by expansion, 9 forms name a place, all of them saint towns.
+
+### An answer outside a stated place is a marked fallback
+
+Where. `Placer::keep_outside` in `src/search/placement.rs`, called from `search_variants` in `src/search/text_search.rs`.
+
+An answer that a stated town, detail, region or country contradicts is marked `fallback`, with the contradicted part `unmatched`, and comes after every found answer inside the stated places.
+For a query with a house number it is kept only when no found answer lies inside and a town is stated, and then in two cases.
+Every stated town and detail is the record's own by its whole name, which keeps the namesake town in another region and the stated town under a wrong region or country.
+Or the stated town is the only stated place that contradicts the record and the record shares a home area with the town, which keeps the house in a mailing or neighbouring town of the same county ("6101 South Elsie Ct, Salt Lake City" in Taylorsville).
+A found answer is an inside answer that carries the house number of the query's first numbered reading on a street that has every written street word.
+For a query without a house number every such answer is kept, after the inside ones.
+A spot the structured stage finds outside the stated places is never its answer, and joins these candidates instead.
+When every answer lies outside the stated places or there is none, and no layer is asked, `with_fallback` in `src/search/fallback.rs` runs the fallback search and puts its answers after the outside answers that match the house and the street and before the rest.
+Text and separate fields both call it, so one rule decides when the fallback search runs and how its answers are merged.
+A row given as separate fields keeps no outside answer (`row_keeps` in `src/search/fields.rs`), so for a row the fallback answers stand alone.
+
+Evidence.
+
+534 of 573 confident wrong-region answers on the planet sweep were the real address in its true region, so dropping the namesake loses the house, and presenting it as sure misleads.
+
+### When stated places do not nest, the town orders and the other place marks
+
+Where. `Placer::judge` and `Placer::keep_outside` in `src/search/placement.rs`.
+
+When a reading's places do not nest ("2915 North Chester Avenue, Indianapolis, Arizona"), an answer the stated town holds while another stated place contradicts it is placed misstated.
+It is marked `fallback` with the other place `unmatched`, it is kept whenever it is found, and it comes after the answers inside every stated place.
+It never settles the query, so the later readings still run and any inside answer they find comes first.
+The town orders, since it names the address more precisely and the house can lie in only one of the two places.
+Between two towns, the first written orders.
+
+Evidence.
+
+534 of 573 confident wrong-region answers on the planet sweep were the real address in its true region.
+
+### A written country is judged like a written region
+
+Where. `Placer::judge` in `src/search/placement.rs`.
+
+A country written in the query no longer narrows the search.
+A record in another country is placed abroad, marked `fallback` and ordered after the others.
+The request's `countries` parameter stays the only hard country filter.
+
+Why.
+
+One rule serves every stated level, and a country word the parser reads wrongly can no longer empty the search.
+
+### A direction distinguishes streets of the same name
+
+Where. `street_contradicts` in `src/search/judging.rs`, `found_inside` in `src/search/pool.rs` and `rank_pool` in `src/search/answer.rs`.
+
+When the name agrees, a missing or conflicting direction and a conflicting street type count against the answer.
+A street without a recorded type may still match.
+A house beside the stated town stays in the pool while the search looks inside the town.
+Stopping there hid the range on King Street West in Toronto behind a rooftop on another street.
+The range answers "12 king st w Toronto" even though King Street Crescent and King Street East both have a number 12.
+A numbered answer that matches the street and the stated region leaves out alternatives that contradict that region.
+When only the house in another region fits, it can still lead as a marked fallback.
+A letter can abbreviate both a street type and a direction in different languages.
+The forms for “R” include “Rue”, so a written “R” agrees with a record that spells out “Rue”.
+In a query with a house number and postcode alone beside the street, a missing postcode on the exact house is weaker evidence than an explicit conflicting postcode.
+The latter can keep a different street in the requested postcode ahead.
+The former leaves the exact street first.
+
+### A place boundary survives adjacent region labels
+
+Where. `QueryPlan::from_tagged` in `src/search/plan.rs` and `TypedPlaces::addressed` in `src/search/completion.rs`.
+
+A municipality and its province can share a name.
+When a separator divides two consecutive region runs, the earlier piece is a locality candidate and the later piece remains a region.
+Joining those pieces into a single name lost the written province in “Paardenmarkt 61, Antwerpen, Namur”.
+A resolved region code ends a typed address even when a street word also starts with the code.
+When a numbered address resolves its places, completion can use its house or estimate within the same request budget.
+The search for a substitute place has a minimum candidate window so a small response limit cannot hide the town behind the country.
+
+### Typed places use the whole name before a guessed split
+
+Where. `stated_places` and `order_places` in `src/search/place_search.rs` and `named_by_every_word` in `src/search/completion.rs`.
+
+A final letter can begin the second word of a town.
+When the whole locality is a known prefix, a guessed split cannot make that letter the containing region.
+For a typed name followed by its country, the best known locality comes before a region of the same name.
+This applies whether the country came from its code or its place record.
+A difference in accents can otherwise put a small settlement above the city whose name the user typed.
+A region and one of its cities can share a name.
+If only the region contains the earlier place, completion can still offer landmarks in the city.
+A separate field can still name the region.
+Spaces in a postcode leave its identity unchanged, so an exact postcode stays ahead of a house followed by a street prefix.
+A type glued onto a name counts as a type ("plein" of "wilderinksplein") and is left out of the key, so "Hauptstr", "Hauptstraße" and "Haupt Straße" key as one.
+But two streets differing only by the glued type stay two, and the one of the type written answers.
+Names of fewer than three letters take no glued type ("16th").
+A word that is both a type and a name ("st", "dr") cannot be read one way, since "Main St" is "Main Street" and "St Johns" is "Saint Johns", so a street has a second key and record and query are keyed both ways.
+Street type abbreviations are searched as extra full forms and not rewritten in the indexed text, since they are too ambiguous across languages ("pl" is "place" and "platz").
+
+Rejected.
+
+- **Reject streets whose type or direction differs.** A query may write a street's type wrong, so a hard rejection would lose the right street.
+- **Rewrite abbreviations in the indexed text.** Abbreviation lists are ambiguous across languages ("pl" is "place" and "platz"), so the query asks for each form instead.
+
+### A structured answer that settles ends the query
+
+Where. `TextSearcher::structured_stage` in `src/search/structured_search.rs`, `settles` in `src/search/judging.rs` and `TextSearcher::search_variants` in `src/search/text_search.rs`.
+
+The structured index looks up each numbered reading's street inside the places Resolve gives for its town, detail and region, one gazetteer entry for each.
+Every spot it finds is judged as a text answer is.
+A spot settles when it is an address held by every stated place that resolves, none of them only partly, no place piece is unresolved, and it has the house number exactly, a street matched by its own key, no typo, no dropped or optional word, no contradicted postcode, and the unit the query states or none when it states none.
+A reading settles only when exactly one of its spots settles, counting spots the answer list would merge into one item as one, since two such spots leave open which one is meant.
+A spot that a reading ranked before places outside the stated places does not settle through a later reading, since the reading more likely meant already judged it.
+Nothing found later can rank above a settled spot, so the search stops at any `limit`, and the list may hold fewer than `limit` answers.
+Other records the lookup finds at the settled spot itself, such as the building and its flats, follow it, each judged as the spot is.
+A spot placed outside the stated places joins the pool as an outside candidate.
+Until answers are ordered by one key, a spot that does not settle is not pooled.
+Each such spot is judged under the first reading that found it, and the spots placed inside answer only when the text search finds nothing inside.
+A query that states no place is left to the text search, since a countrywide read of a street's houses is the text search's work.
+
+Rejected.
+
+- **Two fitted models deciding between the stages.** They ignored the stated region and let a town-only match answer.
+- **Answering only when the stage filled `limit`.** Most own-state queries then ran both stages.
+
+### Typed fragments favour what is near the caller
+
+Where. `mix_suggestions` and `TextSearcher::suggest` in `src/search/mod.rs`.
+
+Autocomplete orders by the query because scores over different fields do not compare.
+A leading house number puts addresses first.
+Otherwise a place whose name starts as the query comes first, then addresses, then other places.
+A part typed in part ranks what lies within the caller's reach before what lies beyond, so "rest" by a Baltimore restaurant is the restaurant, not a rest area a state away.
+An incomplete address does not trigger a geocoding retry on each keystroke.
+
+Rejected.
+
+- **Compare scores across fields.** Scores over different fields do not compare.
+
+### A typed name finds the town or famous place before a nearby namesake
+
+Where. `rank` and `reach_tier` in `src/search/reach.rs`, the famed scan in `src/search/famed.rs` with `Area` in `src/search/completion.rs`, and `kind_said_here` in `src/http/server.rs`.
+
+Autocomplete has broken this ranking on every rewrite, so the rules are kept here.
+A match near the caller leads only within its fame tier, so a famous city or region still comes before an unknown shop or restaurant by the caller.
+"Los A" from Chicago is Los Angeles, not a restaurant down the road.
+When several famous places share the typed name, the one within the caller's reach wins, so "Springfield" from New York is Springfield, New Jersey, and from Chicago is Springfield, Illinois.
+A place barely known yields to a famous namesake even when it is near, so "Cambridge" from Boston is the city of Cambridge.
+The famed scan reads past the best known names, up to a fixed count, to find a namesake within reach, so a known village next to the caller is not hidden by towns as known farther away.
+A famous place typed with its town, such as "Prado Madrid", is found by reading the last words as the town that holds it, judged by the placement verdict.
+A category word leads with nearby places of that kind only where it is a word in English, the request language or a language spoken where the caller is, so "Tori" from Milan is Torino and "Mont" from Toronto is Montréal, while "Tori" near Helsinki gives market squares.
+A house with the typed number comes before a unit under it, so "Bahnhofstrasse 1" is house 1, not unit 1.1.
+An address whose town is written before the last comma is completed while the words after it are still being typed, searched without those words and placed by every reading of the typed text, so "100 W 10th Ave, Anchorage, A" is the Anchorage house.
+That house is given only when the placement holds it, and given marked when it lies outside, while a house the placement leaves silent is not given.
+While the town itself is still being typed, a single address is picked only when the written words already name a place in full, so "1 Borgata Way, Atla" lists suggestions.
+Every reading takes part when typed text orders a list, so a reading of the whole text as a name holds the place itself ("fort worth").
+The proof that gives a single address unmarked comes only from readings whose place pieces hold the last word that any reading reads as a place, so a reading that drops the words being typed has no say there ("50 Queen Street West, Fairview, Massachusetts" gives no address when no Massachusetts is known).
+
+Rejected.
+
+- **Put every near match first.** "Los A" near Chicago gave a local restaurant before Los Angeles.
+- **Always take the best known namesake.** "Springfield" and "Palermo" gave a far, better known place over the one by the caller.
+- **Let a category word lead in any language.** "Mont" from Toronto gave peaks and "Tori" from Milan gave market squares.
+- **Prefer a namesake twin by its main name.** It fixed "Cida" for Cidade de Maputo but broke Tokyo and Schiphol.
+
+Evidence.
+
+The cases in `fixtures/ranking/` (`local_town.tsv`, `namesake.tsv`, `city_prefix.tsv`, `landmark_town.tsv`) and the tests in `src/search/reach.rs` and `src/http/server.rs` record each rule.
+
+### Typo automata cache is bounded in states
+
+Where. `MAX_CACHED_AUTOMATON_STATES` and `TypoAutomata` in `src/search/mod.rs`.
+
+Each thread caches Levenshtein automata for the query words it saw last, limited to 16 KiB states (16 MiB a thread).
+That still holds every word of a query and those of the queries just before.
+Ranking asks every query word against every word of every hit and building a two-edit automaton costs far more than running one, so the cache stays.
+
+Rejected.
+
+- **Cache up to 4,096 automata per thread.** A state is a 1 KiB table and a ten-letter two-edit automaton has about 250, so that came to a gigabyte a thread.
+  Lookups run on blocking threads that come and go, so each new thread filled one more.
+
+Evidence.
+
+On 16 CPUs under load the server ran out of memory and refused nearly every request until it was restarted.
+
+### Typo handling scores a corrected word between written and neighbour
+
+Where. `CORRECTED_BOOST` and `TYPO_PREFIX_CHARS` in `src/search/mod.rs`, and `TextSearcher::near_terms` in `src/search/queries.rs`.
+
+The word the parser read a typo as counts for less than a word as written and for more than the other terms near the typo, which count nothing.
+Typos are folded into the one search of a query so no search runs again to allow one.
+Only index terms more common than the written word are kept as neighbours, because a typo turns a common word into a rare one far more often than the reverse.
+"maine" may be a typo of "main", but "main" is not a typo of "maine", and a common word keeps no neighbours.
+One leading character must be written as typed.
+
+Rejected.
+
+- **Let each fuzzy neighbour score by its own BM25.** Tantivy's fuzzy query scores every term it matches the same, and a term's own BM25 would rank a rare neighbour of a word over the common word itself.
+- **Keep two leading characters as written.** A swap of the second and third letters ("Mcihael") is the commonest slip, one edit with transpositions counted as one, and two fixed characters would rule it out.
+  One fixed character still keeps the dictionary walk to one branch.
+
+## Ranking
+
+### Answer choice reorders only on house number on the road
+
+Where. `choose` and `agreement` in `src/search/choose.rs`.
+
+Hits carrying the house number on the road go first and the rest keep their order.
+The road, postcode and town alone reorder nothing.
+The number and road count only inside the query's places, so the same number on another road, or on a road of the name in another town, is no better than any other answer.
+
+Rejected.
+
+- **Also promote hits that agree on road, postcode or town.** An address whose locality is its postal town, not the town the query names, would drop below the street.
+
+### Caller focus ranks in widening bands within 50 km
+
+Where. `FOCUS_BANDS_M`, `BIAS_BANDS`, `RankKey`, `TieBreak` and `nearer_first` in `src/search/rank_window.rs`.
+
+Nearness is a band that widens with distance, because a town 30 km away is about as near as one 40 km away while 1 km and 10 km are not.
+Bands within 50 km, the reach of a map view's bias, rank before text score, so "starbucks ballard" in Seattle is not the one on Ballard Road in Oklahoma, and "tacoma" from Seattle is the city, not Tacoma Screw down the road.
+Beyond 50 km a better match wins, so "paris" from Seattle is France.
+In the tie-break focus comes after every query word, so a caller's location never outranks a better match.
+When the caller gives a focus and two answers carry the same evidence for the query, the nearer one comes first, ahead of fame ("Springfield" asked from Massachusetts answers the Springfield there, although the one in Illinois is better known).
+Two answers carry the same evidence when they have the same layer, name, placement, matched parts, fallback mark, pass, dropped words and edits (`ties_on_place`) and the same route evidence, which is `sought` on `/places`, the answer key without its list positions on `/geocode`, and how the typed text names the place on `/autocomplete`.
+Nearness is the focus band, capped at the 50 km band, so two namesakes that are both far keep their order.
+Evidence always beats focus, so "Springfield, Illinois" asked from Massachusetts still answers Illinois, and with no focus the better known place stays first.
+`nearer_first` in `src/search/rank_window.rs` applies this to the whole set of equal-evidence answers on every route, and each set keeps the seats it holds in the list, so the order never depends on which answer sits between two namesakes.
+Fame comes before place size (Salzburg the city before the state, Paris in France before Paris in Benin).
+A size prior only decides ties on the words and areas a query states.
+A POI's prominence comes after nearness, else the window would hold the best known of a chain's thousand equal names and the ones near the caller would never make it.
+
+Rejected.
+
+- **Rank by exact distance or let focus outrank the match.** Exact distance splits places that are about as near, and a location bias that beats a better match answers the wrong place.
+
+### Evidence is compared in order, never summed
+
+Where. `Evidence` in `src/search/pool.rs`, and `TextSearcher::search_variants` and `TextSearcher::search_plan` in `src/search/text_search.rs`.
+
+A hit rests on evidence compared in a fixed order.
+First fewer typos, then a stricter pass, then a confirmed postcode, then the parser's score.
+Fewer typos outweigh any pass, a stricter pass outweighs any score, and the score decides only between hits found alike.
+A hit whose own postcode or street contradicts the query joins the pool but rests on no evidence, so it cannot end the search.
+A number read as a postcode that nothing confirms may be the house number, so the next reading still runs.
+
+Rejected.
+
+- **Sum a retrieval score with the parser score into one number.** The parser score is an unnormalised Viterbi path score on no scale shared with retrieval, so any joining weight would be made up.
+- **Let a stated house number in the wrong postcode win the strict pass alone.** The later passes that would have found the right street never ran.
+  "8 High Street, Deloraine TAS 7304" would be answered by the 7018 High Street 163 km away just because it states the number, and "3010 Coast Road, Barrytown" is the house 3010, not any house in a postcode 3010 no Barrytown record states.
+
+Evidence.
+
+A test records that a stated number in the wrong postcode used to win the strict pass and return alone.
+
+### Name-only answers use ordered keys, partial names never place
+
+Where. `order_by_names`, `Keys`, `finer_namesake_within`, `postcode_places`, `records_named` and `PlacedBy` in `src/search/names.rs`.
+
+A query with no house number is split into parts at commas (except where the comma is part of a recorded locality name).
+Each part names a record (whole, or whole bar a type word, then misspelt, then in part) or places it (by an area that holds it, or a longer area name).
+A part is where when a record it names holds a record another part names, and the first part left is sought.
+A stated postcode is where too when another part names a street whose own numbers place it in the postcode.
+A record that no other part places, and that a stated postcode or a stated country puts elsewhere, is not named at all, so a part naming only such records is never sought.
+A name written only in part says nothing of where.
+Answers are ordered by keys compared in turn and never summed.
+How the other parts place a record counts first, then whether a stated postcode contradicts it, then whether only another road type names it, then what the postcode says of it, then how the sought part names it.
+A record the sought part does not name comes after every one it does.
+A record held only by a coarser area of a stated name comes after one held by a finer area of that name, when the finer area lies inside the coarser one and holds a record the query found.
+A street's own numbered addresses that state the postcode, within 100 m of its line, place it in the postcode.
+When none of them do and some state another postcode, the postcode contradicts the street.
+A street with no numbers keeps whatever its point says.
+The street answers at the densest of them only when its own point lies more than three reaches from them, so a street already inside its numbers keeps its point.
+Streets of the part's name inside a stated postcode or locality are looked up there as well, with any road type, so a namesake elsewhere cannot crowd them out.
+A record a stated postcode area finds joins only when the postcode gives evidence for it.
+Looking a part up by name skips houses and interpolations, which a part never names, so a street's own numbers cannot fill the lookup and hide the street.
+A part that cannot tell whether an area holds the record (a village past an extract border, a record whose country no boundary gives) neither places it nor leaves it out.
+
+Rejected.
+
+- **Sum the keys into one score.** Each key is compared in turn and none is summed with another, so a strong placing cannot outvote a weak naming.
+- **Let a partial name say where.** Washington would make Kirkland where for holding Lake Washington Boulevard.
+- **Compare with the finest area of the name anywhere.** A neighbourhood named Lille elsewhere on the planet put every street in Lille behind the namesakes in the arrondissement of Lille, and the place node of Cambridge, which holds no street, put Station Road behind a street in Cambridge, Massachusetts.
+- **Credit a postcode to every street of the name in the town.** A second street of that name elsewhere in the town took the credit of numbers it does not carry.
+- **Let any street the postcode does not contradict make the postcode where.** A street named Tx Drive, with no evidence either way, made 76234 where in a Decatur, TX query and the town came first.
+- **Leave out every record no other part places.** Hope Street, Exeter names the street though no area of Exeter holds it, so only a contradicting postcode or country leaves a record out.
+- **Move a street to its numbers whenever its point is outside the postcode.** A postcode's own point is often far from its streets, and Kalfarveien in Bergen moved off its right point.
+- **Let a street named as written always come before another road type.** Rue Victor Hugo in Lille carries numbers stating 59160 and 59260, so for rue Victor Hugo 59000 Lille it would beat Boulevard Victor Hugo, whose numbers state 59000.
+- **Let numbers stating the postcode always win over the road type.** Rue de la Cadoule in Vendargues states 34740 and would beat Chemin de la Cadoule, which has no numbers to say anything.
+- **Read the street, town and postcode again from the text, beside the parser.** It read the house number of 1600 Pennsylvania Avenue Washington as a postcode and lost the address to the street.
+
+Evidence.
+
+Exeter, RI asks for Exeter, which Rhode Island holds.
+Cranston Street, Cranston asks for the street, which Cranston holds.
+Cranston, Providence asks for the town Providence County holds, not Cranston Street in the city, while Cranston Street, Providence asks for the street in the city over the one in the county.
+Town of Bristol names Bristol and Mooresfield names Mooresfield Road.
+Providence places East Providence by a longer name.
+rue Victor Hugo 33000 Bordeaux asks for Cours Victor Hugo, whose numbers state 33000.
+Yonge Street Toronto M5B 2H1 answers at the numbers of Yonge Street that state M5B 2H1, not at the street's point 8 km away.
+Yonge Street M5B 2H1 asks for the street, where its numbers once filled the lookup and the answer fell to 189 Yonge Street.
+La Piève VICO 20160 FR answers the postcode, not La Pieve in Italy.
+Chemin de la Cadoule Vendargues 34740 answers Chemin de la Cadoule, not Rue de la Cadoule.
+
+### Place name lookup collects by fame, not text score
+
+Where. `TextSearcher::places_by_name_keeping` and `TextSearcher::by_name` in `src/search/place_search.rs`, and `FameKeys` in `src/search/rank_window.rs`.
+
+The candidate window for a place name is collected nearest the caller first, then best known, whatever the text score.
+Exact name, own or alternate, comes before a name that only holds the words.
+Then nearer the caller, so fame never outranks the caller's own surroundings, then better known.
+Of places about as well read, the one the query names by its own name wins, so "Lagos" is the city, not Laos.
+
+Rejected.
+
+- **Collect the window by BM25 text score.** BM25 scores a name field down for its length, and the best known places carry the most names (Roma's own and its "Rome", "Rom", "Rzym"), so by text score every small Rome would fill the window first.
+
+### Postcode agreement weights are counted per country
+
+Where. `PostcodeWeights` and `MATCH_AGREEMENT` in `src/search/mod.rs`, and `TextSearcher::postcode_weights` in `src/search/postcodes.rs`.
+
+Agreeing on a postcode weighs ln(m / u).
+Here u is the share of a country's addresses stating that postcode, counted per country from the Pack's own counts. m is one shared constant, 0.95, since no answer key exists to measure it per part, so the order rests on u alone.
+The log is natural so the weight adds to BM25's idf on one scale.
+A postcode most addresses state weighs next to nothing and never counts against a record.
+A record in a country is weighed by that country's counts, never by postcodes no country holds.
+
+Rejected.
+
+- **One global postcode weight.** It cannot fit both a UK postcode, a street's side, and a US ZIP, thousands of addresses.
+- **Counts over the whole Pack.** A code names a postcode only within one country (AU and NZ both have a "2110"), and a Pack covering more countries would make every postcode rarer.
+- **Log base 2.** BM25's idf is itself a natural log of a rarity, so natural log keeps one scale.
+
+### Rank window collects by text score and widens on ties
+
+Where. `TextSearcher::ranked_hits`, `TIE_WINDOW` and `RankKey` in `src/search/rank_window.rs`.
+
+Documents are collected by text score alone so the index can skip those that cannot make the window, and only the window is keyed.
+A house number, range and postcode are scored in the query so what the key ranks first scores first.
+When the window ends inside a run of equal scores, the run is collected whole up to TIE_WINDOW so the rest of the key can choose, such as "Richmond" the town among a hundred Richmond Roads.
+A run past the tie window, or a near-first search, keys every match, paid by such runs alone.
+A walk that spends the request's document budget stops and answers from the documents it read, and the tie run keys only as many documents as the budget has left.
+
+Rejected.
+
+- **Take the first window by score and cut.** Which tied documents made it is arbitrary, so "Paris" or the Main Street near the caller could be missed.
+
+### Words standing in for an area score a share of idf, not their own area BM25
+
+Where. `TextSearcher::stand_in_weights` in `src/search/queries.rs` and `AREA_STANDS_IN_BOOST` in `src/search/mod.rs`.
+
+A word that may name an area, where the query names none, scores AREA_STANDS_IN_BOOST (half) of its idf in the field a street is searched in, or in where records are when that is lower.
+Half of the idf ranks the stand-in below a word asked for where it belongs.
+"7 Lynn Place" is then the street, not a place in the New Lynn suburb.
+
+Rejected.
+
+- **Use the word's own BM25 in the where-a-record-is field.** "road" is rare among area names and common among streets, so "47 Mill Road" would find a Millton Park Road in a locality named Mill Road before Mill Road itself.
+
+## Building a Pack
+
+### A label node's Wikidata item is not trusted to name the boundary
+
+Where. `finish_place_merges` in `src/builder/osm/boundary.rs`.
+
+A boundary keeps its own Wikidata item.
+The item of a merged place point fills in only when the boundary has none.
+The strongest link wins, so a label node beats a name or Wikidata match.
+Matching happens for all points before any merge, so no result depends on arrival order.
+
+Rejected.
+
+- **Always take the label node's item.** A label node's item often names something else, such as the settlement inside a commune, the district a cadastral quarter shares its name with, or a historical region.
+
+### A stopped build is never deleted unasked, and an incompatible checkpoint is left for resume
+
+Where. `find` and `refusal` in `src/builder/resume.rs`.
+
+A new build that finds a stopped build asked neither to resume nor to start over refuses and says what was left and how to do either.
+Find does not clear a checkpoint just because it is incompatible.
+It lets the checkpoint reach resume's version check, because clearing it as unfinished would discard the saved build on --resume.
+
+Rejected.
+
+- **Delete or overwrite the leftover build automatically.** It would delete hours of work or fill the disk twice.
+- **Clear an incompatible checkpoint as unfinished.** It would discard the saved build when the user passed --resume.
+
+### The admin areas asset stores atoms
+
+Where. `src/builder/osm/areas.rs` and `src/builder/osm/areas/`.
+
+An atom is a connected face of the overlay with a constant chain of covering areas.
+Pinned osmium assembles the producer's outlines from the filtered snapshot.
+The producer preserves the original 1e-7 degree coordinate grid, assigns tiers, and overlays the repaired source polygons on the structured index grid.
+Each outer shell contributes its covered surface after subtracting its own holes.
+The area covers the union of those surfaces.
+A shared edge or vertex contributes all its incident chains.
+The producer compares the exported polygons with a census of the filtered snapshot.
+It records omitted IDs, identifies missing member ways, and reports unmatched endpoints from the snapshot coordinates.
+Completeness protects official country and subdivision outlines.
+A grouping made of other relations takes the union of its descendants' assembled outlines, found recursively through member relations.
+Its report entry records how many outlines were united and which members had none.
+An administrative relation whose type is neither boundary nor multipolygon would otherwise be dropped by osmium.
+The producer rewrites that type to boundary before one worldwide export and keeps the original tags for the census.
+Standalone place tags for a country, state, province, region or locality put its outline in the named-place tier, so it cannot take an official or settlement slot.
+Osmium's geometry diagnostics have no object IDs, so the report retains them separately from the source census.
+It verifies all country representative points against the stored atoms.
+
+The index locates 64 by 256 cell blocks.
+Each block stores an area table and independent geometry frames of 8 by 32 cells.
+A frame stores each border edge once, and its cells refer to those edges.
+Adjacent collinear pieces merge when both sides keep the same atom.
+Intersections and clipped endpoints retain exact fractional coordinates.
+Border cells refine above 64 edges to bound the point lookup scan.
+Frames use plain Zstandard at level 19, and every block has a SHA-256 checksum.
+Each numbered asset part is below 1 GiB.
+A Pack can replace the area table with record references and copy the compressed geometry.
+The producer decodes the stored frames before comparing lookups with the repaired source polygons.
+
+Rejected.
+
+- **Join the producer's member ways in og.** The October 26 r2 asset omitted two countries, including Russia, 22 regions and two subregions when the stitcher could not close their rings.
+- **Store and fetch one outline per area.** The per-area October 26 prototype repeated 254,041,484 of its 452,511,417 source segment occurrences.
+  Its data used 2,028,430,443 bytes with eight delta lanes and 2,621,402,978 with plain Zstandard.
+- **Filter atom bytes into eight delta lanes.** The clipped atom comparison used 6,180,782,464 data bytes with delta lanes and 2,290,489,467 with plain Zstandard.
+- **Store a clipped edge in every cell.** The verified cell-clipped asset used 2,193,832,670 data bytes.
+  Its 222,601,981 pieces included 20,752,026 fractional joins inside the fixed frames.
+- **Round intersections to the input grid.** Moving an intersection changes coverage at nearby input coordinates.
+- **Use Brotli 11.** It saved 16.8 percent of compressed bytes on a sample and took 2.5 times as long to decode.
+
+Evidence.
+
+The October 26 r4 asset uses 2,001,931,549 data bytes in two numbered parts and a 3,704,140-byte index.
+It contains 1,277,714 areas and 201,141,969 stored edges.
+The producer matched all 100,000,000 source-ring comparisons and all 396 country representative points.
+The export normalized the type of 2,009 administrative relations, assembled outlines for 1,590 of them, and 1,585 of those entered the asset.
+The October 26 r2 asset uses 1,997,161,034 data bytes in two parts and a 3,703,987-byte index.
+It contains 1,277,899 areas and 998,622 frames with 201,138,044 stored edges.
+Its compressed geometry occupies 1,771,371,256 bytes.
+The independent oracle matched all 100,000,000 decoded lookups.
+An empty-cache Illinois build fetched 11,959,807 bytes from the published r2 release, including the index.
+Delaware selected 7,476,013 bytes and Monaco selected 6,724,455 bytes from checksummed local copies of r2, including the index.
+
+### Admin levels get layers from tags and gap filling, per country
+
+Where. `assign_layers_by_containment`, `tagged_level_layers`, `conventional_admin_layer` and `compare_boundary` in `src/builder/osm/boundary.rs`.
+
+Every retained admin boundary at one level in a country takes that level's assigned layer.
+The country table supplies preferred layers where it has a verdict.
+For other boundaries, at least 10 place tags at the same level and 80 percent agreement supply a preference for that level.
+Without a table or tag preference, a level uses the convention for its number or fills an open layer.
+When candidates at one level prefer different layers, the shallower preference wins.
+A level whose preferred layer is held can move to the next deeper layer when it is free and no deeper level requests it.
+Otherwise the level shares its preferred layer and both boundaries remain available.
+When a broader country-region grouping takes Region from the official state level, the state keeps Region and the grouping uses Subregion.
+When both boundaries occupy that layer, the address's own matching place name ranks first, then the shallower level.
+Gap filling gives a locality layer to countries outside the table as well.
+Gaps are counted per country because a level means different things on either side of a border.
+They are not counted per chain, because one sparsely mapped region would then classify differently from its neighbours, which is how a relative-depth scheme goes wrong.
+Counting the whole level keeps neighbouring boundaries of one level in one layer.
+
+Rejected.
+
+- **Count gaps per individual boundary chain (relative depth).** One sparsely mapped region classifies differently to its neighbours.
+- **Maintain a per-country table only.** Countries nobody has looked at would get no locality layer.
+
+Evidence.
+
+Japan puts cities, towns, villages and Tokyo's special wards at level 7, tagging many place=city, town or village, and the wards of designated cities at level 8 with place=suburb, so 7 is locality and 8 lies below.
+An Australian extract has every suburb at level 9 and nothing at 8, so 9 becomes the locality layer that address queries match on, and without that an Australian Pack answers no structured query.
+A German extract fills 8, 9 and 10, so 8 keeps locality and 9 settles below it.
+The ACT has a district at 7 and suburbs at 9, and two spare levels in one country must take two layers.
+In Moldova, levels 3, 4 and 6 request region.
+Level 4 moves to subregion, then level 6 shares region with level 3 because subregion is held, while level 7 keeps district.
+In the Netherlands, level 3 shares country with level 2 because level 4 requests region, so the provinces keep region.
+
+### An area can hold more than one tier, but only when its tag contradicts its level
+
+Where. `TierSet` in `src/record/context.rs` and `boundary_tiers` in `src/builder/osm/boundary.rs`.
+
+Each area in a chain stores a set of tiers, one bit per layer, and sorts at its outermost tier.
+An admin boundary gains a second tier only when its place tag disagrees with what its admin level means.
+A place area never gains one, because it takes its layer from its tag and giving it both would say an island is also a city.
+
+Rejected.
+
+- **One tier per area.** Whichever tier is stored, the other true fact is gone, so a query for a city named Berlin and a query for the states of Germany cannot both be answered.
+- **Treat the place tag as a second role whenever it differs from the ranked tier.** The tag is what ranking reads to place a level, so every tagged suburb filed under two tiers.
+  It put every ACT suburb in both the neighbourhood and the sub-locality of its address.
+
+Evidence.
+
+Berlin is a German state by admin level and a city by tag.
+Tokyo is a city and a prefecture, Singapore a city and a country, Washington DC a city and a top-level region.
+
+### Best boundary per tier is found in one pass
+
+Where. `best_of_each_tier` in `src/builder/osm/boundary.rs`.
+
+One pass over the covering boundaries keeps the best of each tier and flags a tier wanted by two as ambiguous.
+Between administrative levels assigned to the same tier, the shallower level wins.
+Between the chosen administrative outline and named-place outline in a tier, the smaller area wins.
+The address's stated names break equal-area ties in that comparison.
+Settlement links still select and place towns relative to their enclosing areas.
+
+Rejected.
+
+- **One filtering pass per tier.** This runs for every record of the build, and a pass per tier allocated a vector for each of the ten tiers even though all but two or three are empty.
+
+### Pack builds get enclosing areas from atoms
+
+Where. `src/builder/osm/areas/reader.rs` and `BoundaryIndex::covered` in `src/builder/osm/boundary.rs`.
+
+An extract can omit member ways outside its outline.
+A Pack build selects blocks using the input footprint and verifies each downloaded block before caching it.
+It reads the assigned layers from area rows and matches label nodes from the input.
+Each record's point looks up its enclosing areas on the overlay.
+This lookup keeps the tier rules for choosing among the returned areas.
+Settlements represented by an area keep their points in the neighbouring-settlement and name tests used to measure a town dot's reach.
+A vote whose closest settlement of the stated name already has an area does not extend a different town's dot.
+A checkpoint names the selected blocks by checksum and restores them from the verified cache.
+An atom block exists only while building a Pack.
+
+The OpenAddresses source check uses membership when the point lies in a loaded block.
+For points outside those blocks, the input extent and the area bounds can still reject a row.
+A source sample weighs known membership against known non-membership.
+
+An area supplies a shared timezone when its bounds lie wholly in one zone.
+Other records in the area use their own point for timezone lookup.
+The bounds proof avoids giving the whole area a timezone when its unselected blocks may reach another zone.
+The area timezone is also used by records under that area, so a zone at the representative point alone cannot establish a shared zone.
+The October 26 measurement build with the 2026f timezone input omitted the zone for 15 of 2,927 area IDs shared with the Illinois main Pack, where their bounds cross a zone boundary.
+Of 121 area IDs shared with the Delaware main Pack, all kept their timezone.
+No common area in either Pack switched from one timezone name to another.
+
+Rejected.
+
+- **Close the extract's cut outlines.** The result would invent borders and discard areas on the far side of the cut.
+- **Fetch missing ways for each build as in #268.** Default builds would still depend on an external repair service for context.
+- **Publish an asset per region.** Each update would duplicate data, and custom inputs would have no matching asset.
+
+Evidence.
+
+The r2 build returned Cook County, Illinois and United States for 233 S Wacker Drive in both directions.
+The warm Illinois build opened zero network connections and downloaded zero bytes.
+Both builds verified all Pack sections and accepted 4,752,345 rows from 79 Illinois sources.
+
+### Boundary shapes live in a mapped scratch file in bands, not on the heap
+
+Where. `encode_shape`, `covers` and `Shapes` in `src/builder/osm/containment.rs`.
+
+Each built area is written to one scratch file as a block.
+The block holds its rings as OSM 1e-7 fixed-point coordinates and its edges filed into horizontal bands of equal height (about 16 edges per band, and a shape whose long edges would need more than 4 entries per edge halves its bands until they fit).
+A point test reads only the band its latitude falls in and casts a ray east across that band's edges.
+The file is memory mapped, so shapes take page cache the system can reclaim, not heap.
+
+Rejected.
+
+- **Keep built boundary shapes on the heap.** The boundaries of a planet hold several times the memory a build is given.
+- **Test a point against every edge of the shape.** An island drawn from a coastline of a million vertices would cost a million edge tests.
+  With bands it costs a few dozen.
+
+Evidence.
+
+Planet boundaries are several times the build memory budget.
+A coastline of a million vertices costs a few dozen edge tests.
+
+### Build plan costs are per item, from measured Germany and planet numbers
+
+Where. `plan_build`, `BuildPlan::refine`, `ADDRESS_SPILL_BYTES`, `BASE_UNTRACKED_BYTES`, `PACK_BYTES_PER_RECORD` and `derived_budget` in `src/builder/plan.rs`.
+
+A build is planned twice, before any work from the machine and input sizes, then again after each scan when items are counted.
+Every cost is per item, not per PBF byte, because a PBF byte of Germany holds four times the node references of a byte of Canada so no byte ratio fits both.
+Only the pre-scan estimate reads counts from bytes, at the densest input measured (Germany, 4,861,056,214 B), so it errs towards needing more.
+Per-item constants come from measurement.
+An address in the sorter is 88 B because New Zealand's spill measured 146 B with a copy of the record beside the key, while the key alone is 87.7 B on a million rows shaped like OpenAddresses and 70.5 B on the test Packs.
+Address book 33 B (32.8 measured), placed address 20 B (19.5), house sorter 50 B (49.6).
+Pack bytes per record is 102 (Germany 2,666,692,193 B for 26,131,991 records).
+Untracked heap is 256 MB base plus workers because Germany held 1.6 GB beyond its tracked peak with 24 workers, which take 1.5 GB of it, and the base doubles the rest.
+Before a scan, needs only warn, and only a count stops the build.
+
+Rejected.
+
+- **One cost ratio per PBF input byte.** Item density differs by a factor of four between Germany and Canada, so no ratio fits both.
+- **Keep a copy of the record beside the address key in the sorter.** New Zealand's spill measured 146 B per address that way against 87.7 B with the key alone.
+
+Evidence.
+
+Germany 4,861,056,214 B PBF, 26,131,991 records, Pack 2,666,692,193 B.
+Planet 95.4 GB PBF, 203.6 million boundary vertices, 409 MB heap, 6.05 GB shape file.
+Germany reads 3.2 billion node references against the planet's 1.75 billion, so the estimate errs high and still fits.
+
+### Checkpoints save cheap state whole and recompute what is cheaper to derive
+
+Where. `State` in `src/builder/osm/checkpoint.rs`.
+
+A checkpoint saves the cheap in-memory state whole and names the scratch files holding the rest.
+It does not save what is cheaper to compute again.
+The boundary index, context names and country codes are derived again from the saved boundary set and record ids in a fraction of the time the boundary stage took, and the node store's rank index from its bitmap in one pass.
+
+Rejected.
+
+- **Save the boundary index, context names, country codes and rank index in the checkpoint.** Each is rebuilt from saved data far faster than the stage that produced it, so saving them only adds checkpoint size.
+
+### Choosing a record's town and nesting around it
+
+Where. `BoundaryIndex::lies_inside`, `Candidate::cmp_alike`, `compare_side_by_side` and `around_town` in `src/builder/osm/boundary.rs`.
+
+Two areas that each cover the other's inner point are drawn over the same ground when the smaller is more than half the size of the larger, and lie inside neither.
+Containment is decided by whether the outer area covers a point inside the inner one, not by size alone, since size orders areas but does not prove one lies in the next.
+Among settlements of the same kind the smaller area wins, or the town point whose reach the record lies furthest inside, because a village drawn inside a city is part of the city.
+How well known a settlement is plays no part there.
+The best area and best point are found apart, and then the one the source names wins, else the more important, else the area.
+Ties break on the source object so one input gives one order.
+Areas the tiers put on the wrong side of the town move to a free tier on their own side.
+Among areas of the same size, the finer admin level counts as smaller.
+
+Rejected.
+
+- **Rank towns by how well known they are.** A house by one village's point is in that village, whatever the next village is called in other languages.
+- **Decide containment by area size alone.** A borough and its county are drawn over the same ground and neither lies inside the other.
+
+Evidence.
+
+A borough and its county are the same-ground case.
+The inner point of a municipality lies in one of the villages it is made of, which is still a part of it.
+A borough that is a city by its own tags yields to the better-known city point inside it.
+A Moscow district inside the city moves below it, and the county around a village moves above it.
+A merged municipality stays the town over the village it grew from.
+Town points are towns themselves and never inside another (Te Awamutu, Hamilton).
+
+### Country codes are interned in the layer ranking
+
+Where. `Countries` and `Countries::intern` in `src/builder/osm/boundary.rs`.
+
+Codes are stored once and every per-country map keys on a small index.
+Codes are lower-cased once per country, because the table is keyed in lower case and codes come off OSM tags in upper.
+
+Rejected.
+
+- **Key the maps on a String code.** It meant cloning a code per boundary per lookup, with hundreds of thousands of boundaries across a handful of countries.
+
+### Admin area downloads follow occupied cells
+
+Where. `Footprint` in `src/builder/osm/footprint.rs`, `address_cells` in `src/builder/osm.rs` and `load` in `src/builder/osm/areas.rs`.
+
+An extract keeps whole ways that cross its cut line, and its bounding rectangle includes areas with no input data.
+The footprint reuses the structured index grid with latitude rows 0.009 degrees high and longitude columns sized by latitude.
+It keeps the occupied input cells that intersect the extract bounds declared by its PBF header.
+Without declared bounds it keeps every occupied cell.
+Admin area block downloads use this footprint and one cell of each atom block that holds an address row to import.
+So every row is judged against the areas where it lies, even where the input holds no map data.
+Area records written to the Pack still come from the footprint alone.
+The scan reserves 32 bytes per distinct occupied cell and 128 bytes per nonempty input set before insertion.
+The reservation follows the clipped cells until area loading completes.
+Checkpoint writes charge the serialized footprint and reuse the existing sets during serialization.
+Resume charges the restored sets before refining the build plan.
+
+### OpenAddresses sources follow the areas a build names
+
+Where. `select` and `area_of` in `src/builder/addresses/openaddresses.rs`, `Tree::coverage` in `src/regions.rs`, `cover` in `src/builder/osm/areas/cover.rs`, `import_addresses` in `src/builder/osm.rs`, `--covers` in `src/main.rs`, and `extract_key` and `oa_sets` in `catalog/catalog.py`.
+
+The region catalog is the ground truth for which OpenAddresses sources a region holds, so a build takes its sources from the areas it names and never guesses them from its input data.
+`og build --region` names the region it downloads.
+`open-geocode pack build --openaddresses` and `--openaddresses-zip` need `--covers`, once for each area, given as a catalog region id or an ISO 3166 code, and refuse to start without it.
+The catalog derives the areas of every region the same way, from the admin areas asset and the outline Geofabrik cuts the region's extract by, with no region written by hand.
+`open-geocode areas cover` lists, for each outline, the countries and subdivisions whose interior point lies inside it and those whose cells touch it, and `catalog.py update geofabrik` runs it into `upstream/extract-areas.json` whenever it repins the outlines.
+A region with ISO codes takes its codes and every area whose interior point its outline holds.
+The `canada` extract holds Saint Pierre and Miquelon, so `canada` takes `FR-PM`, and the `france` extract holds Monaco, so `france` takes `MC`.
+A region without codes, such as a group of countries or a part of a country, takes every area its outline touches.
+A region leaves out the subdivisions of the countries it takes that its outline never touches, so `us` leaves out `US-PR` and the other territories, and `france` leaves out the overseas departments.
+The planet takes every source.
+Naming an area takes it back from another area's exclusions, so `--covers us --covers us/puerto-rico` takes Puerto Rico.
+A source is taken when its code equals or lies below a taken code and not below a left-out one, or when it is the country-wide source of a taken subdivision.
+A build of a catalog region keeps only the rows inside the region's outline, so a `us/california/norcal` build that takes the California sources leaves out their rows south of its cut.
+A build named by ISO codes alone has no outline, so it leaves out the rows inside a left-out area instead.
+A row is also kept only when the admin areas place it in its source's area, and an area clips rows only when the loaded areas hold it with every ring closed.
+`catalog.py` counts each region's sources with the same rule, and `each_catalog_region_takes_the_sources_the_catalog_counts_for_it` holds the two together over every region.
+
+Rejected.
+
+- **Guess the covered areas from the cells the input occupies.** A country counted only when every one of its subdivisions had a node in the cell of its interior point, and that point often lies on a border or in water. A US and Canada build lost 256 data sets with 31.4 million rows from Connecticut, Hawaii, Kansas, Nebraska, Rhode Island, South Dakota, Tennessee, Alberta, Manitoba, the Northwest Territories, Prince Edward Island and Yukon, and with them the Canadian country-wide source. A Norway extract lost Finnmark and the Norwegian country-wide source the same way.
+- **Take every area below a named country code.** The `us` extract holds no map data in Puerto Rico, yet a US and Canada build took 122,879 Puerto Rico rows from `us/pr/statewide`.
+- **Count a subdivision as covered when the input holds most of its occupied cells.** It needs the planet's occupied cells for every area, which the admin areas asset does not carry, and a share of map cells alone cannot tell a sparse region from a cut line, since a whole Norway extract fills 13% of Svalbard's cells while a Maryland extract fills 15% of Delaware's.
+- **Record each region's areas by hand.** Every hand list was a guess checked against a few extracts, and any extract nobody checked kept the wrong areas, such as `france` without Monaco.
+- **Take an area when its cells touch a region's outline.** Geofabrik pads each outline beyond the border, so `us` would take Mexico and every neighbour along its border.
+
+### Builds use one bounded reader for admin areas
+
+Where. `AtomFiles::open` and `AtomIndex` in `src/builder/osm/areas/reader.rs`.
+
+The builder verifies each cached block and validates its frames one at a time.
+It retains the shared row table and compressed frames, then decodes the requested frame on a cache miss.
+Town and street lookups run in frame order within each cache shard to reuse decoded geometry.
+Each shard charges its retained geometry and decoder workspace to the build budget.
+An unavailable interior point supplies no evidence that two overlapping areas are nested.
+An OpenAddresses source is rejected as outside only when a strict majority of its sampled points are known to be outside.
+Unknown coverage stays eligible for row-by-row checks.
+
+Rejected.
+
+- **Retain decoded geometry for every downloaded block.** A build may use only a few frames from a block, and planet builds cannot keep all decoded geometry resident.
+- **Read the pinned JSON index a byte at a time from an unbuffered file.** Parsing the verified bytes in memory avoids those reads and authenticates the data used by range selection.
+
+Evidence.
+
+The initial reader verified the index, then reopened it as an unbuffered file for JSON parsing.
+In the Monaco area-load sample, 48 of 68 user-CPU stacks passed through byte-at-a-time reads.
+Parsing the verified buffer reduced warm area-read time from 5.745 to 2.274 s in Illinois, 2.508 to 0.472 s in Delaware, and 3.007 to 0.153 s in Monaco.
+
+The r2 Illinois OSM-only build measured 30.527 s against 23.753 s on main across three alternating warm runs with eight workers on CPUs 16–23 and an 8,192 MiB memory budget.
+The restored United States context enabled 20,371 typed training rows and parser time rose from 3.776 to 6.107 s.
+Compact structured keys and in-chunk deduplication reduced the observed structured-index scratch traffic from approximately 168 MB to 9 MB.
+Structured indexing took 3.177 s with r2 and 1.387 s on main.
+
+### Dropped imported rows find their file by dataset id
+
+Where. `find_repeated_houses` in `src/builder/osm.rs`.
+
+Each dropped or disputed imported row is counted on its import file through a table from dataset id to import position, built once before the rows are read.
+Rows are not matched to their file by dataset name.
+
+Rejected.
+
+- **Scan the import names for every dropped row.** Far too many string comparisons on a single thread.
+
+Evidence.
+
+A planet build drops 332 million rows from 3,141 files.
+Scanning names per row costs 3.2e11 string comparisons on this one thread.
+
+### The address book retains only requested rows in a lookup
+
+Where. `BookFile::lookup`, `BookFile::map_items` and `BookLookup` in `src/builder/osm/book.rs` and `src/builder/osm.rs`.
+
+A record batch decodes each address or lending chunk it touches once and keeps just the requested rows while preparing records.
+Record writing reserves the full combined extent of the address and lending mappings only when at least half of the build budget remains for writers and merges.
+When that reservation cannot be taken, each parallel reader seeks in its own handle to the original scratch file instead.
+Up to one MiB per reusable read buffer comes from the fixed worker reserve so normal reads can proceed when the shared budget is full.
+A larger buffer needs a reservation for the excess before it allocates and releases that charge when the lookup ends.
+If parallel readers compete for that budget, the lookup retries one chunk at a time in book order after freeing their buffers.
+House collection and address placement decode sequential book chunks on several workers and deliver rows in book order.
+They hold four chunks per worker at a time so a consumer that spills never leaves a large stretch of decoded rows waiting in memory.
+
+Rejected.
+
+- **Keep every decoded row from every touched chunk.** A record batch asking for one row per chunk could hold 64 times as many addresses as it uses.
+- **Report any decode failure before delivering a wave.** A failure in the consumer of an earlier row must still surface first.
+
+### Address book workers split the merge at complete cells
+
+Where. `write_address_book` in `src/builder/osm.rs` and `ExternalSorter::finish_ranges` in `src/extsort/mod.rs`.
+
+Fresh address runs retain the first and last cell in each scratch block so workers can seek to sampled range boundaries without rewriting scratch.
+Each worker folds whole slash-number cells, and one writer consumes their batches in order and groups every 64 entries into a Book chunk.
+The writer reuses checked scratch payloads for rows whose fields the slash pass leaves alone, while encoding their Book sort keys against the previous row.
+Workers share the sort budget and reserve input buffers, bounded output batches and space for complete slash cells together before any worker starts.
+Old checkpoint runs have no in-memory block marks, so their ordered reader still handles them with the existing checked codec and scratch format.
+
+Rejected.
+
+- **Cut at a fixed row count.** A slash number can lose neighboring house numbers that vote on its interpretation.
+- **Write a temporary Book per range.** A global Book chunk can straddle a range boundary, and writing both copies increases scratch traffic.
+- **Let workers reserve memory just before publishing a batch.** A later worker can hold the space the first worker needs while the writer waits for the first worker.
+
+Evidence.
+
+The 28-worker USA run spent 2m57.6s writing the address book with one saturated reader decoding rows and parsing fields.
+
+### Scratch compression starts from measured throughput
+
+Where. `Scratch::choose_initial_level` in `src/extsort/scratch.rs`.
+
+Large Linux builds sample the scratch filesystem before opening any sorter run.
+The timed write includes syncing the sample, and the read frees the sample's cached pages first.
+Start at level 3 when either measured rate is below 32 MiB/s per worker, capped at 16 workers.
+The existing scratch pressure rule still increases compression when necessary.
+A failed measurement leaves the starting level unchanged.
+
+On saved spill frames for addresses and places, level 3 stored about 2 and 5 percentage points less of the raw bytes than level 1.
+The measured compression rate was 572 and 375 MiB/s per worker at level 1 and 382 and 249 MiB/s at level 3.
+These rates put the estimated break-even point for a write and read above 32 MiB/s per worker on both samples.
+
+### External sorter spill rules
+
+Where. `ExternalSorter`, `MIN_RUN_FRACTION` and `Spiller` in `src/extsort/mod.rs`.
+
+When the shared pool is full a sorter spills only once its buffer holds at least a sixteenth of its share, because smaller runs cost more than they free.
+The test counts items actually held, not capacity reserved ahead.
+A pool worker never hands a spill to the spill thread.
+It writes the run on its own thread, since a worker waiting on the spill thread could leave that thread no worker to sort on.
+The spill queue holds none, so the producer waits while one buffer is written and at most two buffers, both reserved, exist at once.
+
+Rejected.
+
+- **Count reserved capacity when deciding whether a buffer is worth a run.** One growth step of large items would cut a run after its first item.
+- **Always hand the spill to the spill thread.** A pool worker waiting on that thread could leave it no worker to sort on.
+- **A queue of waiting buffers.** It would allow more than two buffers in memory at once.
+
+Evidence.
+
+MIN_RUN_FRACTION is 16.
+The spill thread uses a channel of size 0, and the in-place write is taken when rayon::current_thread_index() is set.
+
+### Floor on the fair share of a spillable buffer
+
+Where. `MIN_FAIR_SHARE_BYTES` and `Budget::fair_share` in `src/memory.rs`.
+
+While buffers that cannot spill hold the pool (such as the node store while ways are assembled), each spillable buffer still gets at least 16 MiB.
+The floor is capped at half a fair share of the whole pool, so all floors together go at most half the limit over it.
+
+Rejected.
+
+- **Let the fair share fall to nothing when the pool is full.** A share of nothing makes a sorter write a run per item.
+
+Evidence.
+
+1.2 million street runs for the Netherlands at a 1 GiB budget.
+
+### Imported address rows repeat, dispute or stand alone by distance
+
+Where. `find_repeated_houses`, `KeptHouses`, `REPEATED_HOUSE_RADIUS_M` and `DISPUTED_HOUSE_RADIUS_M` in `src/builder/osm.rs`.
+
+One record answers for one house.
+An imported row within 100 m of a kept address of its house agrees with it and is dropped.
+A row beyond that but within 1 km of a kept address it does not contradict is dropped too.
+If the kept address came from another source, the two sources disagree, so the kept address keeps its point (OSM's when OSM has the house) and is marked disputed.
+If it came from the row's own source nothing disagrees, because one source places one house at several points, and the row only repeats the house.
+A row farther still, or stating another postcode, locality or area than every kept address near it, is a house of its own.
+The 1 km limit stays below half the 2 km street-group cell, so it never joins what the cell grid keeps apart as two runs of one street, and far below the spacing of the places a street name repeats in.
+Where two houses of one street name and number lie closer, the postcode or the locality tells them apart.
+Kept houses of one key are indexed by cubic cells on the unit sphere, so the same lookup works at the date line and the poles.
+The chord between two points is no longer than the arc between them, and each component of the chord is no longer than the chord itself.
+The grid checks every cell intersecting the query's coordinate ranges out to the radius divided by the Earth's radius, with a small margin for rounding.
+The distance test still measures the arc, and candidates are tested in insertion order so the first kept house wins a distance tie.
+House keys are partitioned across workers before sorting, so one worker still judges all rows for one key in the same order.
+Partitioned House runs start at zstd level 3 because smaller runs with the same rows can occupy more disk at level 1.
+They still use a higher level when the scratch ledger has raised it.
+Collection is capped per part, and completed parts release their collection registrations before asking for merge buffers from the shared budget.
+A part that can reserve all its run buffers merges directly, and several such parts may run together.
+When no waiting part fits, one part takes the available merge budget and one worker's remaining reserve on its own.
+A part that fits that allowance merges directly without rewriting its runs.
+Each merge on that path checks its read buffers against the remaining budget and one worker's reserve, with bytes already held charged first.
+One sorter restores address book order to the verdicts from all workers.
+
+At 2,000 MiB and 12 workers on Illinois, Wisconsin and Tokyo, both builds wrote 367,424,610 raw House bytes for 7,183,956 items at zstd level 1.
+The partitioned build wrote 28 runs and peaked at 250,002,040 compressed bytes.
+The baseline wrote three runs and peaked at 247,342,053 compressed bytes, with one merge pass in both builds.
+
+Rejected.
+
+- **Treat every row beyond the small repeat radius as a new house.** A large rural parcel's centroid lies a few hundred metres from its house, so the same house would appear twice.
+- **A radius larger than 1 km.** It would merge two villages' Hauptstrasse, or a rural road crossing a county line where the numbers start over, and join street runs the cell grid keeps apart.
+- **Call a same-source second point a dispute.** Japan's land ministry places a block or lot cut by a road or a river at several points and flags one representative in a column OpenAddresses drops.
+  Nothing disagrees, the row only repeats the house.
+- **Compare with every house already kept for a key.** The number of comparisons grows quadratically when the same street and number repeat across widely separated places.
+  The grid visits only the cells near each point.
+- **Give each merge the collection share.** In an earlier planet build the extra merge passes held old and new scratch at once and filled the scratch budget.
+- **Start all merges at once with the full allowance each.** Their buffers may exceed the shared budget once all parts are open.
+
+Evidence.
+
+A row geocoded to the wrong end of a street or to another town lies beyond the radius and is kept as the house it says it is.
+Examples are two villages' Hauptstrasse and Japan's lots cut by a road or river.
+In a planet build before the grid, one Houses worker accounted for 99.3% of samples in the profile window and spent 73.1% of its samples in trigonometric functions.
+The worker held approximately one full core for 13m40s of the 15m42s stage.
+The wide-area Pack test checks the exact kept and disputed rows from 515 imports sharing a key across more than 500 km, including a distance tie.
+
+### Join street ways within the locality, not per way
+
+Where. `join_streets` and `resolve_places` in `src/builder/osm.rs`.
+
+The ways of one street name are joined into one street record per area.
+OSM draws a road as a way per stretch between junctions, so without joining one road would be as many answers as it has stretches, told apart only by ids.
+Ways join within the locality they lie in when that is a settlement, else its district, so a street in a city's ward or local board is named by the city and joins across the wards.
+One name is many streets across a country, and a road crossing a town line is a street in each town.
+
+Rejected.
+
+- **One record per OSM way.** A road drawn as many ways would be many answers.
+- **Join all ways of a name across the country.** One name is many streets across a country.
+- **Join only within a ward.** A street in a city's ward must be named by the city and join across the wards.
+
+### Prepare joined street geometry in the name groups
+
+Where. `join_streets` in `src/builder/osm.rs`.
+
+Each name group prepares the joined street records on workers, including the geometry round trip used for records that stay in memory.
+The build assigns sequence numbers and pushes records into the sorter in the original group order so ties keep their order.
+
+Evidence.
+
+The USA build at `84bc155d` used 28 workers and a derived memory budget of 29,960 MiB.
+The main thread had 394 samples in geometry encoding in the first 50 seconds of `join streets`.
+Street containment and joining already ran across workers, as did zstd compression.
+The named-record encoder first appeared at 49.7 seconds near the end of street work, and the POI resolver appeared at 53.0 seconds.
+The captured street work called for moving geometry preparation into the existing groups.
+
+### Compare structured keys by prefix and finish independent files together
+
+Where. `Entry` and `merge` in `src/search/structured.rs`.
+
+Both sorts compare a cached big-endian prefix before looking at the rest of the key.
+When the prefix ties, the remaining bytes and any short key length preserve byte order, then the document or cell id breaks ties.
+The complete key remains the input to the FST and the scratch encoding.
+The by-cell file can finish beside the street and gazetteer files after the merge assigns all name ordinals and releases the shared list table.
+The Pack appends the finished files in section order.
+
+Evidence.
+
+The 28-worker USA build at `84bc155d` spent 7,112 of 26,858 samples in `memcmp` during the first structured-index window.
+The capture sampled both the chunk sort and the external merge.
+The structured key sorter wrote 379,869,711 entries across the stage.
+
+### Judge each imported row against its source's area
+
+Where. `import_addresses` in `src/builder/osm.rs` and `BoundarySet::areas` in `src/builder/osm/boundary.rs`.
+
+Each row of a file with a declared area is kept when the admin area atoms at its point hold that area, and left out, reported as outside_area, otherwise.
+A subdivision is held by an atom row with its ISO 3166-2 code.
+A country is held by an atom row whose country is that code, its own outline or one of its subdivisions, so a country the asset has no outline for is judged by its subdivisions.
+A point in a block the asset does not have lies in no area, so a row at sea is outside.
+An area judges rows only when the loaded atoms hold it and every one of its outlines closed.
+A row on the open part of an outline lies in no atom, so an area with an open ring keeps every row inside the extract bounds, as does an area the atoms do not hold.
+No sample of rows decides for the whole file, so a source whose early rows lie outside still gives every row that lies inside.
+Rows outside every extract's stated bounds are left out, and an extract that states none keeps every row.
+
+Rejected.
+
+- **Test a row against the bounding rectangle of its area, then the atoms only where the input has data.** A row in the notch of an L-shaped state lies inside the rectangle but outside the state, and where the input has no data no atom was loaded to tell.
+- **Keep a row the atoms cannot place.** A row at sea or in a block the input never loaded would pass as inside every area.
+- **Judge rows against an area whose ring did not close.** Rows on the open part would be dropped as outside the area although the source is sound.
+- **Hold a country only by its own outline.** A country the asset holds only through its subdivisions would lose every row, and Moscow lies in `RU-MOW` with no country.
+- **Drop a whole source when more than half of its first 1,000 rows lie outside its area.** A country-wide source sorted by region fills its first rows with one region, so a build of any other region in that country lost every row it should have kept. The Canadian country-wide source opens with 52,283 New Brunswick rows, so an Ontario build dropped all 6,245,417 of its Ontario rows. A row with swapped longitude and latitude that happens to land inside the area is kept, which costs one wrong row where the old check cost a whole province.
+
+Evidence.
+
+On the live planet Pack, a point in central Moscow has `RU-MOW` as its region and no country.
+
+### Names from merged place points go on the boundary's own record only
+
+Where. `BoundaryBuilder::merge_place_point` and `BoundarySet::place_records` in `src/builder/osm/boundary.rs`.
+
+Names gained from place points merged into a boundary are added to that boundary's own record as alternate names.
+
+Rejected.
+
+- **Add them as area names of every record inside the boundary.** It would bloat the text index.
+
+### Narrowest box around parts leaves out the widest empty stretch of longitude
+
+Where. `narrowest_box` in `src/util/geo.rs`; `narrowest_extent` in `src/builder/osm/containment.rs`.
+
+The box around several rings or lines is the narrowest one.
+The widest stretch of longitude that no part reaches is left out, so parts on both sides of the antimeridian make a box that crosses it.
+Each ring's own box never crosses the antimeridian.
+OSM draws an area over the antimeridian as one ring each side meeting at 180 and -180, and those two rings are one area.
+With two gaps of one width the box stays in one piece.
+
+Rejected.
+
+- **Plain west-most to east-most box over all parts.** Islands either side of the antimeridian that do not touch it would get a box spanning almost the whole world, though they are far apart the long way and near the short way.
+
+Evidence.
+
+Tests cover a ring ending at 180 with one starting at -180 (one area), islands either side of the antimeridian, and two equal gaps.
+
+### Nine admin tiers reserve deeper preferences
+
+Where. `assign_layers_by_containment` and `ADMIN_LAYER_ORDER` in `src/builder/osm/boundary.rs`.
+
+Admin boundaries rank into nine layers, with a sub-tier under each conventional tier.
+The assignment cursor leaves room for deeper levels as it places levels with free preferences.
+A level whose preferred slot is held can move one tier deeper if that slot is free and no later level requests it.
+Otherwise it shares its preferred tier, and the shallower level supplies the shown context.
+A country with more levels than slots can also share the last tier.
+
+Rejected.
+
+- **Five tiers, with levels competing for them.** The levels that lost the race were dropped from every address of the country.
+- **Let outer levels take the tier they prefer without reserving room.** An outer preference strands deeper levels at the innermost tier.
+
+Evidence.
+
+With five tiers, four of Germany's nine levels (three state_district, two city_district) were dropped from every German address.
+Taiwan calls its level 4 a city, which alone would spend six tiers before its five deeper levels are placed.
+Australia calls both its 9 and 10 a suburb, so 10 is the neighbourhood and 9 the sub-locality above it, where before one of the two was dropped.
+A Canada Pack with every level 2 to 11 has ten levels for nine tiers.
+
+### One sorter is capped in size because huge buffers are slower
+
+Where. `BuildPlan.sorter_bytes` and `derived_budget` in `src/builder/plan.rs`, and `MAX_DERIVED_BUDGET_BYTES` in `src/memory.rs`.
+
+The most one sorter may hold is capped at the derived budget ceiling, and the rest of the budget serves the node store.
+Sorting and indexing in buffers far larger than the CPU caches cost more than the spill they save.
+Germany with a 6.2 GiB budget scanned, joined and wrote records slower than with 1 GiB.
+The derived memory budget is clamped between MIN_BUDGET_BYTES and 1 GiB, and takes half of the usable memory below that.
+More memory than 1 GiB is not used even on a big machine, because sorting, hashing and indexing in buffers far larger than the CPU caches cost more than the spill they save.
+A small machine gets less, so the build spills sooner instead of paging.
+
+Rejected.
+
+- **Give each sorter the whole memory budget.** Germany at 6.2 GiB ran slower than at 1 GiB.
+- **Let the budget grow with the machine's memory.** Past 1 GiB a build gets slower, not faster.
+  Buffers far larger than the CPU caches cost more than the spill they save.
+
+Evidence.
+
+Germany, 6.2 GiB against 1 GiB.
+Germany with a 6.2 GiB budget took 57, 63 and 278 s to scan, join nodes and write records, against 49, 46 and 194 s with 1 GiB, on either allocator.
+It spilled 9.8 GB instead of 15.0 GB to an SSD that was never the bottleneck.
+
+### OpenAddresses job cache and download retries
+
+Where. `cached_job`, `store_job` and `RETRY_WAITS` in `src/builder/addresses/openaddresses.rs`.
+
+A job record is written beside its final name and kept only once it reads as a job, so a cut-off or garbled reply is never cached.
+An unreadable cached record is removed so the next build asks again instead of failing on it.
+A download that fails on the way (dropped connection, busy server) is retried after waits, because one stalled connect should not cost the rest of the build.
+
+Rejected.
+
+- **Fail the build on the first failed download or unreadable cached record.** A large build would lose everything fetched so far.
+
+Evidence.
+
+A Canada build fetches some 200 sources.
+
+### Postcode centre is a medoid of a hash-ordered sample, keyed by country
+
+Where. `Group::medoid`, `Accumulator` and `SAMPLE_POINTS` in `src/builder/osm/postcode.rs`.
+
+A postcode point is the sampled member address with the least total distance to the others (a medoid), not a mean.
+A real address is always returned, a few stray addresses do not move it, and it stays correct across the antimeridian where a mean of longitudes does not.
+The sample keeps the 16 member points with the lowest hashes, so the result is the same whatever order addresses arrive in and memory is bounded by the number of postcodes, not addresses.
+A medoid costs 256 great-circle distances per postcode and a country has hundreds of thousands of postcodes, so they are computed in parallel.
+Postcodes are keyed by country, never by input file, because a planet file holds AU and NZ "2110" apart and a country split over two extracts makes one of each code.
+Repeated identical points count once, so a block of flats does not outvote a street.
+
+Rejected.
+
+- **Mean of member coordinates.** A mean of longitudes breaks across the antimeridian and is dragged by stray addresses, for example one address mistagged with a Toronto postcode among Sydney ones.
+- **Keying postcodes by input file.** A planet file holds AU and NZ "2110" as separate postcodes, and a country split over two extracts would yield one point per extract.
+
+Evidence.
+
+AU and NZ both use "2110".
+256 distances per postcode, hundreds of thousands of postcodes per country.
+
+### Records that stay in memory are rounded as a spill would round them
+
+Where. `as_spilled` and `encode_geometry` in `src/builder/osm/spill.rs`.
+
+A geometry a sorter keeps in memory is passed through the spill encoding and decoding so it holds exactly what a spilled one reads back.
+Line vertices spill as 1e-7 degree deltas and are read back by a division that the node store's conversion does not always match to the last bit.
+Without this, a record kept in memory would differ from a spilled one, so a street joined from it would get another representative point and, near a border, another context.
+The delta encoding keeps the record store's precision without its range limit, so an out-of-range vertex fails the build the same way whether or not it was spilled, and non-finite vertices keep their raw bits for the same reason.
+
+Rejected.
+
+- **Keep in-memory geometry as converted from the node store.** It can differ from the spilled copy in the last bit, which changes a joined street's representative point and a border record's context.
+
+### Street ways of one name join within 50 metres
+
+Where. `JOIN_GAP_M` and `is_settlement` in `src/builder/osm/street.rs`.
+
+Ways of one name in one area whose ends lie within 50 m are one street.
+Ways of a road split at junctions share a node there, and a roundabout or a bridge named otherwise leaves a gap of tens of metres, while two roads of one name in one locality lie farther apart.
+A place counts as a settlement only by its OSM place= value, so an admin area that is none, such as a ward or a local board, is not where its streets are said to be.
+
+Rejected.
+
+- **Join only ways that share a node.** Roundabouts and bridges named differently leave gaps of tens of metres and would split one street.
+
+Evidence.
+
+0.0003 degrees of longitude is about 30 m, inside the gap.
+
+### The locality anchor and folded levels
+
+Where. `anchor_level` and `folded_levels` in `src/builder/osm/boundary.rs`.
+
+Each country has an anchor level for the locality tier, the tier an address query matches a town on.
+It is the outermost level the table calls a city, else the outermost below the district.
+When more levels lie above the anchor than tiers above locality, the outermost levels that claim no tier fold into the tier inside them and give up a tier of their own.
+Where two share a tier the smaller boundary wins it.
+The anchor is also given room to reach the locality tier, so an outer level that settles too deep cannot push it past its own.
+
+Rejected.
+
+- **Give every unnamed outer level its own tier.** The arrondissements took the locality tier and the communes the one below.
+
+Evidence.
+
+Australia's level 9 is tagged a suburb and is still the town an address names.
+France in the planet has levels 3 (France metropolitaine) and 5 (Collectivite europeenne d'Alsace) that no table row names, beside 2, 4, 6 and 7 above its communes.
+Nouvelle-Aquitaine beats France metropolitaine for the shared tier.
+A smoke test over the whole table checks that every country with a town fills locality, including sub-national extracts that have no level 2 boundary and know the country only from the ISO3166-2 tag.
+
+### The way pass classifies ways again instead of keeping them
+
+Where. `way_features` in `src/builder/osm/scan.rs`.
+
+The way pass classifies the ways a second time with way_features.
+A reread of the way blocks costs less than writing every kept way's tags to scratch and reading them back.
+
+Rejected.
+
+- **Keep each classified way between the passes by writing its tags to scratch.** Writing every kept way's tags to scratch and back costs more than rereading the way blocks.
+
+### Town reach is half way to the next town of its kind or bigger
+
+Where. `measure_reach` in `src/builder/osm/towns.rs`.
+
+A town reaches as far as the farthest address that names it and lies nearer to it than to any other town point of its kind or a bigger one.
+An address past the half way line is that other town's, or names a town of this name by mistake.
+Every town reaches at least half way to the nearest other town point, so a town no address names still holds the houses nearest it.
+
+Evidence.
+
+The code builds one tree per rank of towns of that kind and every bigger kind.
+
+### Which OpenAddresses sources a country or region takes
+
+Where. `select`, `area_of`, `dataset_of` and `licensed` in `src/builder/addresses/openaddresses.rs`.
+
+A country covered whole takes every source under its path, countrywide and the others alike, because they come from different publishers and need not cover the same addresses, and the build drops a row repeating an address another source has.
+A region takes the sources under its path (CA-ON takes the ones under ca/on/) and the country-wide sources of its country, whose rows it keeps only inside the region and the extract bounds.
+A source keeps its rows inside the one named area that took it, or inside its country when several named areas took it.
+A data set listed twice is taken once, at its latest job.
+Dataset names are computed from every needed source before licence filtering, so leaving a source out for its licence never renames another's records.
+
+Rejected.
+
+- **Leave the country-wide source out of a region.** A region then misses every address that only the country-wide source holds.
+- **Take only the countrywide source for a whole country.** Other sources come from different publishers and cover addresses it lacks.
+
+Evidence.
+
+CA-ON maps to the sources under ca/on/ and to ca/countrywide, kept inside Ontario.
+Datasets look like openaddresses:nz/countrywide.
+
+### Only admin levels 2 to 11 are areas of a Pack
+
+Where. `RANKED_ADMIN_LEVELS` and `provisional_admin_layer` in `src/builder/osm/boundary.rs`.
+
+An admin boundary at level 1, a supranational union, or at level 12 and up, past anything OSM ranks, is no area of the Pack.
+
+Rejected.
+
+- **Rank a union as an area.** It took the country tier of the country its centre lies in and pushed every level of that country one tier down.
+
+Evidence.
+
+With the union ranked, France became a region, its departments localities and its communes neighbourhoods, so its streets were labelled with their region.
+
+### One country code fills a whole extract, and otherwise a boundary takes the country around it
+
+Where. `country_of_each_boundary` in `src/builder/osm/boundary.rs`.
+
+Country codes come from the country boundaries, and from the `ISO3166-2` codes of the regions when an extract holds no country boundary.
+When an extract has at most one code, every boundary takes it, or none when there is no code, so the whole extract is ranked as one country.
+Otherwise a boundary keeps its own code, else takes the code of the country boundary that covers its representative point.
+A sub-national extract holds no level 2 boundary, so the region codes are the only country codes it has.
+Without them the per-country admin level table would be skipped for the whole extract, and every level would fall back to the convention, which is wrong wherever the country departs from it.
+
+Rejected.
+
+- **Guess a country per boundary when the extract keeps no usable country polygon.** It splits one country's boundaries into groups, and an off-convention level could then take a layer that a conventional level holds elsewhere in the same country.
+
+Evidence.
+
+A Tasmanian extract holds only the fragments of Australia's coastline that fall in its window, so Australia's polygon covers almost none of its boundaries.
+
+### House numbers written N/M are read from the plain numbers around them
+
+Where. `read_slash_numbers`, `fit` and `Votes` in `src/builder/osm/slash.rs`.
+
+A slash means different things in different countries.
+New Zealand writes a flat as unit/number ("10/1367" is flat 10 of 1367), and Poland writes a building spanning several numbers ("55/73") or standing on a corner.
+The reading comes from the plain numbers of the same street within 250 m, because a unit number is nowhere near them while both ends of a range are.
+Where one address cannot tell, the clear readings of its street, then of its grid cell, decide when 80 percent of them agree.
+A flat read as unit/number becomes number M with unit N.
+It is then found by its building's number, ranked by its unit, still found as written, and never placed as house N between its neighbours.
+Every other reading keeps the number as written.
+
+Rejected.
+
+- **Choose the reading by country.** No tag says which reading an address means, and `addr:country` is seldom set.
+
+### An address's locality is the first of city, town, village and hamlet it states
+
+Where. `LOCALITY_KEYS` in `src/builder/osm/address.rs`.
+
+The settlement an OSM address lies in is read from `addr:city`, `addr:town`, `addr:village` and `addr:hamlet`, and the first one stated wins.
+A rural address often names the small place it is in instead of a city.
+
+Evidence.
+
+About 237,000 of New Zealand's addresses state only an `addr:hamlet`.
+
+### A timezone is answered only where the zone file names exactly one
+
+Where. `Timezones::at`, `Timezones::of_area` and `ZONE_FILE_PRECISION_DEGREES` in `src/builder/osm/timezone.rs`; `Zoning::stamp` in `src/builder/osm.rs`; `Reader::timezone` in `src/pack/mod.rs`.
+
+The zone file is read one feature at a time, and each zone goes to a shape file as areas do, so the heap holds the largest zone while it is read and then only names and boxes.
+A point gets a zone only where the file names exactly one.
+An area gets a zone only when it lies wholly in one.
+A record takes the zone of the most specific area of its chain that has one.
+It stores a zone of its own, found at its point, only when no area of its chain lies wholly in one zone, so records in an area two zones share differ by that zone alone.
+The file writes six decimals of a degree and OSM writes seven, so a border both draw may be two lines up to 1e-6 degrees apart.
+An area outline is tested against a zone within that tolerance.
+
+Rejected.
+
+- **Pick one zone where the file names two.** The file draws a few disputed regions under two zones, and there neither zone is a fact.
+- **Test area outlines against zone borders exactly.** An area ending at a border both files draw would seem to reach into the next zone.
+
+### ZIP code areas of a county build come from the county's Census faces
+
+Where. `add_zcta` in `src/builder/osm/tiger.rs`.
+
+A TIGER build reads ZCTA codes from the faces files of the counties it covers.
+Those faces carry the ZCTA code beside their other geocodes.
+
+Rejected.
+
+- **Fetch the national ZCTA polygons.** The county faces already carry the code, so a county build need not fetch them.
+
+### A TIGER build downloads its archives first, from the Census website or its FTP mirror
+
+Where. `fetch_archives`, `fetch_to_cache` and `download` in `src/builder/osm/tiger.rs`, and `Run::start` in `src/builder/osm.rs`.
+
+A TIGER build downloads its archives before it scans the map, so a download that fails stops the build in minutes instead of after its longest steps.
+It takes the address range and faces archives of every county whose outline overlaps the bounding box of an input, and the block archives of their states.
+The counties the build reads later are those with a street in the Pack, and those lie inside the inputs, so the build reads nothing it did not download.
+An archive in the cache that opens as a Zip archive is not downloaded again.
+Each archive is written to disk as it arrives and stored only once it opens as a Zip archive.
+The Census website answers some downloads with a rejection page and status 200, and its CDN serves that page for days, so the build fetches an archive from `ftp2.census.gov` whenever the website errors or sends anything else.
+The mirror holds the same tree and answers over IPv6 first, so the build uses extended passive mode, which works over IPv4 and IPv6.
+
+Rejected.
+
+- **Download each archive when its step reads it.** A refused archive stopped a US and Canada build after 28 minutes, and a planet build would stop hours in.
+- **Retry the website with a query string that misses the CDN cache.** The website's firewall refused the requests in the first place, and the mirror answered while it did.
+
+### A chain's Wikidata item gives a place no importance
+
+Where. `brand` in `src/builder/osm/poi.rs`; `prominence` in `src/builder/osm/tags.rs`.
+
+A POI's `brand:wikidata` is kept on its brand.
+Only the place's own `wikidata` or `wikipedia` counts toward its prominence.
+
+Rejected.
+
+- **Count the brand's item as the place's own.** The item is the chain's, never the place's.
+
+## Reading OSM data
+
+### Admin levels come from a per-country table, not code
+
+Where. `verdict` and `AdminLevels` in `src/builder/osm/admin_levels.rs`.
+
+Which layer each admin level is comes from a vendored table read the same way for every country, with rules by OSM id (London is a city), by level inside another boundary (a level 10 inside Berlin is a neighbourhood), by designation (a British unitary authority is a district) and by level (Germany's 5, 6 and 7 are districts, 8 cities).
+A country or level the table does not list keeps the layer the boundary code gives it.
+A group of regions (関東地方) counts as a region because queries name it, and a record keeps the smaller region (its prefecture) as its own.
+A country described only down to its regions (the UAE and its emirates) has no locality tier, and no ranking can invent one.
+
+Rejected.
+
+- **Invent a locality tier by ranking when the table has none.** No ranking can invent a tier the data does not describe.
+
+Evidence.
+
+Germany's levels 5, 6, 7 and 8, London, Berlin level 10, the UAE emirates and 関東地方.
+
+### Admin tiers are deeper than the conventional five and search as their parent tier
+
+Where. `PlaceLayer` and `PlaceLayer::record_layer` in `src/record.rs`.
+
+The place tiers include SubRegion, SubDistrict and SubLocality between the conventional ones.
+Germany maps nine admin levels, three of them state_district and two city_district.
+With one tier each those collapse and all but one boundary of each is dropped from every German address.
+A Sub tier is stored and searched as the tier above it, so a query for a district still matches a subdistrict, while the exact tier is kept on the context entry that the response reports.
+Place sorts last because it is no admin tier, since an island can be smaller than a locality or larger than a region.
+Tier discriminants are the on-disk encoding and cannot be renumbered without a version bump.
+
+Rejected.
+
+- **One tier per conventional level only.** German addresses would lose all but one boundary of each of the repeated levels.
+
+Evidence.
+
+Germany has nine admin levels, three state_district and two city_district.
+
+### Closed-for-good objects are not POIs, and POIs also emit address records
+
+Where. `emit_poi` and `is_poi` in `src/builder/osm/poi.rs`.
+
+A lifecycle prefix such as disused, abandoned, was, demolished or razed makes a different key that no preset reads.
+Something closed for good is therefore no place, and no record can claim it is closed.
+A POI that states a valid address also emits an address record, because address search reads addresses alone and would otherwise miss every house only a POI states.
+
+Rejected.
+
+- **Keep lifecycle-prefixed objects as POIs flagged closed.** No preset reads those keys, so the record could never say it is closed.
+- **Leave a POI's address only on the POI.** Address search reads addresses alone and would miss every house that only a POI states.
+
+Evidence.
+
+The prefixes tested are disused, abandoned, was, demolished and razed, with a pub named De Pindol as the example.
+
+### Node store keyed by rank in a bitmap of needed ids
+
+Where. `NodeSet` and `Locations` in `src/builder/osm/locations.rs`.
+
+The scan marks every node a kept way or multipolygon POI references in a bitmap over the id space.
+The node pass keeps only the coordinates of marked nodes, appended in id order, and a node's slot is its rank (the number of marked ids below it), answered by a popcount index in a few word reads.
+Marked ids the input lacks are unmarked as the pass goes so ranks stay dense.
+This costs 8 B per needed node plus 0.13 B per id of the id space, and og needs about one node in seven.
+Coordinates are memory-mapped from scratch when the budget cannot hold them.
+After the mapped node pass clears missing ids, sparse bitmap chunks become sorted 16-bit offsets wherever the offsets and their directory use less memory than the bitmap.
+The bitmap serves concurrent marking, so the memory savings begin after the node pass finds the needed coordinates.
+The dense rank path remains in use for dense chunks and for coordinates held in memory.
+A checkpoint still stores the same bitmap words, and mapped restore builds the compact directory as it reads those words.
+The number of restored ids must match the saved coordinate slot count.
+
+Rejected.
+
+- **Sort references and coordinates by way id through scratch.** It wrote 21 B per reference to scratch twice over.
+- **Store every node, as dense and sparse index stores in other OSM tools do.** Costs 16 B per stored node and stores nodes no way needs.
+
+Evidence.
+
+8 B per needed node plus 0.13 B per id, against 21 B per reference written twice by the sort approach.
+About one node in seven is needed.
+The IWT squeeze with a 256 MiB builder budget reached its 1,690 MiB cgroup limit during ways assembly on `67109f8`.
+The baseline retained a 837 MiB node bitmap for 84.5 MiB of mapped coordinate slots, and the capped run read 89.8 GiB while the way input barely advanced.
+
+### Import Overture Places through DuckDB and resolve matches against OSM
+
+Where. `current_release`, `query`, and `RawPlace::place` in `src/builder/places/overture.rs`, `Place` and `Identity` in `src/builder/places/mod.rs`, `overture_bounds` in `src/builder/osm/pbf.rs`, `same_imported_place` in `src/builder/osm/poi.rs`, `Run::import_overture` in `src/builder/osm.rs`, `Writer::write` in `src/pack/record_store.rs`, and `Catalogue::find_id` in `src/pack/ids.rs`.
+
+`--overture` reads the current supported Places release through DuckDB. The query projects the fields OG uses and prunes by the footprint's bounding boxes. `Footprint` clips the points to the supplied polygons. Regional builds publish compressed candidate rows only after a complete query, keyed by release and footprint so the same inputs can be replayed when admission rules or POI matching change. OG admits only reviewed provider and licence combinations and carries the notices and original GERS IDs in the Pack.
+
+The query engine takes up to 64 MiB per build worker from the available budget, with a 256 MiB minimum and a 2 GiB ceiling.
+A smaller allowance reduces the query thread count.
+The reservation lasts until the query process exits, and cached rows need no reservation.
+The shared-pin aggregate can use several workers because the order of its coordinate groups has no effect on the join.
+The final scan uses one worker and disables read-ahead to keep the row order used to break ties during the build.
+A trial with parallel workers in both parts returned the same raw row set for Washington DC in a different order.
+
+On a cold build, the Overture query starts before the OSM passes when the existing shared build budget and scratch forecast leave room.
+Regional builds write the same temporary zstd candidate file in the cache directory and account for that volume's free space.
+The file becomes the regional cache only after the import stage has used the rows successfully.
+A worldwide build counts the new temporary file against scratch and removes it as soon as replay finishes.
+The import stage checks the footprint and verification stamps again, applies publication policy and assigns the normal record sequence in query order.
+It reports a query error after using any earlier rows, as with a synchronous query.
+Temporary files are excluded from the checkpoint, so a resume before import checks the published cache and starts another query when needed.
+A warm cache leaves the engine unreserved.
+If the background file reaches its allowance, the import stage runs the query in place with its usual resource limits.
+
+The 28-worker cold USA build spent 10m22s in Overture after 8m04s in earlier work.
+
+The raw confidence floor is 0.80 with a 0.77 Foursquare exception. A 16-area sample of release 2026-11-18.0 found 34,468 eligible Foursquare-rooted POIs at exactly 0.77. Seattle kept 69% of eligible Foursquare-rooted candidates at 0.80, while each sampled area outside the US kept none. A release-specific review must confirm the normalized name and pin within 15 meters, or the record must come from an AllThePlaces store locator with an address and a POI name containing its brand. The Seattle sample included unbranded municipal inventory such as maintenance sites classified as parks and branch records with only a neighbourhood as a name. Other contributing datasets can appear only as field provenance and may share upstream records, so their presence cannot establish an independent confirmation.
+
+An exact coordinate with 25 or more rows of differing names requires individual review. The check covers the raw rows, including those removed by the category and confidence filters. This catches registered-office piles even when some entries resemble restaurants or reach high confidence. Reviews can admit genuine co-located places individually. The Pack build report counts records rejected for shared pins and missing corroboration.
+
+`poi_merge::resolve` uses the existing disk-backed sorter to put canonical OSM places and Overture candidates into geographic tiles. OSM places within the search radius of a tile edge appear in both tiles. Each Overture candidate is evaluated once against nearby OSM places, including across primary names. The category must agree and conflicting branch or business identifiers rule out a match. A postcode from a duplicate OSM feature can veto a match when the chosen feature has no postcode. That evidence travels in the matching copy so the Pack retains the chosen address. A point inside the OSM outline or a brand match within 15 meters can corroborate a shared name. A matching phone and branch address can corroborate a match across names. A candidate that matches several OSM places stays separate, as do several Overture records that could all match one OSM place. The uniquely matched OSM record keeps its source record and gains a GERS lookup alias.
+Imported Places have searchable name, category and locality. Their supplied address is result metadata. The Seattle baseline's rooftop result for 1000 4th Avenue fell behind an address-range estimate when imported Places entered the address index and parser training. Keeping Places out of those inputs preserves the address corpus.
+
+DuckDB already reads GeoParquet for the region catalog. The native Apache Parquet reader considered for the builder pulled in a dependency the current Cargo licence policy rejects and another flagged by the advisory check. Reusing DuckDB keeps Parquet and geospatial query code out of the Rust binary.
+
+The Linux release size check permits growth of up to 1%. The Overture build with the plain OpenAddresses licence catalog grew by 1.087%. The binary embeds a compressed copy of the licence catalog, using the same zstd decoder and source parity check as the category catalog.
+
+### OSM POI duplicates merge on exact keys
+
+Where. `resolve`, `one_place` and `conflict` in `src/builder/osm/poi.rs`.
+
+Entity resolution for OSM POIs is blocked by name and uses exact keys only. Overture matches follow the rules in the preceding decision.
+Two records are one place when nothing conflicts and one rule holds.
+The rules are the same Wikidata item, or the same kind with one point inside the other's outline, or the same kind and address, or the same kind drawn with a shared node (a canal in pieces).
+A shared Wikidata item alone is not enough.
+Records that state different addresses, items, websites, phones or refs are two places whatever else they share.
+Each record joins the leader, never another member, so a run cannot chain.
+Merged ids stay as aliases.
+A wrong merge hides a real place while a missed one only shows it twice, so the rules lean toward not merging.
+
+Rejected.
+
+- **Merge by same name plus distance.** Same name and distance mostly join different things, such as chalets 9B and 9D, two pubs facing each other, or both sides of a bus stop.
+- **A shared Wikidata item alone as proof of one place.** An organisation tags every one of its offices with its own item.
+- **Center clustering where a record can join any member.** A run of records could chain into one place.
+  Joining only the leader prevents that.
+
+Evidence.
+
+Examples are chalets 9B and 9D, two pubs facing each other, both sides of a bus stop, a canal drawn in pieces, and an organisation whose every office carries one item.
+A chain's name group holds thousands of copies, so outlines are held in an R-tree to keep each test to the outlines that could cover the point.
+
+### PBF blobs are read through a buffer that survives seeks
+
+Where. `Buffered` in `src/builder/osm/pbf.rs`.
+
+The PBF reader keeps its buffer across a seek to a position the buffer already holds.
+The blob reader seeks to every blob it is asked for, and the blobs of one kind mostly follow one another.
+
+Rejected.
+
+- **The standard `BufReader`.** It drops its whole buffer on any absolute seek, so reading the blobs of one kind read the file again, buffer by buffer, for each blob.
+
+Evidence.
+
+A test pins that `BufReader` reads its buffer again after an absolute seek to a byte it already holds.
+
+## Pack format
+
+### Admin context is a variable-length chain, not a fixed tuple of slots
+
+Where. `AdminContextTuple` in `src/record/context.rs` and `MAX_CHAIN` in `src/pack/context.rs`.
+
+A record's context is the chain of areas it lies in, outermost first, with a length that follows the country's hierarchy.
+The build keeps every boundary, and the lossy step moves to the response, where it is recomputed per request and costs nothing permanent.
+Chains are interned and a record stores only the chain id.
+A chain is bounded at 32 entries so a corrupt length cannot drive a huge allocation.
+Chains vary in length, so offsets are walked once at open.
+
+Rejected.
+
+- **A fixed tuple of named slots (the first format held six slots).** It has to choose which of a country's levels to keep, and the dropped ones are gone from every address in that country for the life of the Pack.
+
+Evidence.
+
+Germany maps nine admin levels and Monaco two.
+
+### Country and place areas contribute only their main name to record text documents
+
+Where. `indexed_area_names` in `src/pack/mod.rs`.
+
+A record's text document carries every name of each area it lies in, except the country and the place area (an island), which are indexed by their primary name alone.
+The parser's dictionaries still hold every name.
+
+Rejected.
+
+- **Index every language name of the country and place on every record.** A country or an island has hundreds of names, one per language, and every record in it would carry them all.
+
+Evidence.
+
+Hundreds of names per country or island, one per language.
+
+### Publishing keeps old generations and sets keep before CURRENT can name the new one
+
+Where. `publish` in `src/pack/publication.rs`.
+
+Old Pack generations are kept when CURRENT moves because running servers may still map them.
+The pointer is written under a unique temporary name so simultaneous builders never share writes.
+The keep flag is set the moment CURRENT may name the generation, so a later failure never deletes the Pack that servers are told to open.
+Before the switch the Pack is opened with the serving readers, verified, and its text documents are checked to cover every record once.
+
+Rejected.
+
+- **Delete previous generations on publish.** Running servers may still have them mapped.
+- **A fixed shared pointer file name.** Simultaneous builders would share writes.
+
+### Record store interns strings per segment and writes address runs as continuations
+
+Where. `SEGMENT_RECORDS`, `DICTIONARY_BUDGET_FRACTION` and `AddressRun` in `src/pack/record_store.rs`.
+
+Strings are interned per segment, not in one dictionary of every distinct string of the input, so the build holds only one segment's dictionary in memory.
+A segment ends after SEGMENT_RECORDS records or once its dictionary uses its share of the build budget (one eighth), whichever comes first, and only between blocks, so a continued address reads its anchor's strings from the same segment.
+Records are in Hilbert order, so a segment covers one area and most of its strings are its own.
+Only widely shared ones (countries, regions) repeat across segments.
+The string table uses FxHash, not SipHash, because every string of every record is looked up on the one thread that writes records in order, and the strings come from the build's own input file.
+An address that states the same street, place, areas, locality, region, postcode, country, street postcodes, building and admin context as the one before it in its block is written as a continuation holding only number, unit, point and id as small deltas.
+The run's first address in the block, its anchor, holds every shared field, so any record decodes from its own block.
+
+Rejected.
+
+- **One global string dictionary for the whole build.** It would keep every distinct string of the input in memory.
+- **SipHash for the string table.** Input is the build's own file, so hash-flooding resistance buys nothing on a hot single-threaded lookup.
+
+### Record writing runs three jobs on their own threads, and the text merge starts early
+
+Where. `Writer::commit_stream`, `Merging` and `Sealing` in `src/pack/mod.rs` and `Writer::add_batch` in `src/pack/text_index.rs`.
+
+Persistent writers for the dictionaries and text index work beside the record store and spatial writer, and each takes batches in order.
+The text writer renders completed address groups in parallel while preserving one document at a time submission order and index segment boundaries.
+It renders on its own thread when the caller is already on a Rayon worker, since the caller may use a separate pool.
+The last address group of a batch stays open so the next batch can extend it.
+Merging the text index's segments is most of sealing and runs on one thread, so it starts at once beside the parts sealed before it.
+The sealing checkpoint waits for the text parts to commit and release their writers, then syncs those immutable directories while the merge writes its own directory.
+Record sealing goes on while the merge runs, and the Pack still receives the record store, text and spatial sections in order.
+A checkpoint includes the merged directory only after it is complete, so a resumed build can reuse committed input parts and replace any partial merge.
+
+Rejected.
+
+- **Feed the three consumers from one thread in turn.** They read none of each other's state, and one thread feeding them in turn bound the whole step.
+
+### Records are stored in Hilbert order, not Morton order
+
+Where. `hilbert_key` in `src/util/hilbert.rs`.
+
+Records are ordered along a Hilbert curve so neighbours on the map are neighbours in the Pack.
+A reverse lookup or a batch of nearby addresses then touches a few adjacent pages, and delta-encoded coordinates stay small.
+Latitude is stretched by 2 before indexing so the grid is square, since longitude spans 3.6e9 units and latitude 1.8e9.
+
+Rejected.
+
+- **Morton order.** It has long jumps at quadrant boundaries, which Hilbert does not.
+
+Evidence.
+
+Longitude spans 3.6e9 units and latitude 1.8e9 before stretching.
+
+### Scratch ledger degrades by compressing harder, and Windows scratch files are marked temporary only while they fit the cache
+
+Where. `Scratch` and `raise` in `src/extsort/scratch.rs`.
+
+A refused reservation steps zstd through levels 1, 3, 6 and 9.
+Level 1 compresses at several hundred MB/s per core, and past 9 the gain is small and the cost steep.
+Only after that does the build stop.
+Scratch files are synced only once a checkpoint names them.
+On Windows they are marked temporary only while what was spilled fits the page cache the build leaves free, because the lazy writer then keeps them in memory, but past that it would push the Pack and the input out of the cache.
+Retired files give way first, and the checkpoint they belong to is given up, never the build.
+Peak counters read first before fetch_max, because a written block rarely moves a peak and fetch_max takes the cache line exclusive even when it does not.
+
+Rejected.
+
+- **Mark every scratch file temporary on Windows.** Past the free cache size it would push the Pack and the input out of the cache.
+- **Compress above level 9.** The gain is small and the cost steep.
+- **Call fetch_max on every block.** It takes the cache line exclusive even when the peak does not move.
+
+Evidence.
+
+Level 1 compresses at several hundred MB/s per core.
+
+### Spatial index gives lines and context points their own trees
+
+Where. `LINES`, `BLOCKS` and `CONTEXT` in `src/pack/spatial_index.rs`.
+
+There are three packed R-trees. spatial/blocks has one box per record block around its point records, so a query decodes the blocks near it whole, which takes microseconds for 64 records, and a box per block costs a fraction of a byte per record. spatial/lines has one box per street or interpolation line, because one long road would stretch a block's box over every query along it. spatial/context has one box per place and postcode point, so wide-radius admin lookups pass over the address blocks.
+
+Rejected.
+
+- **Put lines inside the block boxes.** One long road stretches a block's box over every query along it.
+
+Evidence.
+
+Decoding a 64-record block takes microseconds.
+
+### Stable ids cover only OSM objects, via a perfect hash that stores no id
+
+Where. `key`, `build` and `find` in `src/pack/ids.rs`.
+
+The id lookup holds only OSM places, areas and streets.
+Imported OpenAddresses rows are left out (key returns None for a Row), because their row ids renumber every release, so a saved one would open another house.
+A street answers to any of its ways' ids, since a map tile names the way a tap lands on.
+The lookup stores no ids.
+A minimal perfect hash (FMPHGO from the ph crate, about 2 to 3 bits an id) maps each id to a slot holding its first block number.
+Because the hash also sends unknown ids to some slot, a lookup checks the record's own id.
+An object that is records in several blocks (a way that is both a POI and a district) has its other blocks listed apart, by key.
+
+Rejected.
+
+- **Stable ids for imported OpenAddresses rows.** Row ids renumber every release, so a saved id would open another house.
+
+### Text index layout choices for ranking and compression
+
+Where. `CHUNK_DOCUMENTS`, `Fields::place_name_text`, `unique_words`, `Document::from_record`, `PostcodeAreas` and `Writer::add_document` in `src/pack/text_index.rs`.
+
+Documents arrive in Hilbert order and each part takes 8,192 in a row before the next part takes the next ones, so every posting list runs in long stretches of the map, which pack into far fewer bits than the one-by-one spread of a many-thread writer.
+Place-name text is its own field apart from address fields so a word common in shop names stays rare among street names, while context stays shared because one list of a town's neighbours compresses far better than two.
+Each word of a record counts once, since without field norms a repeat such as "Walmer Road Parkette, 227 Walmer Road" or "Upper Queen Street" also named "Belgium Street" would add to its score and a record would outrank the one a query names on repetition alone.
+What a record is and where it is go to separate fields so a name word is not matched by an area's name ("Kingston Road" by an address in Kingston, "Danforth Avenue" by one in the Danforth neighbourhood).
+The where field holds locality, region, country, postcode and context names because a POI name alone rarely identifies one place ("Tim Hortons") and most addresses carry no addr:city.
+Postcode centroids rank a record that states no postcode by its nearest one, since most addresses state none and a query's postcode could otherwise rank only the few that do.
+Documents are added one at a time so Tantivy's bounded indexing queue blocks the producer when the indexer falls behind, where a batch would be one message and the queue would hold thousands of batches.
+
+Rejected.
+
+- **One shared field for all names and address text.** A word common in shop names would be common among street names too.
+- **Feeding documents to the indexer in batches.** A batch is one queue message, so the queue would hold thousands of batches and every record of the build.
+- **Count repeated words with field norms off.** Repeats would add to the score so repetition alone could outrank the named record.
+- **Rank postcode only from stated postcodes.** Most addresses state none.
+
+### Area word postings live in their own section as run-length bitmaps
+
+Where. `src/pack/context_postings.rs`, `Writer::compact` in `src/pack/text_index.rs` and `src/search/context.rs`.
+
+The `context_text` field is still indexed by Tantivy while a Pack is built, then its postings move out of the merged segment into `text_context/terms` and `text_context/postings`, and the field's parts are cut from the segment's `.idx`, `.term` and `.pos` files.
+A town's or country's word is on every record in a long run of documents, and Tantivy spends bits on each one, while a bitmap in the standard roaring layout stores a run as two numbers.
+Each list is stored once however many words share it, a word on one document is kept in the term map's value, and a short list is kept as gaps where that is smaller than a bitmap.
+Queries on the field go through `ContextTermQuery` and `ContextPrefixQuery`, which give the same documents, `size_hint` and BM25 scores as `TermQuery` and a one-word `PhrasePrefixQuery`, so every combination with other clauses scores and orders as before.
+
+Rejected.
+
+- **Share equal lists inside Tantivy's own files.** Tantivy's term dictionary stores only where each list starts and takes its end from the next word's start, as a delta from the first word of its block, so a word cannot point at another word's list.
+- **Inline single-document words, one dictionary for all fields, or Elias-Fano lists in the other fields.** Tantivy keeps one dictionary per field, reads every word's list from the postings file and has one fixed list codec, so each needs a fork of Tantivy.
+- **Move every field out of Tantivy.** As bitmaps the other fields shrink by 4 percent together, against 80 percent for `context_text`.
+- **Depend on the `roaring` crate to build the bitmaps.** og reads the layout itself to seek without decoding a list.
+
+Evidence.
+
+On planet with equal lists shared, the 2,125 MB of `context_text` postings become 435 MB, and the other fields together go from 4,316 MB to 4,142 MB.
+On the Denmark OSM extract of 2026-11-28, built with `RAYON_NUM_THREADS=16`, `.idx` goes from 20.4 MB to 12.4 MB beside 0.8 MB in the two new sections, and the Pack from 121.4 MB to 114.0 MB, with 0 of 13,148 answers different.
+
+### A Pack is read in whole when it fits, and read without readahead when it does not
+
+Where. `Container::advise_random_reads`, `Container::prefault_sections` and `advise` in `src/container.rs`.
+
+A reader that looks things up all over the Pack, such as the server or parser training, tells the OS how it will touch the mapping.
+A Pack that fits in half the available memory is read in at once in large reads, so no lookup waits on a fault of its own.
+On Linux that is `MADV_POPULATE_READ`, or `MADV_WILLNEED` before Linux 5.14, and on Windows `PrefetchVirtualMemory`.
+A Pack that does not fit is mapped with `MADV_RANDOM`.
+Windows has no advice against readahead on a mapped view, so there a Pack that does not fit gets no hint.
+A reader that only looks things up in some sections reads in only those, when they fit in half the available memory, so parser training reads `parse/*` without the whole file having to fit.
+The mapping is read-only and never flushed, and a hint the OS refuses changes nothing else.
+
+Rejected.
+
+- **Leave a Pack larger than memory to default readahead.** Readahead pulls in pages no lookup asked for and pushes out the pages lookups did ask for.
+- **Read in parser sections only when the whole Pack fits.** Parser training reads only `parse/*`, which fits on machines where the whole Pack does not.
+
+### A Pack's checksums are checked on publish and on request, never on open
+
+Where. `Container::verify` in `src/container.rs`; `publish` in `src/pack/publication.rs`; the `pack verify` command in `src/main.rs`.
+
+Checking every section against its checksum reads the whole file.
+It runs when a Pack is published and when `pack verify` is asked for, as after a copy.
+
+Rejected.
+
+- **Verify on every open.** It reads the whole file.
+
+### Text sections carry an empty document store
+
+Where. `empty_store` and `STORE_EXTENSION` in `src/pack/text_index.rs`.
+
+Nothing reads stored documents, so each text segment's `.store` file is replaced in the Pack by the store of one empty document.
+Tantivy opens every segment's store and never checks its document count, so a valid empty store is enough.
+
+Rejected.
+
+- **Keep the store Tantivy writes.** It writes a 4-byte offset for every document even when no field is stored.
+
+Evidence.
+
+On a planet Pack that store came to 471 MB.
+
+### Land parcel numbers live in their own fields and layer
+
+Where. `PARCEL_LAYER`, `Fields::parcel_street`, `Fields::parcel_number` and `Prepared::mark_parcel` in `src/pack/text_index.rs`, `TextSearcher::parcel_clause` in `src/search/queries.rs` and `TextSearcher::parcel_answer` in `src/search/listing.rs`.
+
+An address from a data set of land parcel numbers (地番) is indexed under the layer `parcel` beside `address`, with its street and number in parcel fields of their own.
+Address search leaves the parcel layer out, and a parcel lookup of its own searches the parcel fields.
+Document counts for the address layer leave parcels out too.
+
+Rejected.
+
+- **Index parcel numbers in the address fields.** Parcels would change house-number search and its scores.
+
+## HTTP API
+
+### A forward answer carries no score
+
+Where. `ForwardProperties` in `src/response.rs` and `flat_columns` beside it.
+
+A forward answer says how good it is by its place in the list and by four fields.
+The order of the list is the ranking.
+`accuracy` says how precise the point is, `match` says how each stated address part fared, and `fallback` marks an answer that is not what was asked.
+`confidence` is the one number, a probability fit per Pack, and it is absent until the Pack is calibrated.
+Search orders answers by keys compared in turn and never summed, so no single number holds that order.
+Any score would be worked out after ranking, from evidence the other fields already show.
+The text score stays inside search, where it collects the rank window and gives the margin the confidence model reads.
+
+Rejected.
+
+- **Keep the raw text score.** It is unbounded and comparable only within one response, and an answer from the structured stage carried 0.0 above text answers that scored higher.
+- **The share of the query's words the answer carries, each weighted by how rare it is, never rising down the list.** The order comes from where an answer lies before its words, so each share was clamped to the one above it and no longer described its own answer.
+- **The share of stated address parts confirmed in full.** A partial postcode earns nothing, so a correct answer reads as a poor one, and the number repeats what `match` says part by part.
+
+Evidence.
+
+On a Netherlands Pack, 1,964 of 2,000 first answers carried 0.0 under the raw text score.
+Under the share of confirmed parts, first answers at 1.0 fell from 1,911 to 121 of the same 2,000 while 1,998 stayed correct, and 130 of 920 lists rose.
+
+### /places is a batch item and not a /jobs endpoint
+
+Where. `PLACES` in `src/http/server.rs`.
+
+/places is offered as a batch item in QUERY /places.
+A job is a file of addresses or points too long for one request, and one batch already holds a saved-place list, ids and names alike.
+
+Rejected.
+
+- **Add /places as a /jobs endpoint.** Jobs are for files too long for one request, and a batch already covers a saved-place list.
+
+### A kind-of-place query means the nearest ones but a nearby brand still answers
+
+Where. `nearest_of_category` in `src/http/server.rs`.
+
+A query that only names a kind of place, such as pharmacy or apotheek, returns the nearest of that kind whatever their names.
+A place near the caller named as typed, such as Subway, still answers, so a brand that is also a category word keeps its meaning.
+What else matched fills the rest.
+In the town lookup order, a nearby town comes first, then one known abroad such as new york, then a nearby POI, since pike place is the market here and not a street in Auckland.
+
+Rejected.
+
+- **Treat a category word only as a category.** A brand that is also a category word would lose its meaning.
+
+Evidence.
+
+Subway, pharmacy, apotheek, pike place versus a street in Auckland.
+
+### A list of ids is bounded by reading one past the limit
+
+Where. `place_ids` in `src/http/server.rs`.
+
+The ids list takes at most one past the limit, which is enough to refuse it, so a list of a million ids costs no more than one just over the limit.
+The limit is the server's batch item limit, so one setting caps lookups whether they come as items or as ids.
+
+Evidence.
+
+A million ids.
+
+### Answers name a place one way, and highlights follow renames
+
+Where. `name_stated_parts`, `move_highlights` and `relabel` in `src/response.rs`.
+
+Each place the source states (town, region, country or a named part of a town) is written as the area of the result's context that it names, so one answer never names a place two ways.
+An address tagged Vienna in Wien says Wien, and with lang says what the area does.
+Codes such as CA or AT stay as written because a code is the same in every language.
+A part that names no area stays as the source wrote it.
+A highlight inside a renamed part is dropped, because the typed text matched the local name and not the new one.
+
+Rejected.
+
+- **Leave the source's own spelling of the town in the address.** The answer would name one place two ways, Vienna in the address and Wien in the context.
+
+Evidence.
+
+Vienna tagged in Wien.
+
+### Basemap is served raw with no guard and shutdown stops jobs first
+
+Where. `build_router` in `src/runtime.rs`.
+
+The basemap PMTiles is served raw with native range support and no full-file guard, as a local-dev convenience.
+Abuse protection belongs to the deployment layer, where it is served from R2 with free egress.
+HEAD is refused on single-method routes and not routed to a GET handler.
+On shutdown jobs are cancelled first, because a job's upload is a request as long as the job, so requests drain only once jobs stop.
+
+Rejected.
+
+- **Guard full-file fetches of the basemap in the runtime.** That is a deployment-layer concern.
+
+### Batch items go through the same query string as GET
+
+Where. `item_query`, `RawItem` and `Lookup` in `src/http/batch.rs`.
+
+Each batch item is turned into the query string a GET would have been sent (shared parameters overridden by the item's own) and parsed by the same code, so an item means what the same GET means with one parser, one set of rules and one set of errors.
+A field named twice fails the item like a GET with a repeated parameter does.
+A bad item never fails the batch.
+The prepare step sees the server so operator limits and Pack-dependent rules refuse an item as the GET would.
+
+Rejected.
+
+- **Read the item as JSON straight into the typed parameters.** It would give a second parser with different rules and errors than GET.
+- **Keep the last value of a repeated field.** GET with a repeated parameter fails to parse, so the item fails the same way.
+
+### Batch slots equal usable CPUs and batch work runs at low priority
+
+Where. `open` in `src/http/server.rs`.
+
+Batch slots equal the usable CPU count, because batches and jobs share the pool's cores and running more at once than there are cores only slows each one down.
+The batch pool uses every CPU at low priority so batches take what single lookups leave idle and a single lookup never waits for a core.
+
+Rejected.
+
+- **Allow more concurrent batches than cores.** It only slows each one down.
+
+### Job directory is per port
+
+Where. `default_dir` in `src/http/jobs.rs`.
+
+Each server keeps its jobs in its own directory under the system temp directory, one per port, because a server starting up fails the jobs it finds running and two servers sharing one directory would fail each other's.
+
+Rejected.
+
+- **One shared jobs directory.** Two servers would fail each other's running jobs on startup.
+
+### Lookups queue by class, refuse past a queue cap, and a timeout has no Retry-After
+
+Where. `Lookups`, `QueueCaps` and `reap` in `src/http/admission.rs`; `timed_out` in `src/http/problem.rs`.
+
+Autocomplete and reverse are interactive, every other single lookup is standard.
+A free worker takes the oldest interactive lookup before any standard one, so a burst of forward geocodes cannot hold the workers away from a keystroke.
+A lookup still waiting 50 ms (interactive) or 300 ms (standard) after it arrived is refused 503 busy with Retry-After 1, before any work, so a client never holds a connection longer than that for a refusal.
+Every standard lookup is either taken or refused by its cap, so none waits forever.
+Each lookup also puts one token on the rayon lookup pool, and a token runs whichever waiting lookup comes first by class, so the pool keeps its own wake and idle handling and priority is decided at the moment a worker frees.
+The work deadline is the lookup timeout for both classes and starts when a worker takes the lookup.
+A lookup past the timeout is answered 503 timeout with no Retry-After because the same lookup takes as long the next time.
+The queue is bounded by time, so it holds at most one cap window of arrivals and needs no count limit.
+
+Rejected.
+
+- **A fixed count of lookup slots shared by every endpoint.** A burst of slow lookups took every slot and cheap lookups were refused at once.
+- **Class work deadlines of 50 and 300 ms.** About 0.1 to 1 percent of autocomplete and forward answers on US+CA take longer and would become timeouts.
+- **Start the work deadline at arrival.** Time in the queue would cut the time to answer and change answers under load.
+- **Own worker threads that park on the queue.** At 16 concurrent reverse lookups they answered 7 to 11 percent fewer a second than the same queue served by tokens on the rayon pool.
+- **A timer per waiting lookup.** It cost about 3 percent of the CPU of a reverse lookup, where one reaper thread wakes only while every worker is busy.
+- **Refuse at once instead of queueing.** A worker frees about every millisecond under load, so a short queue answers requests a refusal would lose.
+- **Send Retry-After on a timeout.** Retrying would take as long again.
+
+### Missing, empty and valued parameters are told apart once
+
+Where. `Param` in `src/http/param.rs`.
+
+A parameter is Missing, Empty (only whitespace) or Value.
+A form that always sends every key sends "locality=" for a blank field, so empty and missing are different answers to whether the caller gave the value.
+They are separated once in Param and every handler matches all three cases.
+
+Rejected.
+
+- **Treat empty as missing.** Forms send blank fields as empty strings, which is not the same as the caller leaving them out.
+
+### OpenAPI spec is generated and then adjusted to match what the server really sends
+
+Where. `transform`, `drop_nulls`, `add_boundary_responses` and `bounds_match_the_constants` in `src/http/openapi.rs`.
+
+The spec is generated from the Rust types, not written by hand, so a field cannot change shape without the spec changing, and contract_tests fails when contract/openapi.json and the code disagree.
+After generation the null branch of every Option is dropped, because the API never emits a null and an absent value is an absent key.
+Both shapes are handled, the type union and oneOf with a null.
+A oneOf of one is inlined.
+Every route's 405 is added by hand because it comes from router fallbacks, not a handler.
+HEAD is never taken (the router answers 405 instead of routing it to GET).
+404 is deliberately not hung on each operation, since it belongs to paths not in the document.
+OpenAPI 3.1 has no query operation, so a batch is documented on its post.
+Parameter bounds are literals because the attribute macro cannot read a constant, and bounds_match_the_constants stops drift.
+Problem is described by a separate type from the one that renders it, so a test holds their field names together.
+
+Rejected.
+
+- **Hand-written spec.** It could drift from the types that serve the routes.
+- **Leave generated nulls in the spec.** It would tell a client to expect a value the API never sends.
+- **Attach 404 to every operation.** It belongs to paths that are not in the document, so it would say the wrong thing.
+
+### Problem Details for 404 and 405
+
+Where. `not_found` and `method_not_allowed` in `src/http/method.rs`.
+
+Unknown paths return 404 and disallowed methods return 405, both as application/problem+json with the request id added by middleware.
+
+Rejected.
+
+- **An empty body.** Clients get no machine-readable problem.
+- **A static-file 404.** It is not the Problem Details shape the rest of the API returns.
+
+### Problem type stays about:blank and instance is omitted
+
+Where. `DOCS_BASE` and `ProblemInner` in `src/http/problem.rs`.
+
+DOCS_BASE is None, so type renders as about:blank, RFC 9457's default and the only honest value while nothing can be dereferenced.
+A type that looks like a link but 404s is worse than one that never promised anything.
+Setting a base later is additive but changes every error body, so it lands with the docs pages. instance is left out because request_id already identifies the occurrence and the logs are indexed by it. error_code is the stable extension value to branch on, since title and detail are prose that may be reworded.
+
+Rejected.
+
+- **Emit a documentation link in type before the pages exist.** It would 404.
+- **Add an instance member or a separate link member.** request_id already does the job of instance, and type already is the link.
+
+### Public origin never reads forwarded headers, and logs never carry the query
+
+Where. `origin` in `src/http/server.rs`; `internal_error` in `src/http/request_id.rs`.
+
+Absolute URLs use the operator's public URL, else the Host the client connected with.
+A forwarded header is never read because any client can send one.
+The 500 log line names the request, route and cause and not the query, which is personal data.
+Path parameters can carry addresses too, so the route is logged by pattern.
+
+Rejected.
+
+- **Trust X-Forwarded headers for the origin.** Any client can send one.
+
+### Query length is counted in characters after whitespace collapse
+
+Where. `validate_query_length`, `BATCH_ITEM_BYTES` and `parse_bbox` in `src/http/bounds.rs`.
+
+A query is trimmed and every run of whitespace becomes one space before its length is counted, in Unicode scalar values and not bytes.
+An address pasted from a web page can carry hundreds of spaces and line breaks of its layout between a few words and is still a query for them.
+Batch bodies read 4096 bytes per item, because an item with every field at full length is about 1.2 KiB of ASCII, which leaves room for escapes and non-Latin text.
+A bbox across the antimeridian is two requests, as its west edge would lie east of its east edge.
+A blank focus or bbox is treated as absent, as a map that always sends the key sends it blank when the caller has no point or box.
+
+Rejected.
+
+- **Count the raw length in bytes.** Layout whitespace in pasted addresses would reject real queries, and multibyte text would hit the limit at a third of its visible length.
+
+Evidence.
+
+A full item is about 1.2 KiB of ASCII, and the item budget is 4096 bytes.
+A test checks 256 copies of the two-byte letter e-acute are accepted and one more is rejected.
+
+### Startup warms the Pack and category tables before serving
+
+Where. `open` in `src/http/server.rs`.
+
+The Pack is read in at startup when it fits, so the first queries do not each wait on faults.
+Tables built once per process, such as categories, are loaded up front.
+They take up to a second on a slow build and would otherwise eat the first lookup's deadline.
+
+Rejected.
+
+- **Build the tables on first use.** They take up to a second on a slow build and eat the first lookup's deadline.
+
+Evidence.
+
+Up to a second on a slow build.
+
+### Unknown layer or malformed country code is a 400, an uncovered country is an empty answer
+
+Where. `parse_layer`, `parse_countries` and `parse_lang` in `src/http/server.rs`.
+
+An unknown layer, a country code that is not two letters, or a malformed language is a 400 naming the problem, because a typo that silently matched nothing would look exactly like no results here.
+A valid code for a country the Pack does not cover is not rejected, since that is a legitimate empty answer.
+An empty value means no filter, as a form that always sends the key produces.
+A blank locality, region or postcode narrows nothing.
+An empty q next to an address is still a conflict, because which one the caller meant is a guess.
+Layer is kept as a string so the error lists the valid layers instead of a serde unknown variant message.
+A country filter that cannot be a code (country=Canada) is rejected like an unknown layer, as a typo.
+A well-formed country the Pack does not cover (country=FR) is not an error and gives an empty answer.
+
+Rejected.
+
+- **Treat an unknown layer or bad country as a filter that matches nothing.** A typo would look exactly like no results and a client could not tell them apart.
+- **Silently match nothing for a malformed country.** A typo would look like a real empty result.
+
+Evidence.
+
+Contract tests use /geocode?q=king&country=Canada and country=FR.
+
+### Forward and reverse answers are separate types, not one generic
+
+Where. `ForwardCollection`, `ReverseCollection`, `ForwardFeature`, `ReverseFeature` and `common` in `src/response.rs`.
+
+The forward and reverse FeatureCollections and their features are written out as types of their own.
+Building them is still shared, through `common` and the builders beside it.
+
+Rejected.
+
+- **One generic collection behind type aliases.** The schema generator sees through a type alias to the generic, so it emitted one `FeatureCollection` for both and described each endpoint with the other's fields.
+
+### Error codes are a closed enum
+
+Where. `ErrorCode` in `src/http/problem.rs`.
+
+Every error the API answers with carries an `error_code` from one closed enum.
+`detail` is prose that may be reworded, while `error_code` is the stable, machine-readable half of the contract.
+The enum is closed so a new error cannot reach a client undocumented, and so the published contract can list every value the field may take.
+
+### The container health check is the binary probing itself, with no proxy
+
+Where. `health` in `src/main.rs`; `HEALTHCHECK` in `Dockerfile`.
+
+`open-geocode health` asks the server's `/readyz` on the bound address, with a 3 second timeout.
+The image ships no shell and no HTTP client, so the binary probes itself.
+The probe ignores proxy settings from the environment.
+
+Rejected.
+
+- **Honour `HTTP_PROXY` in the probe.** A container's proxy setting would route the loopback probe away from the server.
+
+### Reverse looks 30 m for the nearest house by default and 1 km at most
+
+Where. `DEFAULT_RADIUS_M` and `MAX_RADIUS_M` in `src/reverse.rs`.
+
+When the caller names no distance, reverse looks 30 m around the point for the nearest house, street or place.
+Past that, a house says less about where the point is than the areas that hold it.
+A caller may ask for at most 1,000 m, because candidates are read cell by cell and the cost grows with the square of the radius.
+The radius never bounds areas, since they hold the point.
+
+### A bare unit number is labelled "Unit N"
+
+Where. `unit_label` in `src/record/labels.rs`.
+
+A unit stated as a bare number, or a number with a letter, is labelled "Unit 1" or "Unit 4B", so it never reads as a place.
+A unit stated with its own word, such as "Flat 2" or "Apt 4B", is shown as stated.
+
+### Batch items run grouped by place, and the output keeps the input's bytes
+
+Where. `map_in_order`, `locality_key` and `run_batch_geocode` in `src/batch.rs`.
+
+Batch work runs items in order of a key, so items that share one run together and touch the same index and record pages.
+Results still come back in input order.
+`geocode batch` keys rows by postcode, region, locality and query.
+The output and the audit carry each input row's own bytes, with the coordinates written in.
+Only the columns a lookup reads are decoded, and bytes there that are not UTF-8 become replacement characters instead of failing the row.
+Text in an encoding other than UTF-8 therefore comes out as it went in.
+
+## Vendor-compatible APIs
+
+### A cuisine matches a food type only by its whole name
+
+Where. `named`, `NAMED` and `of_cuisine` in `src/compat/here/food_types.rs`.
+
+A cuisine value is the food type of the same whole name, read with underscores as spaces and ignoring case and a plural s (ice_cream is Ice Cream, burger is Burgers).
+Common values HERE files as a variation of one country's kitchen or spells otherwise sit in a small hand-reviewed table (sushi, ramen, tapas, kosher, cantonese, szechuan, sichuan, crepe, pastry).
+A part of a variation's name names nothing, so chicken is Chicken and not Japanese-Yakitori/Chicken.
+Fish, bakery and northwestern name no kitchen of one country.
+
+Rejected.
+
+- **Match a cuisine to a food type by any word of the food type's name.** Chicken would become a Japanese Yakitori/Chicken variation, which is a kitchen of one country.
+
+Evidence.
+
+chicken versus Japanese-Yakitori/Chicken.
+Tests also cover fish, bakery and northwestern.
+
+### Accept-Language that names no language is ignored
+
+Where. `accept_language` in `src/compat/google/language.rs`.
+
+Autocomplete reads the first tag of the Accept-Language header (de-CH of de-CH,de;q=0.9) when the body names no language.
+A missing header, the wildcard, or a tag that is not a language code gives no language and the request still succeeds.
+The language og names a record in is the language asked as og holds it (de when de-CH was asked and og has only a de name), else the language of the local name.
+
+Rejected.
+
+- **Refuse a request whose header names no language.** A browser's header is no request to refuse.
+
+Evidence.
+
+Test inputs are de-CH,de;q=0.9, *, and not a language.
+
+### Each OpenAddresses data set is judged by the licence its job states now
+
+Where. `judge` and `pinned` in `src/licences.rs`.
+
+A build judges a data set by the licence OpenAddresses states on the job whose output it reads, not by the pinned snapshot, so terms a publisher changed since the pin decide.
+Rules read a standard licence's URL and a few phrases of free text, restriction first, so CC BY-NC-ND is restricted.
+A hand-read decision in the catalog overrules the rules, and only while the stated text is exactly the text that was read.
+The pinned snapshot is used only for a job that states no licence.
+
+Rejected.
+
+- **Judge by the pinned snapshot's licence.** A publisher may have changed its terms since the pin.
+
+Evidence.
+
+CC BY-NC-ND is restricted.
+
+### Google-compatible Places refuses what og cannot honour and answers every field without a mask
+
+Where. `field_mask` and `Viewport::bbox` in `src/compat/google/mod.rs`; `restriction`, `photo_media` and `keeps_only_unheld` in `src/compat/google/places.rs`.
+
+Google refuses a Places request without a field mask (X-Goog-FieldMask, else $fields, else fields). og answers every field instead.
+A viewport that crosses the antimeridian is refused, because og cannot search such a box and dropping the restriction would return places outside it.
+A circle restriction is searched as the box around it, results outside the circle are dropped afterwards, and the box is clamped at the poles and antimeridian, which loses only the part of the circle beyond them.
+A request keeping only places of a rating, price or EV charging options is answered as no places, because og holds none of these.
+Photo media is refused as Google refuses a name it never issued, because og holds no photos.
+Nearby search answers nearest first under either rankPreference, since og has no popularity measure.
+
+Rejected.
+
+- **Drop an antimeridian-crossing restriction.** It would return places outside the box the client asked for.
+- **Refuse a request with no field mask like Google.** og answers every field instead.
+
+### HERE autocomplete and browse ask og for everything, then filter
+
+Where. `autocomplete` and `browse` in `src/compat/here/search.rs`.
+
+og suggests places and addresses in one list, but HERE autocomplete is addresses alone.
+So og is asked for the most it gives, MAX_AUTOCOMPLETE_LIMIT, and the places are dropped afterwards.
+Browse and types or route filters work the same way.
+What a filter drops comes out of og's answer, so og is asked for all one search gives.
+HERE's chains filter has no match in og, which carries no HERE chain.
+A list that keeps only some chains returns nothing, and a list that only excludes keeps everything.
+
+Rejected.
+
+- **Pass the caller's limit straight to og.** Dropping places or filtered items afterwards would leave fewer results than the caller asked for.
+
+Evidence.
+
+MAX_AUTOCOMPLETE_LIMIT is 20.
+The chains check returns an empty page when Listed::parse(params.get("chains")).included is not empty.
+
+### HERE geocode uses og structured search only for a plain street address
+
+Where. `Geocode::og_fields` in `src/compat/here/search.rs`.
+
+A HERE forward geocode goes to og's structured geocode only when there is a street and no free text, no district, no county and no country given by name.
+Anything else is sent as one text. og's structured form has no field for a district or a county, and text loses none of them.
+
+Rejected.
+
+- **Always use og's structured geocode for qualified queries.** It has no field for a district or a county, so those parts would be lost.
+
+Evidence.
+
+The structured branch is q none, street set, district none, county none and no country name.
+Everything else goes through the q text branch.
+
+### Mapbox autocomplete does not accept a weaker reading that drops the street
+
+Where. `answers_whole` in `src/compat/mapbox/geocoding.rs`.
+
+A numbered address query counts as read whole only when the number is matched or interpolated and the street is matched.
+A weaker reading may match the number and city while dropping the street, and it cannot end the search.
+An answer og judged on no part is left to completion, so a prefix such as Provid is completed because it may answer a street og judged on nothing.
+
+Rejected.
+
+- **Treat any reading that matches number and city as the whole query.** It may drop the street entirely.
+
+Evidence.
+
+Provid
+
+### One house, many copies, merged within 1000 metres
+
+Where. `House::is_same` and `one_per_house` in `src/http/house.rs`; `DISPUTED_HOUSE_RADIUS_M` in `src/builder/osm.rs`.
+
+Sources place one house at its door, its parcel or its building's middle, which on a large building or lot is a few hundred metres apart.
+Two copies with the same street, number and unit within DISPUTED_HOUSE_RADIUS_M (1000 m) are one house.
+A postcode is written one way, so two postcodes that differ mean two houses.
+A town has names in several languages (Wien and Vienna), so it tells houses apart only when one copy states no postcode.
+The copy kept is the most precise point, then the one stating most of its address, then the best ranked, and it takes the building any copy is drawn as, because a point at a building's door and the outline are one house.
+
+Rejected.
+
+- **Tell houses apart by town name.** The same town has names in several languages (Wien and Vienna).
+- **A tight distance threshold.** Sources disagree by a few hundred metres on a large building or lot.
+
+Evidence.
+
+Wien versus Vienna.
+A few hundred metres between sources on large buildings.
+
+### Opening hours are read only in plain weekly forms
+
+Where. `Week` and `Span` in `src/compat/hours.rs`.
+
+Only 24/7 and rules of days and times are read, such as Mo-Fr 08:00-18:00; Sa 09:00-13:00,14:00-02:00; Su off.
+A rule after a semicolon replaces earlier rules for its days and one after a comma adds to them.
+A value with holidays, months, weeks, sunrise, comments or open ends states hours a week cannot hold, so it is not read at all and every vendor slot for it stays empty.
+A span whose close equals its open, or is more than a day after it, is not a span.
+
+Rejected.
+
+- **Read the plain part of a value and ignore the rest.** The rest states hours a week cannot hold, so a partial week would be wrong.
+  An empty slot is better than a wrong one.
+
+### Vendor answers keep only the best matches and the narrowest nested area
+
+Where. `best_matches` in `src/compat/mod.rs`.
+
+When the first result matches every part the query states, results that match worse are dropped, since a vendor answers the address it found and not near misses.
+Of the areas kept, one that holds another kept area is dropped, so the narrowest of nested matches answers.
+If the first result leaves a stated part unmatched, every result stays.
+
+Rejected.
+
+- **Return every result og holds.** Near misses leak out, for example Back Bay Road in Newark for the query Back Bay, Boston, where the district is the answer.
+- **Keep nested areas.** Paris the city should answer and not the department of the same name that holds it.
+  Köln and the Cologne in Italy both stay because neither holds the other.
+
+Evidence.
+
+Back Bay Boston district versus Back Bay Road in Newark.
+Paris city versus Paris department.
+Köln and Cologne in Italy.
+
+### Vendor error responses carry the Problem as Logged, not as a Problem extension
+
+Where. `VendorError` in `src/compat/mod.rs`.
+
+A vendor error inserts the Problem under the Logged extension.
+The request-id middleware logs it but leaves the vendor body alone.
+
+Rejected.
+
+- **Insert it as a Problem extension.** The request-id middleware would rewrite the body into og's own problem document.
+
+### Vendor ids carry the layer and label because og's id alone is ambiguous
+
+Where. `OgRef` and `keep_named` in `src/compat/mod.rs`, and `RecordId` in `src/pack/ids.rs`.
+
+A vendor id travels with the layer, and a record the catalogue cannot look up also carries its label, which finds it again.
+An OSM node is both a POI and the address it states, and the catalogue holds no address, estimate or derived postcode, so og's id alone does not name one record.
+Only a RecordId reaches /places?ids. keep_named keeps the record with id and label, else id, else label.
+An id alone can be read otherwise, because a range the label names whole is also the house its last number names.
+A label alone covers an imported row whose id a newer release renumbered.
+A forged address id without its label is rejected because the catalogue never holds it.
+
+Rejected.
+
+- **Use og's id alone as the vendor id.** It does not name one record, since an OSM node is a POI and the address it states.
+
+### Vendor reverse radius only widens, and the nearest-house reach is 150 m
+
+Where. `NEAREST_HOUSE_RADIUS_M` and `radius` in `src/compat/mod.rs`.
+
+A vendor that states no distance gets a 150 m reach for the nearest house, because vendors answer the nearest house wherever the point falls on its lot or the street before it and a lot runs to about 100 m deep.
+A vendor's stated distance only widens og's search, up to the farthest og looks.
+A nearer limit is the vendor's filter on what og finds, so og still answers the house and areas it would answer without one.
+
+Rejected.
+
+- **Narrow og's search to the vendor's smaller radius.** og would then lose the house and areas it would otherwise answer.
+
+Evidence.
+
+A lot runs to about 100 m deep.
+
+### HERE county code is the vehicle plate code, never an ISO code
+
+Where. `address` in `src/compat/here/item.rs`.
+
+og answers HERE's `countyCode` with the vehicle plate code its county boundary states (`SIM` of Rhein-Hunsrück).
+A county that states none gets no county code.
+
+Rejected.
+
+- **Use the county's ISO 3166-2 code.** It would invent a code where HERE writes none, such as `75C` for Paris.
+
+### HERE's lang reaches og as sent
+
+Where. `Params::lang` in `src/compat/here/mod.rs` and `first_language` in `src/compat/here/search.rs`.
+
+HERE renders in one language picked from its list, so og names in the first language listed.
+The code goes to og whole, because og already reads a region or script it holds no name in as its base language (de of de-CH).
+
+Rejected.
+
+- **Cut the code to its base language.** og could then no longer tell Traditional from Simplified Chinese (zh-Hant from zh-Hans).
+
+### HERE notifications are listed as an array
+
+Where. `list` in `src/compat/here/notify.rs`.
+
+Listing notifications answers every stored one, oldest first, as a JSON array.
+
+Rejected.
+
+- **The single object HERE's docs declare for this response.** One object cannot hold more than one notification.
+
+### Mapbox category names are English whatever language is asked
+
+Where. `list` in `src/compat/mapbox/category.rs`.
+
+The Search Box category list names each category in English, whatever `language` asks for.
+og's catalog knows a kind's words in many languages but not which language each word is in.
+
+### A Mapbox batch fails whole when og refuses one query
+
+Where. `batch` in `src/compat/mapbox/geocoding.rs`.
+
+A Mapbox batch runs og's batch engine once over every query, forward and reverse mixed, under one batch slot.
+A query og refuses fails the whole request, because Mapbox's batch response has no slot for one query's error.
+
+### Precisely answers use the US postal form only for US addresses
+
+Where. `Feature::us_address` in `src/compat/precisely/result.rs`.
+
+A candidate's address is written in the US postal form only for a US house on a street whose town and state og knows.
+Every Precisely example of a US address is written so, and og writes no other country's address in a form Precisely has not shown.
+
+## The og command
+
+### A Pack is built from regions that do not overlap
+
+Where. `overlaps` in `src/bin/og/regions.rs`.
+
+A region overlaps itself and everything above or below it, and nothing beside it.
+A Pack is built only from regions that are pairwise disjoint.
+
+Rejected.
+
+- **Allow nested regions in one Pack.** Overlapping extracts index the same places twice, so canada and canada/ontario together would hold Ontario's addresses once from each.
+
+### Build time estimates only from a past build of similar size and format
+
+Where. `estimate`, `ESTIMATE_RANGE` and `BuildRecord` in `src/bin/og/home.rs`.
+
+An estimate scales the time of the finished build closest in input size, and only if it is within a factor of 4.
+It must also be of the current Pack format and match on whether OpenAddresses was imported.
+Otherwise there is no estimate.
+
+Rejected.
+
+- **Scale linearly from any past build.** Build time is not linear in input size over a wide range.
+  A small build is mostly fixed costs and a large one spills to disk.
+- **Use builds of another Pack format.** They did other work, so their time estimates nothing.
+
+### Downloads for all inputs finish before any build starts
+
+Where. `run` in `src/bin/og/job.rs`.
+
+Every input that needs its extract is downloaded and checked before any of them is built, so a build never starts on a set it cannot finish.
+
+Rejected.
+
+- **Download and build each input in turn.** A later download failure would leave a build started on a set that cannot finish.
+
+### Memory budget has a 64 MB floor
+
+Where. `MIN_MEMORY_BUDGET_MB` in `src/main.rs`.
+
+The memory budget option cannot go below 64 MB.
+Under that, sorters spill so often that the build drowns in tiny run files.
+The upper bound of 1 TiB only keeps the byte conversion far from overflow.
+
+Rejected.
+
+- **Allow any small memory budget.** Sorters would spill constantly and the build would be buried in tiny run files.
+
+Evidence.
+
+MIN_MEMORY_BUDGET_MB is 64 and MAX_MEMORY_BUDGET_MB is 1 << 20.
+
+### Query fixtures are one compact JSON line per case
+
+Where. `write_fixture_to_path` in `src/main.rs`.
+
+A query fixture is written as one compact JSON object per case.
+A line per case stays greppable and keeps a regenerated answer key to a readable diff.
+
+Rejected.
+
+- **Pretty-print the whole fixture.** 500 cases span 4,500 lines, which is hard to grep and gives noisy diffs.
+
+Evidence.
+
+500 cases pretty-printed span 4,500 lines.
+
+### The sum and the download use the one URL the redirects land on
+
+Where. `published`, `download` and `version_path` in `src/bin/og/net.rs`.
+
+Geofabrik sends a -latest link to a dated file such as monaco-261109, or for its biggest extracts to a mirror that alone has the .md5.
+The URL is resolved by following redirects once, then both the sum and the download use that one URL.
+A new snapshot published between reading the sum and downloading cannot split them.
+A partial download continues only while the server still reports the same ETag, or else Last-Modified, and starts over otherwise.
+
+Rejected.
+
+- **Read the sum beside the -latest link and download from -latest.** The biggest extracts redirect to a mirror that alone has the .md5, and a new snapshot could be published between the two requests.
+
+Evidence.
+
+Tests cover the biggest extracts redirecting to a mirror, and a snapshot published after the sum was read.
+
+### og interface draws inline below the prompt and falls back to full screen
+
+Where. `main` in `src/bin/og/main.rs`.
+
+The interface is one window of fixed height drawn inline below the prompt, so finished steps are printed above it and stay in terminal history.
+A terminal no taller than the window gets the full screen instead.
+Without scrollback, what the window would have pushed up is printed on leaving.
+Bracketed paste is enabled so a pasted CSV arrives in one piece, and terminals without it send keys.
+An extract and the extract it is part of, such as canada and canada/ontario, or a region given twice, is refused rather than silently built, because it would index the same places twice.
+
+Rejected.
+
+- **Always use the full screen.** Finished steps would not stay in terminal history.
+- **Silently build overlapping extracts.** The same places would be indexed twice.
+
+### Extracts are downloaded from where the Geofabrik index says they are now
+
+Where. `run` in `src/bin/og/job.rs`; `Index` in `src/bin/og/net.rs`.
+
+Before downloading, og reads the Geofabrik index once and takes each extract's current link from it by the region's id.
+The region catalog's own link is used only for what the index does not hold, the planet.
+
+Rejected.
+
+- **Download from the link stored in the region catalog.** A stored link goes stale when Geofabrik moves an extract, and the index does not.
+
+## Platforms and resources
+
+### A lookup stops itself because its blocking thread cannot be interrupted
+
+Where. `check`, `within` and `Stop` in `src/stop.rs`.
+
+A lookup runs on a blocking thread that nothing can interrupt from outside.
+Dropping the future that waits for it drops only the answer and the thread works on.
+So the lookup calls check between its steps and stops itself past its deadline or when cancelled.
+The stop is held per thread because every step of a lookup runs on the thread that started it, and work handed to another thread does not see it. within restores the earlier stop also on panic, because a batch catches an item's panic and runs the next item on the same thread.
+
+Rejected.
+
+- **Cancel by dropping the waiting future.** It drops only the answer and the thread keeps working.
+
+### External sort frees disk chunk by chunk because exFAT cannot punch holes
+
+Where. `CHUNK_BYTES`, `BLOCK_BYTES` and `Cursor` in `src/extsort/block.rs`.
+
+Runs are written to chunk files of about 8 MiB and a run read once deletes each chunk as soon as it is read, since exFAT cannot punch holes.
+Small chunks keep low the partly read chunk each run still holds during a merge.
+Large chunks keep the directory short, since exFAT searches it in order on every create.
+Blocks of 256 KiB are large enough for zstd to find its matches and small enough for thousands of runs to hold two each.
+A reader opens a chunk for each block and closes it after, so a merge of thousands of runs stays under any open file limit.
+
+Rejected.
+
+- **Hold files open between reads.** A merge of thousands of runs would exceed the open file limit.
+
+### Heap counter keeps per-thread deltas and tests before storing
+
+Where. `CountingAlloc`, `FLUSH_BYTES` and `mark_installed` in `src/alloc.rs`.
+
+Each thread counts allocated bytes into a local delta and adds it to the shared count only once it passes 256 KiB, so the common path touches no shared cache line.
+The count is behind by at most that much per thread.
+The installed flag and the peak are read before they are stored, because even a store of the same value takes the cache line exclusive, every allocation of every thread passes there, and the peak rarely moves.
+A thread being torn down has no local delta and counts straight into the shared total.
+
+Rejected.
+
+- **Update the shared counter on every allocation.** Every thread would fight over one cache line on the hottest path in the program.
+- **Store the installed flag and peak unconditionally.** A store of the same value still takes the cache line exclusive.
+
+Evidence.
+
+FLUSH_BYTES is 256 << 10.
+
+### Pack generations drop after every file writer inside them
+
+Where. `Generation` and `InGeneration.generation` in `src/pack/mod.rs`.
+
+A generation that no build keeps is removed when dropped.
+Windows keeps a directory while a file in it is open, so every struct holding a generation declares it as its last field and whatever holds a file in it drops first.
+The generation field is declared last in the build state so it drops last.
+A failed build removes its generation's directory as it drops, and Windows keeps a directory while a file in it is still open, as the audit and the sorters' runs are until the fields before it drop.
+
+Rejected.
+
+- **Remove the directory in any drop order.** On Windows the removal fails while a file in the directory is still open.
+
+Evidence.
+
+Windows refuses to remove a directory holding open files.
+
+### Resource probe reads what the process may use, not installed hardware
+
+Where. `Resources::probe` in `src/resources.rs`.
+
+Resources::probe reads the limits that bind this process.
+For CPUs that is the affinity mask, cgroup quota or Windows Job object cap.
+For memory it is MemAvailable, a cgroup v2 memory.max or v1 memory.limit_in_bytes less what the cgroup uses, RLIMIT_AS and RLIMIT_DATA, and on Windows the commit limit (allocations fail when it runs out however much RAM looks free) and a Job object memory limit.
+Installed hardware is the wrong number, and memory in use by others is not free.
+A long build probes again at a stage boundary, since it has by then used memory and page cache a fresh process would not have.
+In tests, available memory is set to total memory, because many small builds run side by side and each would count the others' memory as taken, so a build's plan was refused or warned depending on what its neighbours held at that instant.
+
+Rejected.
+
+- **Use installed CPU and RAM.** A process may be held below that by affinity, a cgroup, a Job object, an rlimit or the commit limit.
+- **Probe live free memory in tests.** Parallel test builds see each other's memory as taken, so plans flip between refused, warned and fine.
+
+### The global allocator is mimalloc version 2, wrapped in a counter
+
+Where. `ALLOCATOR` in `src/main.rs` and `src/bin/og/main.rs`; the `mimalloc` dependency in `Cargo.toml`.
+
+Both binaries allocate through mimalloc, wrapped in `CountingAlloc`.
+A build runs many threads that allocate and free all the time, and mimalloc keeps a heap per thread, so threads do not wait on one another to allocate.
+The counter lets the build's memory pool see the heap that no budget tracks.
+
+Rejected.
+
+- **The system allocator.** The Windows process heap serializes a many-threaded build on its lock once the heap has churned.
+- **mimalloc version 3, the crate's default.** It crashed a Germany build with a null read in its arena bitmap (`mi_bitmap_try_find_and_claim`).
+
+### A build runs at full speed but below normal priority
+
+Where. `main` in `src/bin/og/main.rs`; the `pack build` command in `src/main.rs`; `opt_out_of_power_throttling` and `yield_to_interactive_programs` in `src/resources.rs`.
+
+A build is a long run that no user seems to wait on.
+On Windows it opts out of power throttling.
+It also lowers its own priority, to below normal on Windows and niceness 10 elsewhere, so it does not slow what the user works in meanwhile.
+
+Rejected.
+
+- **Leave the default power policy.** Windows may move a long, unattended process to efficiency cores and lower clocks once it decides no user waits on it, which is what a build looks like.
+
+### Batch threads lower their own priority only where the OS keeps it per thread
+
+Where. `lower_this_thread` in `src/resources.rs`; `open` in `src/http/server.rs`.
+
+Each thread of the batch pool lowers its own priority as it starts, to niceness 10 on Linux and the lowest thread priority on Windows.
+On other systems the batch threads keep normal priority.
+
+Rejected.
+
+- **Lower the process's niceness where the OS keeps no niceness per thread.** Niceness there belongs to the whole process, so single lookups would slow down too.
+
+## Benchmarks and calibration
+
+### Calibration uses held-out rows and no clock
+
+Where. `run` in `src/calibration.rs`.
+
+Calibration queries are built from address rows the Pack was not built from.
+The searcher gets an unlimited work budget, so every reading is searched and walked whole.
+
+Rejected.
+
+- **Fit the confidence model on rows the Pack was built from.** Such a row is found as itself, so a model fit to it rates every answer too high.
+- **Use the normal request budget during calibration.** The model would learn from answers the budget cut short.
+
+### Reverse areas come from the query point
+
+Where. `builder/osm/areas/runtime.rs`, `PackReverseGeocoder` and `response::reverse_collection`.
+
+Pack schema 13 stores administrative outlines in `areas/atoms`.
+The nearest-address and street searches still choose address and street evidence.
+The query point's atom supplies area tiers in a reverse answer, even with
+no nearby address or street. A missing settlement tier can use the selected
+record's assigned settlement. Postcodes still use spatial point lookup.
+
+The asset and the Pack use the same compressed geometry frames. The Pack
+writes its area references once per source block and copies the frames
+verbatim. The builder's point-in-area lookup keeps the exact crossing
+predicates in memory and discards decoded endpoints. Reverse reads the
+endpoints from the frames and caches them in degrees for boundary distances.
+Each frame key belongs to one cache shard. Requests for the same absent frame
+share one in-flight decode.
+The export admits one verified block at a time under the memory budget and reserves the frame directory separately.
+The staged section belongs to the configured scratch directory and remains accounted for across a checkpoint.
+Sealing saves the Pack state after appending the section, so resume retains its directory entry and bytes.
+The integer line coefficients fit in i64. A source edge spans at most 3.6
+billion longitude and 1.8 billion latitude units, which bounds the intercept
+by 6.48 quintillion. The decoder stores the coefficients compactly and uses
+i128 for the crossing products and comparisons.
+
+Among administrative outlines in one tier, the shallower level takes
+precedence. The remaining administrative and named outlines compete by area,
+with the Pack row as a stable tie key. This applies to every country and tier.
+An area with two roles uses one row and stores its secondary tier in the upper four bits of the tier byte.
+Schema 13 requires atom section version 3. Export rejects an area with three or more tiers.
+An unoutlined place point cannot provide containment evidence.
+The London fixture therefore returns Greater London as
+district and Westminster as sublocality. The Munich fixture returns its
+München outline as district and Altstadt-Lehel as sublocality. The address
+builder's separate settlement-point rules supply the locality in both cases.
+
+The nearest edge that changes a selected level supplies its margin in metres
+within the surrounding cells. `accuracy_m` describes up to 1,000 metres of point
+uncertainty. Its circle can make a tier ambiguous and return the other named
+areas it reaches.
+Both endpoints move by the same longitude rotation, so a circle spanning a polar row measures the original edge.
+Runtime decompression checks both declared sizes and grows the output buffer from bytes produced by the decoder.
+The circle can also reach a named area in a tier absent at the exact center, including across a retained frame edge.
+The first feature carries the alternatives without a margin.
+A native same-Pack replay matched all 1,144 Dutch center-only bodies and 55 of 58 accuracy bodies.
+The other three added Amsterdam place evidence for absent center tiers and preserved the existing selections and evidence.
+
+On the earlier matched Dutch input used by the reverse benchmark, the atom
+section was 10,513,593 bytes. It retained 307 of 392 source frames byte for
+byte. The Pack was 303,691,522 bytes, up 10,595,104 B from PR 2 and 3,345,353 B
+from main (1.11%).
+The same 1,144 queries improved from
+1,140 to 1,144 correct official municipality answers and from 140 to 299
+correct official neighbourhood answers. Counting the OSM outlines under the
+fixed tier assignment, correct neighbourhood answers rose from 1,062 to 1,144.
+
+Packs copy each frame that contains a cell from the same footprint used for
+asset downloads and OpenAddresses coverage. The footprint keeps occupied
+input cells and clips them to the declared bounds when present.
+The serving lookup can use the rest of a copied frame for open land.
+Margins and accuracy alternatives use retained frames, so an area beyond
+the retained geometry can be absent even where the accuracy circle reaches it.
+
+In an earlier pass using declared bounds with an accuracy halo, matched
+OSM-only city Packs added 12,765 B in Monaco (0.68%),
+165,491 B in Brussels (1.29%), 102,736 B in Berlin (0.86%) and 257,652 B in
+Paris (1.67%). Brussels went from 72 copied frames to seven, Berlin from 48
+to two and Paris from 261 to three. These builds use region-built assets and
+every retained frame matches its source bytes.
+
+The matched planet-backed extracts have more complete outlines and different
+area records. They used the same input flags as main. Pack sizes and the cold
+build times were as follows.
+
+| Extract | Main Pack | Atom Pack | Atom section | Main time | Atom time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Illinois | 80,005,335 B | 146,439,947 B | 7,099,468 B | 23.1 s | 55.7 s |
+| Delaware | 17,387,891 B | 18,824,155 B | 1,153,907 B | 10.3 s | 13.6 s |
+| Monaco | 1,879,897 B | 2,407,066 B | 382,914 B | 1.1 s | 5.2 s |
+
+Illinois accepted 4,752,345 OpenAddresses rows after the coverage change.
+The same archive supplied zero accepted rows on main. Delaware's 596,490
+accepted rows were identical between builds. All embedded frames matched the
+planet source bytes. The atom runs fetched 21,219,815 B for Illinois,
+8,054,919 B for Delaware and 7,168,399 B for Monaco on an empty cache. The
+three warm builds made zero requests.
+
+The first cold Utrecht profile spent 95.2 ms parsing geometry, 0.55 ms in
+Zstandard and 0.42 ms searching edges. The first shared decoder revision
+reduced parsing to 49.4 ms across the same two frames. A detailed trace spent
+13.2 ms constructing fractional line predicates in a 32.2 ms parse. The
+decoder now constructs integer predicates without rational allocation and
+normalizes the fractional slope once. Before and after decoding the same
+Pack, 1,202 response bodies matched byte for byte, including 58 accuracy
+circle requests. The median first Utrecht response over eight fresh servers
+per binary fell from 32.21 ms to 26.38 ms on the shared host.
+In an alternating trace of eight fresh servers per binary, median time for
+the same two frame parses fell from 26.46 ms to 11.70 ms.
+On the same Pack, eight first sweeps per binary gave thread CPU p99 of
+0.396 ms before and 0.393 ms after, including lookup, hydration and JSON.
+
+The earlier warm benchmark used 41,184 timed requests per Pack, with an
+untimed warmup on each run. Thread CPU p50/p99, including lookup, response
+hydration, and JSON serialization, was 124/333 µs on main and 125/341 µs on
+the atom Pack. Per-run p99 pairs were 338/340, 332/340, and 328/345 µs.
+Eight alternating HTTP trials with that Dutch Pack measured cold p50/p99
+of 0.337/0.976 ms on main and 0.317/2.379 ms on the atom Pack. Warm HTTP
+p50/p99 was 0.335/0.856 ms on main and 0.309/0.815 ms on the atom Pack.
+In a second run with CPU affinity, pooled cold p99 was 1.375 ms on main,
+0.656 ms before the final decoder, and 3.580 ms with it. The planet builds
+were active throughout. Median warm p99 across its runs was 0.530 ms on
+main and 0.552 ms on the final Pack. HTTP tail latency varied across trials.
+
+Encoding the 16,062 verified planet blocks from 2026-10-26 at full coverage
+produced 117,366 frames and a section of 1,979,636,744 B for 1,279,648 areas.
+The compressed frames used 1,952,847,352 B and the directory and deduplicated
+area references used 26,789,392 B. The source atom asset's compressed blocks
+used 2,290,489,467 B. This measurement encodes the section independently of
+rebuilding the planet's address and search indexes.
+
+On the same 2026-10-26 OSM-only planet input, main built a 15,369,047,751 B
+Pack and the earlier clipped-frame build produced 17,273,104,308 B. The net increase
+was 1,904,056,557 B (12.39%). The 1,977,639,414 B atom section held 114,985
+byte-identical source frames from 13,744 blocks. Geometry in those frames
+used 1,944,122,214 B. Area references and the directory used 33,517,200 B.
+Other sections shrank by a net 73,582,857 B, led by the text index, text
+context postings, and gazetteer cells. All 59 main and 60 candidate Pack
+section checksums passed. Direct reverse queries returned Nieuwegracht-Oost
+in Utrecht and Cook County, Illinois, at 233 South Wacker Drive.
+
+The local measurement harness ran out of memory entering context-record
+writing. Compacting each in-memory edge from 96 to 64 bytes let the build
+resume after street joining. For the remaining index and training work, the
+production CLI resumed from the saved Pack sections with its normal
+allocator and finished sealing the Pack.
+
+The builder keeps verified compressed geometry and its area rows in memory.
+It checks every frame as its block arrives, then discards the decoded geometry
+until a lookup needs it. A sharded cache decodes one fine frame on a miss and
+reserves space for the largest frame and decode workspace in each shard. Cell
+coverage also checks vertices in adjoining frames of the same block when they
+share the cell's edge. Containment uses the same exact predicates and returns
+area rows from the verified input, which outlive decoded geometry.
+
+Settlement and street containment work groups queries by cache shard and fine
+frame. Record order sent settlement queries back to evicted geometry. Global
+street-name order scattered points even more widely. Each shard now works
+through its frames in order. Town names and dots keep their original row
+order, and street joining still processes the original name runs.
+
+The builder keeps every decoded frame when the whole selected geometry fits its cache allowance.
+An earlier coarse-block cache exposed the impact of shard capacity on regional builds.
+An even allowance per shard had evicted blocks from a small Dutch working set despite spare capacity in other shards.
+Edge decoding, integer predicate setup, varints and decompression took about 41% of the samples in the affected stage.
+With aggregate sizing and concurrent read hits, no atom decoder or decompression symbol exceeded 0.8% in a repeat profile.
+The eight-worker first attempt still had not reached context-record writing at 11 minutes 32 seconds.
+The repeat reached that stage at 4 minutes, including 73.1 seconds of town-reach and other context work after import.
+The lookup mechanism and Pack sections use the same predicates and data.
+
+On 96 dispersed verified planet blocks, 4,000 four-worker debug lookups
+took 116.867 s with coarse-block decoding and 2.686 s with fine-frame
+decoding. The same byte-budget test reserved 302,333,541 B and 143,952,484 B,
+respectively. All 6,375 point and 10,560 inclusive cell checks across the
+debug comparisons returned the same areas.
+
+Final fixed-frame evidence.
+
+The Dutch Pack was 302,204,688 B against 300,346,169 B for main, an increase of 1,858,519 B or 0.62%.
+Its atom section used 8,732,325 B, and all 438 retained frames matched the producer bytes.
+All 1,202 recorded HTTP responses, including 58 accuracy requests, matched the preceding build after grouping the builder lookups.
+The official benchmark returned 1,144 of 1,144 correct countries on both Packs, 0 to 1,144 correct regions, 1,140 to 1,127 correct municipalities, and 28 to 299 correct neighbourhoods.
+The source-outline benchmark returned 1,144 of 1,144 countries and localities on both Packs, 0 to 1,144 regions, and 785 to 1,144 neighbourhoods.
+The municipality difference comes from choosing a smaller named outline at 17 official fixture points where the register expects Enschede.
+The house, street and postcode grades did not change.
+The production-asset Dutch rebuild scored 1,144 of 1,144 official municipalities and OSM-outline localities with the benchmark at `7066e02`.
+All 17 estate points returned Enschede as locality.
+Official postcode stayed at 763 of 1,143, and OSM-outline neighbourhood stayed at 1,144 of 1,144.
+A context-only reverse ranks each atom feature by its most specific occupied tier before choosing the primary feature.
+The reviewed production-pin Dutch Pack was 308,142,075 B, up 2.60% from main.
+All 60 sections verified, and the 615 retained frames in its 13,182,307 B atom section matched the release byte for byte.
+With 12 alternating trials on CPUs 24–25 and 1,144 queries per phase and trial, warm HTTP p50/p99 was 0.286/0.582 ms on main and 0.311/0.592 ms on the Pack rebuilt with the published release.
+Cold p50/p99 was 0.287/0.715 ms and 0.317/0.883 ms in the same session.
+A separate run on the same version 2 Pack compared the two reverse readers.
+Cold p50/p99 was 0.317/0.727 ms before review and 0.313/0.741 ms afterward.
+Warm p50/p99 was 0.311/0.574 ms and 0.319/0.587 ms respectively.
+Dam Square returns Amsterdam, Noord-Holland and Netherlands. Main returned
+Nederland in both the region and country tiers at that point.
+The Utrecht probe returns Nieuwegracht-Oost.
+
+In the controlled final HTTP session, twelve rotating trials measured 13,728
+requests per Pack and phase. Main to exact reverse cold p50/p99 was
+0.291/0.713 ms to 0.301/0.653 ms. Warm p50/p99 was 0.282/0.534 ms to
+0.299/0.537 ms. This session used the accuracy-reviewed reader on the same
+Packs. An earlier session during the planet build kept the builder off the
+benchmark CPUs and measured cold p50/p99 of 0.303/0.618 ms to 0.310/0.703 ms
+and warm p50/p99 of 0.300/0.571 ms to 0.311/0.553 ms.
+A preceding isolated comparison measured cold
+p99 of 1.030 ms on main and 1.444 ms with atoms, and warm p99 of 1.145 ms and
+0.774 ms. With shared load and no such isolation, the earlier eight-trial
+warm p99 was 2.932 ms on main and 3.568 ms on the atom Pack.
+The warm thread-CPU check took 0.373 ms on main and 0.360 ms with atoms at p99
+across 54,912 requests per Pack.
+With the final frame reader, cold p99.9 thread CPU fell from 18.777 ms on
+compact clipped frames to 5.725 ms, and first-request median fell from
+10.841 to 3.688 ms.
+
+The four city controls used matched OSM-only extracts, four workers and an 8,000 MiB build budget.
+The candidate copied only source frames selected from the occupied cells clipped to the PBF bounds.
+
+| Extract | Main Pack | Exact reverse Pack | Increase | Retained frames |
+| --- | ---: | ---: | ---: | ---: |
+| Monaco | 1,879,900 B | 1,890,489 B | 0.56% | 7 |
+| Brussels | 12,811,081 B | 12,948,513 B | 1.07% | 4 |
+| Berlin | 11,900,305 B | 12,005,094 B | 0.88% | 6 |
+| Paris | 15,464,444 B | 15,580,346 B | 0.75% | 5 |
+
+The next pairs used the planet asset, eight workers and an 8,192 MiB budget.
+Illinois and Delaware used their respective OpenAddresses archives, and Monaco was OSM-only.
+The paired builds shared a disk with the planet jobs.
+
+| Extract | Main Pack | Exact reverse Pack | Main build | Cold build | Cold asset bytes | Warm requests |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Illinois | 80,005,336 B | 144,132,721 B | 22.943 s | 90.730 s | 12,050,489 | 0 |
+| Delaware | 17,387,892 B | 18,296,362 B | 10.775 s | 14.083 s | 7,567,129 | 0 |
+| Monaco | 1,879,899 B | 2,114,952 B | 1.176 s | 5.295 s | 6,813,162 | 0 |
+
+Illinois used 79 Illinois sources and accepted 4,752,345 rows.
+Delaware used six Delaware sources and accepted 596,490 rows.
+The Wacker Drive address returns Cook County, Illinois and United States forward and in reverse.
+The three Basel tripoint probes return Switzerland, France and Germany in order.
+Every retained geometry frame passed byte comparison.
+
+Label merges charge the growth of enclosing-area rows separately from the
+compressed geometry reservation and its cache.
+
+The final OSM-only planet comparison used the 2026-10-26 input and typed-query archive, 12 workers, a 16,000 MiB memory budget and a 150,000 MiB scratch budget on the same machine.
+Main `67109f8` produced a 15,369,047,751 B Pack with 244,822,244 records.
+The final builder and reverse code at `046a2f0` produced 17,142,695,319 B and 244,777,489 records.
+The Pack grew by 1,773,647,568 B (11.54%).
+The 1,799,227,655 B atom section contains 602,345 source-identical frames from 13,531 blocks.
+The compressed geometry takes 1,747,496,843 B and its directory and references to existing records take 51,730,812 B.
+All other sections and the container differ by a net decrease of 25,580,087 B.
+All 59 main and 60 candidate section checksums passed.
+The sealed planet Pack passed Dam Square, Utrecht, both Wacker Drive directions and all three Basel probes.
+The final accuracy reader passed the same world queries with a 10-second lookup deadline after a cold Wacker forward query timed out under the default one-second deadline.
+Two later pairs used the production one-second deadline, fresh servers on CPUs 24–25 and zero cached Pack pages before launch.
+Both Packs timed out on their first Wacker query and on the immediate repeat, with the run order reversed for the second pair.
+The first request read 419,672,064 B and 210,345,984 B from disk on main and 339,185,664 B and 453,459,968 B on atoms.
+
+Peak process RSS was 24,515,100 KiB on main and 22,705,708 KiB across the candidate checkpoint processes, down 7.38%.
+Every stage that stayed within the 16,000 MiB RSS threshold on main also stayed within it on the candidate.
+Context-record writing peaked at 12,149 MiB on main and 10,258 MiB on the candidate.
+Record writing peaked at 14,528 MiB and 15,443 MiB, respectively.
+The resumed process's whole-run high water was 17,477,592 KiB, including the final generation verification outside the stage samples.
+That peak fits the budget plus its 1,280 MiB overhead allowance.
+
+Recorded build time was 1 h 49 m 27 s on main and 2 h 36 m 34 s on the candidate.
+The candidate reused the scan, way assembly and ordered-context checkpoints and ran the last segment in 1 h 30 m 15 s.
+The reported time includes work represented by those checkpoints and excludes discarded attempts.
+Street and place joining took 600.3 s on main and 1,345.4 s on the candidate.
+Record writing fell from 1,110.9 s to 906.8 s.
+
+### Coordinate benchmark is separate from the equality benchmark
+
+Where. `FixtureMeta` and `bucket_of` in `src/bench/geocode.rs`.
+
+The geocoding benchmark that scores distance to an authoritative coordinate lives apart from the harness that checks whether a named object came back by osm_type and osm_id.
+The first is an ordering test and the second is an equality test.
+The distance buckets and geohash precisions are read from the fixture's own metadata and never derived from the run, so a later build cannot retune the scale it is measured against. hit@5 uses the best distance among the first five results, so a block of neighbouring houses cannot satisfy it by accident.
+Cases whose street is not in the Pack are counted apart, and a query that returns nothing is a coverage outcome, so an OSM coverage gap is never read as a ranking failure.
+
+Rejected.
+
+- **Share one fixture between the equality and coordinate benchmarks.** The scoring rule would become implicit in which fields a case happened to populate.
+- **Derive buckets or geohash precision from the run.** A later build could retune the scale it is measured against.
+
+Evidence.
+
+Geohash agreement is checked at precision 6 as an absolute grid that cannot be retuned.
+
+### POI benchmark only expects names that are unique within their area
+
+Where. `sample_poi_fixture` in `src/bench/pack.rs`.
+
+A POI is drawn only if its name is unique within its locality, and POIs are counted over both the locality and the district they lie in.
+A POI with no locality is not drawn.
+Sampling is a seeded Fisher-Yates prefix, reproducible for one Pack and seed.
+
+Rejected.
+
+- **Count names within the locality only.** A query like Ali Baba, Toronto would find both when one is unique in North York but another sits elsewhere in Toronto.
+  Toronto is a district with no locality over its core, so every POI in Toronto must be counted, including those in a locality inside it.
+
+Evidence.
+
+Tim Hortons has two in Toronto, so neither can be expected.
+
+### The memory check adds a fixed overhead and a per-thread overhead to the budget
+
+Where. `BuildPlan` and the memory constants in `src/builder/plan.rs`.
+
+A build needs its memory budget plus 512 MiB plus 64 MiB for each worker thread, and the check wants that free beyond what the process already holds outside its heap.
+The overhead covers allocator pages, thread stacks and read buffers that no budget counts.
+
+Rejected.
+
+- **Check the budget alone.** Builds then peaked above the memory the check had cleared.
+
+Evidence.
+
+Four extracts of 2 to 12 GB held at most 760 MiB beyond their budget with 6 workers, in 2026-11.
+
+### The disk and node estimates before the scan cap at the planet's counts
+
+Where. The estimate constants in `src/builder/plan.rs`.
+
+The estimate before the scan reads item counts from input bytes at the densest input measured, and caps them at the planet's counts, as no input holds more.
+A planet newer than the one counted is larger, at about the same density.
+
+Rejected.
+
+- **One ratio of items to PBF bytes for every input.** A byte of Germany holds four times the node references of a byte of Canada, so no ratio fits both.
+
+Evidence.
+
+The planet's counted build fit its 1.6 billion needed nodes in a 20 GiB budget and peaked at 65 GiB of scratch and Pack, so 80 GB free must pass the check.
+
+### Measure speed separately from accuracy
+
+Where. `bench/speed/`.
+
+Moving a query away from a house can change the correct answer.
+The speed benchmark uses exact address points and leaves geographic scoring to accuracy tests.
+One HTTP client, `oha`, drives all three engines from the same sample.
+Three windows at one rate test sustained throughput.
+Three fresh starts at a fixed rate test whether a smaller configuration can serve the same operation reliably.
+
+## Checks on the code
+
+### Comments are checked by where they sit, over the whole tree, in Lint
+
+Where. `scripts/comment_lint.py`, the `Check comments` step of the `Lint` job in `.github/workflows/ci.yml`, and `AGENTS.md#comments`.
+
+A comment stays only when it ships to a reader or a tool checks it.
+The lint allows `// SAFETY:`, docs that become OpenAPI or `--help`, and docs on the public library API, and fails on anything else.
+It reads every tracked Rust file on every pull request in about two seconds, so a comment that got in some other way fails the next pull request.
+Library modules that exist only for og's own binaries are `#[doc(hidden)]`, which keeps the public API, and the docs that must stay true, to `open_geocode::api` and `open_geocode::Error`.
+A fact about something outside og is pinned by a test named for it, which fails when the fact changes.
+
+Rejected.
+
+- **List the comment lines a pull request adds and leave the judgement to review.** The check could never fail, and comments kept landing.
+- **Check only the lines a pull request changes.** Comments already on main are never seen, and checking the whole tree costs under a second more.
+- **Mark a kept note about something outside og with a tag, such as `EXTERNAL:`.** The tag says a fact holds without anything checking it, and a test does check it.
+- **List kept comments in an allowlist file.** The list drifts from the code it describes.
+- **Allow a plain comment only when it carries an issue or spec link.** Most platform facts have no link, and a link does not show the fact still holds.
+- **Find the public API by compiling a stripped copy of the crate with `missing_docs`.** It takes a full compile, where reading `pub` and `pub use` from `src/lib.rs` takes about a second.
+
+Evidence.
+
+Before this check, the comment cop listed comments on every pull request and passed every time.
+Pull requests merged after the comment cleanup of 2026-11-25 added 56 comment lines.
+Main held 2,071 Rust comment lines in 159,881 lines of Rust on 2026-12-02.
+
+### A failed file call names its path through one helper, checked in Lint
+
+Where. `Error::io_path` and `IoPathExt::at` in `src/error.rs`, `scripts/construct_lint.py`, and the `Check errors are built by their helpers` step of the `Lint` job in `.github/workflows/ci.yml`.
+
+A file call that fails returns `Error::IoPath`, which names the action and the path, such as `failed to open /packs/monaco: entity not found`.
+Every site builds it with `.at(action, path)` on an `io::Result`, or with `Error::io_path` where one closure serves several calls or the error is returned from a match arm.
+The path is copied only when the call fails.
+The lint fails when any Rust file other than `src/error.rs` builds `IoPath` as a struct expression, and names the file, the line and the helper to use.
+Patterns such as `Error::IoPath { .. }` in a `match`, a `let` or a `matches!` stay allowed, so code can still read the error.
+The lint parses the code with tree-sitter, because a text search cannot tell a construction from a pattern.
+
+Rejected.
+
+- **Make the variant's fields private or add a constructor-only type.** `open_geocode::Error` is public API, and changing a variant's shape breaks callers.
+- **Mark the variant `#[non_exhaustive]`.** It stops only other crates from building it, and og builds it in many modules of its own crate.
+- **A Clippy lint.** `disallowed_methods` and `disallowed_types` match functions and types, and a struct variant is built with neither.
+- **Leave it to review.** Before this check, main built the variant by hand at 69 sites, and two modules kept private helpers that built the same value.

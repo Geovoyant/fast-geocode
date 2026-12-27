@@ -1,0 +1,971 @@
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Resources {
+    pub usable_cpus: usize,
+    pub total_memory_bytes: u64,
+    pub available_memory_bytes: u64,
+    pub cpu_limit: String,
+    pub memory_limit: String,
+}
+
+impl Resources {
+    pub fn probe() -> Self {
+        let mut resources = platform::probe();
+        resources.usable_cpus = resources.usable_cpus.max(1);
+        resources.available_memory_bytes = resources
+            .available_memory_bytes
+            .min(resources.total_memory_bytes);
+        #[cfg(test)]
+        {
+            resources.available_memory_bytes = resources.total_memory_bytes;
+        }
+        resources
+    }
+
+    fn cap_memory(&mut self, limit: u64, left: u64, name: &str) {
+        self.total_memory_bytes = self.total_memory_bytes.min(limit);
+        self.lower_available(left, name);
+    }
+
+    fn lower_available(&mut self, left: u64, name: &str) {
+        if left < self.available_memory_bytes {
+            self.available_memory_bytes = left;
+            self.memory_limit = name.to_string();
+        }
+    }
+}
+
+pub fn free_disk(path: &Path) -> Option<u64> {
+    let path = std::path::absolute(path).ok()?;
+    let existing = path.ancestors().find(|ancestor| ancestor.exists())?;
+    platform::free_disk(existing)
+}
+
+pub fn same_volume(left: &Path, right: &Path) -> bool {
+    let existing = |path: &Path| {
+        let path = std::path::absolute(path).ok()?;
+        path.ancestors()
+            .find(|ancestor| ancestor.exists())
+            .map(Path::to_path_buf)
+    };
+    match (existing(left), existing(right)) {
+        (Some(left), Some(right)) => platform::same_volume(&left, &right),
+        _ => true,
+    }
+}
+
+pub fn process_cpu_time() -> Option<std::time::Duration> {
+    platform::process_cpu_time()
+}
+
+#[derive(Debug)]
+pub struct ThreadClock(platform::ThreadClock);
+
+impl ThreadClock {
+    pub fn current() -> Option<Self> {
+        platform::ThreadClock::current().map(Self)
+    }
+
+    pub fn cpu_time(&self) -> Option<std::time::Duration> {
+        self.0.cpu_time()
+    }
+}
+
+pub fn resident_bytes() -> Option<u64> {
+    platform::resident_bytes()
+}
+
+pub fn opt_out_of_power_throttling() {
+    platform::opt_out_of_power_throttling();
+}
+
+pub fn yield_to_interactive_programs() {
+    platform::yield_to_interactive_programs();
+}
+
+pub fn lower_this_thread() {
+    platform::lower_this_thread();
+}
+
+#[cfg(windows)]
+mod platform {
+    use std::{os::windows::ffi::OsStrExt, path::Path};
+
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME, HANDLE},
+        Storage::FileSystem::GetDiskFreeSpaceExW,
+        System::{
+            JobObjects::{
+                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+                JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject,
+            },
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            Threading::{
+                ALL_PROCESSOR_GROUPS, BELOW_NORMAL_PRIORITY_CLASS, GetActiveProcessorCount,
+                GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetProcessAffinityMask,
+                GetProcessTimes, GetThreadTimes, OpenThread,
+                PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
+                SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+                THREAD_QUERY_LIMITED_INFORMATION,
+            },
+        },
+    };
+
+    use super::Resources;
+
+    pub(super) fn probe() -> Resources {
+        let (usable_cpus, cpu_limit) = cpus();
+        let mut resources = Resources {
+            usable_cpus,
+            cpu_limit,
+            ..Resources::default()
+        };
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            // SAFETY: MEMORYSTATUSEX is plain integers, valid all zero.
+            ..unsafe { std::mem::zeroed() }
+        };
+        // SAFETY: `status` is a MEMORYSTATUSEX with its length set.
+        if unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0 {
+            resources.total_memory_bytes = status.ullTotalPhys;
+            resources.available_memory_bytes = status.ullAvailPhys;
+            resources.memory_limit = "available physical memory".to_string();
+            resources.lower_available(status.ullAvailPageFile, "commit limit");
+        }
+        if let Some(limit) = job_memory_limit() {
+            let left = limit.saturating_sub(private_bytes());
+            resources.cap_memory(limit, left, "Job object memory limit");
+        }
+        resources
+    }
+
+    const CPU_RATE_OF_EVERY_PROCESSOR_IN_HUNDREDTHS_OF_A_PERCENT: usize = 10_000;
+
+    fn cpus() -> (usize, String) {
+        // SAFETY: plain queries of the current process.
+        let all = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize;
+        let (mut process, mut system) = (0usize, 0usize);
+        // SAFETY: both out-pointers are valid for the call.
+        let masked = unsafe {
+            GetProcessAffinityMask(GetCurrentProcess(), &raw mut process, &raw mut system)
+        } != 0;
+        let (mut cpus, mut limit) = if masked && process != system {
+            (process.count_ones() as usize, "affinity mask".to_string())
+        } else {
+            (all.max(1), "online processors".to_string())
+        };
+        let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+        // SAFETY: a null job handle queries the job of this process; the
+        // buffer is the size passed.
+        let queried = unsafe {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                JobObjectCpuRateControlInformation,
+                (&raw mut rate).cast(),
+                std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        let capped = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+        if queried && rate.ControlFlags & capped == capped {
+            // SAFETY: with a hard cap the union holds `CpuRate`.
+            let share = unsafe { rate.Anonymous.CpuRate } as usize;
+            let allowed = (all * share)
+                .div_ceil(CPU_RATE_OF_EVERY_PROCESSOR_IN_HUNDREDTHS_OF_A_PERCENT)
+                .max(1);
+            if allowed < cpus {
+                cpus = allowed;
+                limit = "Job object CPU rate".to_string();
+            }
+        }
+        (cpus, limit)
+    }
+
+    fn job_memory_limit() -> Option<u64> {
+        // SAFETY: the limit information is plain integers, valid all zero.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: as in `cpus`.
+        let queried = unsafe {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                (&raw mut info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        if !queried {
+            return None;
+        }
+        let flags = info.BasicLimitInformation.LimitFlags;
+        [
+            (JOB_OBJECT_LIMIT_PROCESS_MEMORY, info.ProcessMemoryLimit),
+            (JOB_OBJECT_LIMIT_JOB_MEMORY, info.JobMemoryLimit),
+        ]
+        .into_iter()
+        .filter(|(flag, _)| flags & flag != 0)
+        .map(|(_, limit)| limit as u64)
+        .min()
+    }
+
+    fn private_bytes() -> u64 {
+        // SAFETY: the counters are plain integers, valid all zero.
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        // SAFETY: the EX counters start with the plain ones, and `cb` says
+        // which were passed.
+        let read = unsafe {
+            K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb)
+        } != 0;
+        if read {
+            counters.PrivateUsage as u64
+        } else {
+            0
+        }
+    }
+
+    fn busy(kernel: FILETIME, user: FILETIME) -> std::time::Duration {
+        let ticks =
+            |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        std::time::Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+    }
+
+    pub(super) fn process_cpu_time() -> Option<std::time::Duration> {
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: four valid FILETIME out-pointers for the current process.
+        let read =
+            unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) } != 0;
+        read.then(|| busy(*kernel, *user))
+    }
+
+    #[derive(Debug)]
+    pub(super) struct ThreadClock(HANDLE);
+
+    // SAFETY: the handle is a kernel object reference, valid on any thread
+    // until closed, and only ever used to query times.
+    unsafe impl Send for ThreadClock {}
+    // SAFETY: as for `Send`; queries do not mutate the handle.
+    unsafe impl Sync for ThreadClock {}
+
+    impl ThreadClock {
+        pub(super) fn current() -> Option<Self> {
+            // SAFETY: opens the calling thread, which exists, for queries.
+            let handle =
+                unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+            (!handle.is_null()).then_some(Self(handle))
+        }
+
+        pub(super) fn cpu_time(&self) -> Option<std::time::Duration> {
+            let mut times = [FILETIME::default(); 4];
+            let [created, exited, kernel, user] = &mut times;
+            // SAFETY: an open thread handle and four valid out-pointers.
+            let read = unsafe { GetThreadTimes(self.0, created, exited, kernel, user) } != 0;
+            read.then(|| busy(*kernel, *user))
+        }
+    }
+
+    impl Drop for ThreadClock {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by `current` and is closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub(super) fn resident_bytes() -> Option<u64> {
+        // SAFETY: the counters are plain integers, valid all zero.
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        // SAFETY: as in `private_bytes`.
+        let read = unsafe {
+            K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb)
+        } != 0;
+        read.then_some(counters.WorkingSetSize as u64)
+    }
+
+    pub(super) fn free_disk(path: &Path) -> Option<u64> {
+        let wide = path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<u16>>();
+        let mut free = 0u64;
+        // SAFETY: `wide` is a NUL-terminated path; the totals may be null.
+        let read = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &raw mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        read.then_some(free)
+    }
+
+    pub(super) fn same_volume(left: &Path, right: &Path) -> bool {
+        let root = |path: &Path| {
+            path.components()
+                .next()
+                .map(|part| part.as_os_str().to_ascii_lowercase())
+        };
+        root(left) == root(right)
+    }
+
+    pub(super) fn yield_to_interactive_programs() {
+        // SAFETY: the pseudo handle of this process, and a priority class
+        // the call takes. Failure leaves the normal priority.
+        unsafe {
+            SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        }
+    }
+
+    pub(super) fn lower_this_thread() {
+        // SAFETY: the pseudo handle of the calling thread, and a priority the
+        // call takes. Failure leaves the normal priority.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        }
+    }
+
+    pub(super) fn opt_out_of_power_throttling() {
+        const CONTROLLED_BUT_UNSET_MEANS_NEVER_THROTTLED: u32 = 0;
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: CONTROLLED_BUT_UNSET_MEANS_NEVER_THROTTLED,
+        };
+        // SAFETY: `state` is the structure this information class takes.
+        // Failure (an older Windows) leaves the default policy.
+        unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+mod platform {
+    #[cfg(target_os = "linux")]
+    use std::path::{Component, PathBuf};
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, path::Path};
+
+    use super::Resources;
+
+    pub(super) fn probe() -> Resources {
+        let usable_cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let mut resources = Resources {
+            usable_cpus,
+            cpu_limit: "affinity mask and CPU quota".to_string(),
+            ..Resources::default()
+        };
+        memory(&mut resources);
+        for (resource, name) in [
+            (libc::RLIMIT_AS, "RLIMIT_AS"),
+            (libc::RLIMIT_DATA, "RLIMIT_DATA"),
+        ] {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `limit` is valid for the call.
+            if unsafe { libc::getrlimit(resource, &raw mut limit) } == 0
+                && limit.rlim_cur != libc::RLIM_INFINITY
+            {
+                resources.cap_memory(limit.rlim_cur, limit.rlim_cur, name);
+            }
+        }
+        resources
+    }
+
+    #[cfg(target_os = "linux")]
+    fn memory(resources: &mut Resources) {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let field = |name: &str| {
+            meminfo.lines().find_map(|line| {
+                let kilobytes = line.strip_prefix(name)?.trim().strip_suffix("kB")?;
+                kilobytes
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .map(|value| value << 10)
+            })
+        };
+        resources.total_memory_bytes = field("MemTotal:").unwrap_or(0);
+        resources.available_memory_bytes = field("MemAvailable:").unwrap_or(0);
+        resources.memory_limit = "MemAvailable".to_string();
+        if let Some((limit, left)) = cgroup_memory() {
+            resources.cap_memory(limit, left, "cgroup memory limit");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cgroup_memory() -> Option<(u64, u64)> {
+        let read = |path: &Path| std::fs::read_to_string(path).ok();
+        cgroup_memory_from(
+            &read(Path::new("/proc/self/cgroup"))?,
+            &read(Path::new("/proc/self/mountinfo")).unwrap_or_default(),
+            &read,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn cgroup_memory_from(
+        groups: &str,
+        mountinfo: &str,
+        read: &dyn Fn(&Path) -> Option<String>,
+    ) -> Option<(u64, u64)> {
+        let number = |path: &Path| -> Option<u64> { read(path)?.trim().parse().ok() };
+        let mounts: Vec<CgroupMount> = mountinfo.lines().filter_map(CgroupMount::parse).collect();
+        let mut tightest: Option<(u64, u64)> = None;
+        for line in groups.lines() {
+            let mut parts = line.splitn(3, ':');
+            let (Some(_), Some(controllers), Some(path)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let v2 = controllers.is_empty();
+            if !v2
+                && !controllers
+                    .split(',')
+                    .any(|controller| controller == "memory")
+            {
+                continue;
+            }
+            let (limit_file, usage_file, inactive_file) = if v2 {
+                ("memory.max", "memory.current", "inactive_file")
+            } else {
+                (
+                    "memory.limit_in_bytes",
+                    "memory.usage_in_bytes",
+                    "total_inactive_file",
+                )
+            };
+            let hierarchy: Vec<&CgroupMount> = mounts
+                .iter()
+                .filter(|mount| mount.v2 == v2 && (v2 || mount.memory))
+                .collect();
+            let mut walks: Vec<(PathBuf, &Path)> = hierarchy
+                .iter()
+                .filter_map(|mount| {
+                    let relative = Path::new(path).strip_prefix(&mount.root).ok()?;
+                    relative
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_)))
+                        .then(|| (mount.point.join(relative), mount.point.as_path()))
+                })
+                .collect();
+            if walks.is_empty() {
+                walks = hierarchy
+                    .iter()
+                    .map(|mount| (mount.point.clone(), mount.point.as_path()))
+                    .collect();
+            }
+            for (mut directory, top) in walks {
+                loop {
+                    if let Some(limit) =
+                        number(&directory.join(limit_file)).filter(|limit| *limit < 1 << 62)
+                    {
+                        let inactive = read(&directory.join("memory.stat"))
+                            .and_then(|stat| {
+                                stat.lines().find_map(|line| {
+                                    let (key, value) = line.split_once(' ')?;
+                                    (key == inactive_file).then(|| value.trim().parse().ok())?
+                                })
+                            })
+                            .unwrap_or(0);
+                        let used = number(&directory.join(usage_file))
+                            .unwrap_or(0)
+                            .saturating_sub(inactive);
+                        let left = limit.saturating_sub(used);
+                        if tightest.is_none_or(|(_, best)| left < best) {
+                            tightest = Some((limit, left));
+                        }
+                    }
+                    if directory == top || !directory.pop() {
+                        break;
+                    }
+                }
+            }
+        }
+        tightest
+    }
+
+    #[cfg(target_os = "linux")]
+    struct CgroupMount {
+        root: PathBuf,
+        point: PathBuf,
+        v2: bool,
+        memory: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl CgroupMount {
+        fn parse(line: &str) -> Option<Self> {
+            let (mount, filesystem) = line.split_once(" - ")?;
+            let mut mount = mount.split(' ').skip(3);
+            let (root, point) = (mount.next()?, mount.next()?);
+            let mut filesystem = filesystem.split(' ');
+            let v2 = match filesystem.next()? {
+                "cgroup2" => true,
+                "cgroup" => false,
+                _ => return None,
+            };
+            let options = filesystem.nth(1)?;
+            Some(Self {
+                root: unescape(root),
+                point: unescape(point),
+                v2,
+                memory: options.split(',').any(|option| option == "memory"),
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unescape(field: &str) -> PathBuf {
+        use std::os::unix::ffi::OsStringExt;
+        let bytes = field.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while let Some(&byte) = bytes.get(at) {
+            let code = bytes
+                .get(at + 1..at + 4)
+                .filter(|digits| byte == b'\\' && digits.iter().all(|d| (b'0'..=b'7').contains(d)))
+                .and_then(|digits| {
+                    digits.iter().try_fold(0u8, |code, digit| {
+                        code.checked_mul(8)?.checked_add(digit - b'0')
+                    })
+                });
+            if let Some(code) = code {
+                out.push(code);
+                at += 4;
+            } else {
+                out.push(byte);
+                at += 1;
+            }
+        }
+        PathBuf::from(std::ffi::OsString::from_vec(out))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn memory(resources: &mut Resources) {
+        // SAFETY: plain queries.
+        let (pages, page) = unsafe {
+            (
+                libc::sysconf(libc::_SC_PHYS_PAGES),
+                libc::sysconf(libc::_SC_PAGESIZE),
+            )
+        };
+        let total = (pages.max(0) as u64).saturating_mul(page.max(0) as u64);
+        resources.total_memory_bytes = total;
+        resources.available_memory_bytes = total / 2;
+        resources.memory_limit = "half of installed memory".to_string();
+    }
+
+    pub(super) fn process_cpu_time() -> Option<std::time::Duration> {
+        // SAFETY: `rusage` is plain integers, valid all zero, and filled by
+        // the call.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is valid for the call.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) } != 0 {
+            return None;
+        }
+        let time = |value: libc::timeval| {
+            std::time::Duration::from_secs(value.tv_sec.max(0) as u64)
+                + std::time::Duration::from_micros(value.tv_usec.max(0) as u64)
+        };
+        Some(time(usage.ru_utime) + time(usage.ru_stime))
+    }
+
+    #[derive(Debug)]
+    pub(super) struct ThreadClock(libc::clockid_t);
+
+    impl ThreadClock {
+        #[cfg(target_os = "linux")]
+        pub(super) fn current() -> Option<Self> {
+            let mut clock: libc::clockid_t = 0;
+            // SAFETY: the calling thread exists; `clock` is valid for the call.
+            let found =
+                unsafe { libc::pthread_getcpuclockid(libc::pthread_self(), &raw mut clock) };
+            (found == 0).then_some(Self(clock))
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        pub(super) fn current() -> Option<Self> {
+            None
+        }
+
+        pub(super) fn cpu_time(&self) -> Option<std::time::Duration> {
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: a clock id from `pthread_getcpuclockid` and a valid
+            // out-pointer.
+            (unsafe { libc::clock_gettime(self.0, &raw mut time) } == 0).then(|| {
+                std::time::Duration::new(time.tv_sec.max(0) as u64, time.tv_nsec.max(0) as u32)
+            })
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn resident_bytes() -> Option<u64> {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+        // SAFETY: a plain query.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        Some(pages.saturating_mul(page.max(0) as u64))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn resident_bytes() -> Option<u64> {
+        None
+    }
+
+    #[cfg_attr(
+        target_os = "macos",
+        expect(
+            clippy::cast_lossless,
+            reason = "macOS counts free blocks in a u32, Linux in a u64"
+        )
+    )]
+    pub(super) fn free_disk(path: &Path) -> Option<u64> {
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `statvfs` is a plain C struct of integers, for which an
+        // all-zero bit pattern is a valid value; `statvfs` overwrites it.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `path` is NUL-terminated and `stat` valid for the call.
+        (unsafe { libc::statvfs(path.as_ptr(), &raw mut stat) } == 0)
+            .then(|| (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+
+    pub(super) fn same_volume(left: &Path, right: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(left), std::fs::metadata(right)) {
+            (Ok(left), Ok(right)) => left.dev() == right.dev(),
+            _ => true,
+        }
+    }
+
+    pub(super) fn opt_out_of_power_throttling() {}
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn lower_this_thread() {
+        // SAFETY: gettid and setpriority read no memory. Failure leaves the
+        // niceness the thread started with.
+        unsafe {
+            let thread = libc::syscall(libc::SYS_gettid) as libc::id_t;
+            libc::setpriority(libc::PRIO_PROCESS, thread, 10);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn lower_this_thread() {}
+
+    pub(super) fn yield_to_interactive_programs() {
+        // SAFETY: setpriority reads no memory. Failure leaves the niceness
+        // the process started with.
+        unsafe {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_probe_finds_cpus_memory_and_disk() {
+        let resources = Resources::probe();
+        assert!(resources.usable_cpus >= 1);
+        assert!(resources.total_memory_bytes > 0, "{resources:?}");
+        assert!(resources.available_memory_bytes > 0, "{resources:?}");
+        assert!(resources.available_memory_bytes <= resources.total_memory_bytes);
+        let missing = std::env::temp_dir().join("open-geocode-no-such-directory/below");
+        assert!(free_disk(&missing).is_some_and(|free| free > 0));
+        assert!(same_volume(&missing, &std::env::temp_dir()));
+        assert!(process_cpu_time().is_some());
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let clock = ThreadClock::current().expect("thread clock");
+            let before = clock.cpu_time().expect("thread time");
+            let spin = std::time::Instant::now();
+            let mut spun = before;
+            while spun <= before && spin.elapsed() < std::time::Duration::from_secs(10) {
+                spun = clock.cpu_time().expect("thread time");
+            }
+            assert!(spun > before, "the thread clock moves as the thread runs");
+            let read = std::thread::scope(|scope| scope.spawn(|| clock.cpu_time()).join());
+            assert!(read.expect("joined").expect("thread time") >= spun);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(resident_bytes().is_some_and(|bytes| bytes > 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keeps_niceness_per_thread() {
+        fn niceness_of(thread: libc::id_t) -> i32 {
+            // SAFETY: getpriority reads no memory.
+            unsafe { libc::getpriority(libc::PRIO_PROCESS, thread) }
+        }
+        fn this_thread() -> libc::id_t {
+            // SAFETY: gettid reads no memory.
+            unsafe { libc::syscall(libc::SYS_gettid) as libc::id_t }
+        }
+        let caller = this_thread();
+        let before = niceness_of(caller);
+        let lowered = std::thread::spawn(|| {
+            let thread = this_thread();
+            let before = niceness_of(thread);
+            lower_this_thread();
+            (before, niceness_of(thread))
+        })
+        .join()
+        .expect("joined");
+        assert_eq!(lowered.1, lowered.0.max(10), "{lowered:?}");
+        assert_eq!(niceness_of(caller), before);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod cgroup_tests {
+    use std::{collections::HashMap, path::Path};
+
+    use super::platform::cgroup_memory_from;
+
+    const GIB: u64 = 1 << 30;
+
+    fn probe(groups: &str, mountinfo: &str, files: &[(&str, &str)]) -> Option<(u64, u64)> {
+        let files: HashMap<&Path, &str> = files
+            .iter()
+            .map(|(path, text)| (Path::new(*path), *text))
+            .collect();
+        cgroup_memory_from(groups, mountinfo, &|path| {
+            files.get(path).map(|text| (*text).to_string())
+        })
+    }
+
+    #[test]
+    fn v1_in_docker_reads_the_mount_that_is_the_containers_own_cgroup() {
+        let found = probe(
+            "12:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n0::/docker/abc\n",
+            "30 25 0:26 /docker/abc /sys/fs/cgroup/cpu,cpuacct ro,nosuid shared:9 - cgroup cgroup rw,cpu,cpuacct\n\
+             31 25 0:27 /docker/abc /sys/fs/cgroup/memory ro,nosuid shared:10 - cgroup cgroup rw,memory\n",
+            &[
+                (
+                    "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                    "2147483648\n",
+                ),
+                ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "536870912\n"),
+            ],
+        );
+        assert_eq!(found, Some((2 * GIB, 2 * GIB - GIB / 2)));
+    }
+
+    #[test]
+    fn inactive_file_pages_count_as_free_under_the_limit() {
+        let v2 = probe(
+            "0::/build.scope\n",
+            "467 466 0:30 / /sys/fs/cgroup ro,nosuid - cgroup2 cgroup rw\n",
+            &[
+                ("/sys/fs/cgroup/build.scope/memory.max", "3221225472\n"),
+                ("/sys/fs/cgroup/build.scope/memory.current", "2147483648\n"),
+                (
+                    "/sys/fs/cgroup/build.scope/memory.stat",
+                    "anon 1073741824\nfile 1073741824\nactive_file 536870912\ninactive_file 268435456\n",
+                ),
+            ],
+        );
+        assert_eq!(v2, Some((3 * GIB, GIB + GIB / 4)));
+        let v1 = probe(
+            "4:memory:/build\n",
+            "31 25 0:27 / /sys/fs/cgroup/memory ro,nosuid shared:10 - cgroup cgroup rw,memory\n",
+            &[
+                (
+                    "/sys/fs/cgroup/memory/build/memory.limit_in_bytes",
+                    "3221225472\n",
+                ),
+                (
+                    "/sys/fs/cgroup/memory/build/memory.usage_in_bytes",
+                    "2147483648\n",
+                ),
+                (
+                    "/sys/fs/cgroup/memory/build/memory.stat",
+                    "inactive_file 1\ntotal_inactive_file 536870912\n",
+                ),
+            ],
+        );
+        assert_eq!(v1, Some((3 * GIB, GIB + GIB / 2)));
+    }
+
+    #[test]
+    fn v2_with_the_host_namespace_strips_the_mount_root() {
+        let found = probe(
+            "0::/system.slice/docker-abc.scope\n",
+            "467 466 0:30 /system.slice /sys/fs/cgroup ro,nosuid - cgroup2 cgroup rw\n",
+            &[
+                ("/sys/fs/cgroup/memory.max", "max\n"),
+                ("/sys/fs/cgroup/docker-abc.scope/memory.max", "2147483648\n"),
+                (
+                    "/sys/fs/cgroup/docker-abc.scope/memory.current",
+                    "1073741824\n",
+                ),
+            ],
+        );
+        assert_eq!(found, Some((2 * GIB, GIB)));
+    }
+
+    #[test]
+    fn v2_with_the_host_namespace_and_the_whole_tree_mounted() {
+        let found = probe(
+            "0::/system.slice/docker-abc.scope\n",
+            "467 466 0:30 / /sys/fs/cgroup ro,nosuid - cgroup2 cgroup rw\n",
+            &[
+                ("/sys/fs/cgroup/system.slice/memory.max", "max\n"),
+                (
+                    "/sys/fs/cgroup/system.slice/docker-abc.scope/memory.max",
+                    "2147483648\n",
+                ),
+                (
+                    "/sys/fs/cgroup/system.slice/docker-abc.scope/memory.current",
+                    "1073741824\n",
+                ),
+            ],
+        );
+        assert_eq!(found, Some((2 * GIB, GIB)));
+    }
+
+    #[test]
+    fn v2_with_a_private_namespace() {
+        let found = probe(
+            "0::/\n",
+            "467 466 0:30 / /sys/fs/cgroup ro,nosuid - cgroup2 cgroup rw\n",
+            &[
+                ("/sys/fs/cgroup/memory.max", "2147483648\n"),
+                ("/sys/fs/cgroup/memory.current", "1073741824\n"),
+            ],
+        );
+        assert_eq!(found, Some((2 * GIB, GIB)));
+    }
+
+    #[test]
+    fn no_limit_is_none() {
+        assert_eq!(
+            probe(
+                "0::/user.slice\n",
+                "35 25 0:30 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+                &[
+                    ("/sys/fs/cgroup/user.slice/memory.max", "max\n"),
+                    ("/sys/fs/cgroup/user.slice/memory.current", "1073741824\n"),
+                ],
+            ),
+            None,
+        );
+        assert_eq!(
+            probe(
+                "4:memory:/user.slice\n",
+                "31 25 0:27 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+                &[
+                    (
+                        "/sys/fs/cgroup/memory/user.slice/memory.limit_in_bytes",
+                        "9223372036854771712\n",
+                    ),
+                    (
+                        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                        "9223372036854771712\n",
+                    ),
+                ],
+            ),
+            None,
+        );
+        assert_eq!(probe("0::/\n", "", &[]), None);
+    }
+
+    #[test]
+    fn the_tightest_limit_up_the_tree_wins() {
+        let found = probe(
+            "0::/a/b\n",
+            "35 25 0:30 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+            &[
+                ("/sys/fs/cgroup/a/memory.max", "4294967296\n"),
+                ("/sys/fs/cgroup/a/memory.current", "3221225472\n"),
+                ("/sys/fs/cgroup/a/b/memory.max", "2147483648\n"),
+                ("/sys/fs/cgroup/a/b/memory.current", "536870912\n"),
+            ],
+        );
+        assert_eq!(found, Some((4 * GIB, GIB)));
+        let found = probe(
+            "4:memory:/a/b\n",
+            "31 25 0:27 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+            &[
+                (
+                    "/sys/fs/cgroup/memory/a/memory.limit_in_bytes",
+                    "1073741824\n",
+                ),
+                (
+                    "/sys/fs/cgroup/memory/a/b/memory.limit_in_bytes",
+                    "9223372036854771712\n",
+                ),
+            ],
+        );
+        assert_eq!(found, Some((GIB, GIB)));
+    }
+
+    #[test]
+    fn a_root_outside_the_namespace_reads_the_mounts_own_folder() {
+        let found = probe(
+            "0::/\n",
+            "467 466 0:30 /.. /sys/fs/cgroup rw - cgroup2 cgroup rw\n",
+            &[("/sys/fs/cgroup/memory.max", "2147483648\n")],
+        );
+        assert_eq!(found, Some((2 * GIB, 2 * GIB)));
+        let found = probe(
+            "4:memory:/\n3:cpu:/\n0::/\n",
+            "31 25 0:27 /.. /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n\
+             30 25 0:26 / /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu\n\
+             29 25 0:25 / /sys/fs/cgroup/unified rw - cgroup2 cgroup2 rw\n",
+            &[(
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                "1073741824\n",
+            )],
+        );
+        assert_eq!(found, Some((GIB, GIB)));
+    }
+
+    #[test]
+    fn a_path_climbing_out_of_the_mount_is_not_followed() {
+        let found = probe(
+            "0::/../other\n",
+            "467 466 0:30 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n",
+            &[
+                ("/sys/fs/cgroup/../other/memory.max", "1073741824\n"),
+                ("/sys/fs/cgroup/memory.max", "2147483648\n"),
+            ],
+        );
+        assert_eq!(found, Some((2 * GIB, 2 * GIB)));
+    }
+
+    #[test]
+    fn mountinfo_escapes_are_read() {
+        let found = probe(
+            "0::/\n",
+            "467 466 0:30 / /mnt/my\\040cgroup rw - cgroup2 cgroup rw\n",
+            &[("/mnt/my cgroup/memory.max", "2147483648\n")],
+        );
+        assert_eq!(found, Some((2 * GIB, 2 * GIB)));
+    }
+}

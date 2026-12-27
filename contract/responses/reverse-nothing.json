@@ -1,0 +1,18 @@
+{
+  "features": [],
+  "geocoding": {
+    "attribution": [
+      {
+        "licence": "ODbL 1.0",
+        "text": "© OpenStreetMap contributors",
+        "url": "https://www.openstreetmap.org/copyright"
+      }
+    ],
+    "point": {
+      "lat": 10.0,
+      "lon": 10.0
+    },
+    "version": "1"
+  },
+  "type": "FeatureCollection"
+}

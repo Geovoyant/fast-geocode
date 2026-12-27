@@ -1,0 +1,59 @@
+# Rust
+/target/
+
+# Generated data
+/THIRD-PARTY-LICENSES
+/data/
+/bench-results/
+/out/
+/packs/
+/tmp/
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Reports and notes — kept local, not published
+/reports/
+/research_notes/
+
+# Logs
+*.log
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+data/
+
+# Vendored parser data, compiled into the binary
+!/src/parse/lattice/data/
+
+# Python bytecode
+__pycache__/
+
+# Local scripts: baselines and vendoring helpers. Fixture generators are
+# committed so every answer key can be rebuilt.
+/scripts/*
+!/scripts/fixtures/
+!/scripts/install_test_osmium.py
+!/scripts/ci.py
+!/scripts/cargo-deny.sh
+!/scripts/test_ci.py
+!/scripts/publish-docs.sh
+!/scripts/test_publish_docs.py
+!/scripts/binary_size.py
+!/scripts/test_binary_size.py
+!/scripts/ranking/
+!/scripts/comment_lint.py
+!/scripts/test_comment_lint.py
+!/scripts/construct_lint.py
+!/scripts/test_construct_lint.py
+node_modules/
+
+# Comment lint
+/.venv/

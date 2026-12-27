@@ -1,0 +1,2242 @@
+use std::collections::{BTreeMap, HashMap};
+
+use crate::error::{Error, Result};
+use geojson::{Geometry, GeometryValue};
+
+use crate::geo::Entrance;
+use crate::geo::point_geometry;
+use crate::{
+    builder::places::{Identity, Place},
+    country::CountryCode,
+    extsort::Spill,
+    record::{
+        AddressComponents, AddressRecord, Brand, Building, Contact, DerivedSourceProvenance,
+        InterpolationAddressComponents, InterpolationRange, InterpolationRecord, Layer,
+        LocationPrecision, ObjectType, PlaceRecord, PoiDetails, PoiRecord, PostcodeRecord,
+        Prominence, Record, RoadClass, SourceProvenance, StreetRecord,
+    },
+    util::{
+        codec::{
+            Delta, get_bytes, get_delta, get_entrances, get_front, get_i64, get_opt_extent,
+            get_opt_string, get_string, get_u8, get_u32, get_u64, put_bytes, put_delta,
+            put_entrances, put_front, put_i64, put_opt_extent, put_opt_str, put_str, put_u64,
+        },
+        geo::line_parts,
+    },
+};
+
+use super::{book::Entry, boundary::ContextOrigin, checkpoint::put_f64};
+
+const COORDINATE_SCALE: f64 = 10_000_000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WayKind {
+    Address,
+    Street,
+    Interpolation,
+    Poi,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WayFeature {
+    pub kind: WayKind,
+    pub way_id: i64,
+    pub tags: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PendingRecord {
+    pub key: u64,
+    pub seq: u64,
+    pub origin: Option<ContextOrigin>,
+    pub body: Body,
+}
+
+impl PendingRecord {
+    pub(super) fn next(
+        point: [f64; 2],
+        seq: &mut u64,
+        origin: Option<ContextOrigin>,
+        body: Body,
+    ) -> Result<Self> {
+        let record = Self {
+            key: point_key(point)?,
+            seq: *seq,
+            origin,
+            body,
+        };
+        *seq += 1;
+        Ok(record)
+    }
+}
+
+pub(super) fn point_key([lon, lat]: [f64; 2]) -> Result<u64> {
+    Ok(crate::util::hilbert::hilbert_key(
+        crate::geo::quantize(lon)?,
+        crate::geo::quantize(lat)?,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Body {
+    Record(Box<Record>),
+    Address(PlacedAddress),
+}
+
+impl From<Record> for Body {
+    fn from(mut record: Record) -> Self {
+        as_spilled(geometry_mut(&mut record));
+        Self::Record(Box::new(record))
+    }
+}
+
+fn geometry_mut(record: &mut Record) -> &mut Geometry {
+    match record {
+        Record::Address(record) => &mut record.geometry,
+        Record::Interpolation(record) => &mut record.geometry,
+        Record::Street(record) => &mut record.geometry,
+        Record::Postcode(record) => &mut record.geometry,
+        Record::Place(_, record) => &mut record.geometry,
+        Record::Poi(record) => &mut record.geometry,
+    }
+}
+
+fn as_spilled(geometry: &mut Geometry) {
+    let mut bytes = Vec::new();
+    encode_geometry(&mut bytes, geometry);
+    *geometry = decode_geometry(&mut bytes.as_slice())
+        .expect("a geometry reads back as it was just written");
+}
+
+const ADDRESS_GROUP_CELL_DEGREES: f64 = 0.02;
+
+const CELL_KEY_LEN: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Source {
+    pub object_type: ObjectType,
+    pub object_id: i64,
+    pub dataset: u32,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Datasets {
+    names: Vec<String>,
+    ids: HashMap<String, u32>,
+}
+
+impl Datasets {
+    pub(crate) fn id(&mut self, name: &str) -> u32 {
+        if let Some(id) = self.ids.get(name) {
+            return *id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(name.to_string());
+        self.ids.insert(name.to_string(), id);
+        id
+    }
+
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub(crate) fn from_names(names: Vec<String>) -> Self {
+        let ids = names
+            .iter()
+            .enumerate()
+            .map(|(id, name)| (name.clone(), id as u32))
+            .collect();
+        Self { names, ids }
+    }
+
+    pub(crate) fn name(&self, id: u32) -> Result<&str> {
+        self.names
+            .get(id as usize)
+            .map(String::as_str)
+            .ok_or(Error::Decode("unknown address dataset"))
+    }
+
+    fn provenance(&self, source: Source) -> Result<SourceProvenance> {
+        Ok(match source.object_type {
+            ObjectType::Row => {
+                SourceProvenance::imported(self.name(source.dataset)?, source.object_id)
+            }
+            object_type => SourceProvenance::osm(object_type, source.object_id),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PendingAddress {
+    pub order: Vec<u8>,
+    pub street_len: usize,
+    pub group_len: usize,
+    pub seq: u64,
+    pub point: [f64; 2],
+    pub precision: LocationPrecision,
+    pub source: Source,
+    pub access: Box<[Entrance]>,
+    pub building: Option<Box<Building>>,
+}
+
+pub(crate) fn in_capitals(text: &str) -> bool {
+    let mut uppercase = 0;
+    for c in text.chars() {
+        if c.is_lowercase() {
+            return false;
+        }
+        uppercase += usize::from(c.is_uppercase());
+    }
+    uppercase > 1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fields<'a> {
+    pub street: Option<&'a str>,
+    pub place: Option<&'a str>,
+    pub locality: Option<&'a str>,
+    pub region: Option<&'a str>,
+    pub postcode: Option<&'a str>,
+    pub country: Option<&'a str>,
+    pub areas: Vec<&'a str>,
+    pub number: &'a str,
+    pub block_number_len: Option<std::num::NonZeroU16>,
+    pub unit: Option<&'a str>,
+}
+
+impl<'a> Fields<'a> {
+    pub(crate) fn subject(&self) -> Option<&'a str> {
+        self.street
+            .or(self.place)
+            .or_else(|| self.areas.last().copied())
+    }
+
+    fn parse(order: &'a [u8]) -> Result<Self> {
+        let mut input = order
+            .get(CELL_KEY_LEN..)
+            .ok_or(Error::Decode("address sort key is truncated"))?;
+        get_order_text(&mut input)?;
+        get_u8(&mut input)?;
+        let mut texts = [None; 6];
+        for text in &mut texts {
+            *text = get_order_text(&mut input)?;
+        }
+        let [street, place, locality, region, postcode, country] = texts;
+        let count = get_order_len(&mut input)?;
+        if count > input.len() {
+            return Err(Error::Decode("address sort key is truncated"));
+        }
+        let areas = (0..count)
+            .map(|_| get_order_text(&mut input)?.ok_or(Error::Decode("address area is absent")))
+            .collect::<Result<Vec<_>>>()?;
+        input = input
+            .get(4..)
+            .ok_or(Error::Decode("address sort key is truncated"))?;
+        let number =
+            get_order_text(&mut input)?.ok_or(Error::Decode("address number is absent"))?;
+        let unit = get_order_text(&mut input)?;
+        let block_number_len = if input.is_empty() {
+            None
+        } else {
+            let bytes = input
+                .try_into()
+                .map_err(|_| Error::Decode("invalid block number length"))?;
+            std::num::NonZeroU16::new(u16::from_be_bytes(bytes))
+        };
+        Ok(Self {
+            street,
+            place,
+            locality,
+            region,
+            postcode,
+            country,
+            areas,
+            number,
+            block_number_len,
+            unit,
+        })
+    }
+
+    fn to_address(&self) -> AddressComponents {
+        let owned = |value: Option<&str>| value.map(str::to_string);
+        AddressComponents {
+            block_number_len: self.block_number_len,
+            areas: self.areas.iter().map(ToString::to_string).collect(),
+            number: self.number.to_string(),
+            street: owned(self.street),
+            place: owned(self.place),
+            unit: owned(self.unit),
+            locality: owned(self.locality),
+            region: owned(self.region),
+            postcode: owned(self.postcode),
+            country: owned(self.country),
+        }
+    }
+}
+
+const PENDING_ACCESS: u8 = 8;
+const PENDING_BUILDING: u8 = 16;
+const PENDING_BUILDING_NAME: u8 = 32;
+
+impl PendingAddress {
+    pub(super) fn new(record: &AddressRecord, seq: u64, dataset: u32) -> Result<Self> {
+        let point = crate::util::geo::point_lon_lat(&record.geometry)
+            .ok_or_else(|| Error::BadGeometry(format!("address {} has no point", record.id())))?;
+        debug_assert!(!record.disputed && record.street_postcodes.is_empty());
+        let source = Source {
+            object_type: record.source.object_type,
+            object_id: record.source.object_id,
+            dataset,
+        };
+        Ok(Self::from_parts(
+            &record.address,
+            point,
+            record.location_precision,
+            source,
+            seq,
+            record.access.clone().into(),
+            record.building.clone().map(Box::new),
+        ))
+    }
+
+    fn from_parts(
+        address: &AddressComponents,
+        point: [f64; 2],
+        precision: LocationPrecision,
+        source: Source,
+        seq: u64,
+        access: Box<[Entrance]>,
+        building: Option<Box<Building>>,
+    ) -> Self {
+        let [lon, lat] = point;
+        let mut order = Vec::new();
+        let cell = |degrees: f64| (degrees / ADDRESS_GROUP_CELL_DEGREES).floor() as i32;
+        order.extend_from_slice(&cell(lat).to_be_bytes());
+        order.extend_from_slice(&cell(lon).to_be_bytes());
+        put_order_text(
+            &mut order,
+            address
+                .subject()
+                .and_then(crate::text_index::street_search_text)
+                .as_deref(),
+        );
+        let street_len = order.len();
+        order.push(u8::from(address.postcode.is_none()));
+        for field in [
+            &address.street,
+            &address.place,
+            &address.locality,
+            &address.region,
+            &address.postcode,
+            &address.country,
+        ] {
+            put_order_text(&mut order, field.as_deref());
+        }
+        put_order_len(&mut order, address.areas.len());
+        for area in &address.areas {
+            put_order_text(&mut order, Some(area));
+        }
+        let group_len = order.len();
+        let base = crate::text_index::base_house_number(&address.number).unwrap_or(u32::MAX);
+        order.extend_from_slice(&base.to_be_bytes());
+        put_order_text(&mut order, Some(&address.number));
+        put_order_text(&mut order, address.unit.as_deref());
+        if let Some(length) = address.block_number_len {
+            order.extend_from_slice(&length.get().to_be_bytes());
+        }
+        Self {
+            order,
+            street_len,
+            group_len,
+            seq,
+            point,
+            precision,
+            source,
+            access,
+            building,
+        }
+    }
+
+    pub(super) fn numbered(mut self, seq: u64, dataset: u32) -> Self {
+        self.seq = seq;
+        self.source.dataset = dataset;
+        self
+    }
+
+    pub(super) fn restated(&self, address: &AddressComponents) -> Self {
+        Self::from_parts(
+            address,
+            self.point,
+            self.precision,
+            self.source,
+            self.seq,
+            self.access.clone(),
+            self.building.clone(),
+        )
+    }
+
+    pub(crate) fn fields(&self) -> Fields<'_> {
+        Fields::parse(&self.order).expect("a pending address's key was checked")
+    }
+
+    pub(crate) fn address(&self) -> AddressComponents {
+        self.fields().to_address()
+    }
+
+    pub(crate) fn record(&self, datasets: &Datasets) -> Result<AddressRecord> {
+        Ok(AddressRecord {
+            address: self.address(),
+            street_postcodes: Vec::new(),
+            location_precision: self.precision,
+            disputed: false,
+            access: self.access.to_vec(),
+            building: self.building.as_deref().cloned(),
+            source: datasets.provenance(self.source)?,
+            geometry: point_geometry(self.point[0], self.point[1]),
+        })
+    }
+
+    pub(crate) fn street_key(&self) -> &[u8] {
+        &self.order[..self.street_len]
+    }
+
+    pub(crate) fn group_key(&self) -> &[u8] {
+        &self.order[..self.group_len]
+    }
+
+    pub(super) fn same_group(&self, other: &Self) -> bool {
+        self.group_key() == other.group_key()
+    }
+
+    pub(super) fn same_cell(&self, other: &Self) -> bool {
+        self.order[..CELL_KEY_LEN] == other.order[..CELL_KEY_LEN]
+    }
+
+    pub(super) fn house(&self, at: u64, parcel: bool) -> House {
+        let fields = self.fields();
+        let normalized = |value: Option<&str>| value.and_then(crate::util::fold::search_key);
+        let mut key = self.order[CELL_KEY_LEN..self.street_len].to_vec();
+        let base = crate::text_index::base_house_number(fields.number).unwrap_or(u32::MAX);
+        key.extend_from_slice(&base.to_be_bytes());
+        put_order_text(&mut key, normalized(Some(fields.number)).as_deref());
+        put_order_text(&mut key, normalized(fields.unit).as_deref());
+        let hash = |value: &[u8]| xxhash_rust::xxh3::xxh3_64(value);
+        let areas = fields
+            .areas
+            .iter()
+            .filter_map(|area| crate::util::fold::search_key(area))
+            .fold(Vec::new(), |mut bytes, area| {
+                put_order_text(&mut bytes, Some(&area));
+                bytes
+            });
+        let locality = normalized(fields.locality);
+        if parcel {
+            put_order_text(&mut key, locality.as_deref());
+            put_order_text(&mut key, normalized(fields.region).as_deref());
+            key.extend_from_slice(&areas);
+        }
+        House {
+            key: xxhash_rust::xxh3::xxh3_128(&key),
+            imported: self.source.object_type == ObjectType::Row,
+            seq: self.seq,
+            point: self.point,
+            at,
+            dataset: self.source.dataset,
+            postcode: fields
+                .postcode
+                .and_then(crate::text_index::compact_postcode)
+                .map(|postcode| hash(postcode.as_bytes())),
+            locality: locality.map(|locality| hash(locality.as_bytes())),
+            areas: (!areas.is_empty()).then(|| hash(&areas)),
+        }
+    }
+
+    fn encode_order(&self, previous: Option<&Self>, out: &mut Vec<u8>) {
+        let shared = previous.map(|previous| {
+            previous
+                .order
+                .iter()
+                .zip(&self.order)
+                .take_while(|(left, right)| left == right)
+                .count()
+        });
+        if let Some(shared) = shared {
+            put_u64(out, shared as u64);
+        }
+        put_bytes(out, &self.order[shared.unwrap_or(0)..]);
+    }
+
+    fn encode_rest(&self, previous: Option<&Self>, out: &mut Vec<u8>) {
+        self.encode_order(previous, out);
+        self.encode_payload(out);
+    }
+
+    fn encode_payload(&self, out: &mut Vec<u8>) {
+        put_u64(out, self.street_len as u64);
+        put_u64(out, self.group_len as u64);
+        put_u64(out, self.seq);
+        let kind = match self.source.object_type {
+            ObjectType::Node => 0,
+            ObjectType::Way => 1,
+            ObjectType::Relation => 2,
+            ObjectType::Row => 3,
+        };
+        let precision = match self.precision {
+            LocationPrecision::Point => 0,
+            LocationPrecision::Centroid => 4,
+        };
+        let access = if self.access.is_empty() {
+            0
+        } else {
+            PENDING_ACCESS
+        };
+        let building = match self.building.as_deref() {
+            None => 0,
+            Some(Building { name: None }) => PENDING_BUILDING,
+            Some(Building { name: Some(_) }) => PENDING_BUILDING | PENDING_BUILDING_NAME,
+        };
+        out.push(kind | precision | access | building);
+        put_i64(out, self.source.object_id);
+        if self.source.object_type == ObjectType::Row {
+            put_u64(out, u64::from(self.source.dataset));
+        }
+        encode_compact_point(out, self.point);
+        if !self.access.is_empty() {
+            put_entrances(out, &self.access);
+        }
+        if let Some(name) = self
+            .building
+            .as_deref()
+            .and_then(|building| building.name.as_deref())
+        {
+            put_str(out, name);
+        }
+    }
+
+    fn decode_rest(previous: Option<&Self>, input: &mut &[u8]) -> Result<Self> {
+        Self::decode_with_payload(previous, input).map(|(address, _)| address)
+    }
+
+    fn decode_with_payload<'a>(
+        previous: Option<&Self>,
+        input: &mut &'a [u8],
+    ) -> Result<(Self, &'a [u8])> {
+        let start = match previous {
+            Some(previous) => previous
+                .order
+                .get(..usize::try_from(get_u64(input)?)?)
+                .ok_or(Error::Decode(
+                    "address sort key shares more than it follows",
+                ))?,
+            None => &[],
+        };
+        let shared = start.len();
+        let rest = get_bytes(input)?;
+        let mut order = Vec::with_capacity(shared + rest.len());
+        order.extend_from_slice(start);
+        order.extend_from_slice(rest);
+        let payload = *input;
+        let street_len = usize::try_from(get_u64(input)?)?;
+        let group_len = usize::try_from(get_u64(input)?)?;
+        if street_len < CELL_KEY_LEN || street_len > group_len || group_len > order.len() {
+            return Err(Error::Decode(
+                "address group key is longer than its sort key",
+            ));
+        }
+        Fields::parse(&order)?;
+        let seq = get_u64(input)?;
+        let kind = get_u8(input)?;
+        let object_type = match kind & 3 {
+            0 => ObjectType::Node,
+            1 => ObjectType::Way,
+            2 => ObjectType::Relation,
+            _ => ObjectType::Row,
+        };
+        let object_id = get_i64(input)?;
+        let dataset = match object_type {
+            ObjectType::Row => u32::try_from(get_u64(input)?)?,
+            _ => 0,
+        };
+        let address = Self {
+            order,
+            street_len,
+            group_len,
+            seq,
+            precision: match kind & 4 {
+                0 => LocationPrecision::Point,
+                _ => LocationPrecision::Centroid,
+            },
+            source: Source {
+                object_type,
+                object_id,
+                dataset,
+            },
+            point: decode_compact_point(input)?,
+            access: if kind & PENDING_ACCESS == 0 {
+                Box::default()
+            } else {
+                get_entrances(input)?.into()
+            },
+            building: match (kind & PENDING_BUILDING, kind & PENDING_BUILDING_NAME) {
+                (0, _) => None,
+                (_, 0) => Some(Box::default()),
+                _ => Some(Box::new(Building {
+                    name: Some(get_string(input)?),
+                })),
+            },
+        };
+        Ok((address, &payload[..payload.len() - input.len()]))
+    }
+}
+
+pub(super) struct AddressBookRow {
+    pub(super) address: PendingAddress,
+    pub(super) payload: Option<Box<[u8]>>,
+}
+
+impl AddressBookRow {
+    pub(super) fn encode_following(
+        address: &PendingAddress,
+        previous: Option<&PendingAddress>,
+        out: &mut Vec<u8>,
+        payload: Option<&[u8]>,
+    ) {
+        address.encode_order(previous, out);
+        if let Some(payload) = payload {
+            out.extend_from_slice(payload);
+        } else {
+            address.encode_payload(out);
+        }
+    }
+}
+
+impl Eq for AddressBookRow {}
+
+impl PartialEq for AddressBookRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl PartialOrd for AddressBookRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for AddressBookRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.address.cmp(&other.address)
+    }
+}
+
+impl Spill for AddressBookRow {
+    fn encode(&self, out: &mut Vec<u8>) {
+        Self::encode_following(&self.address, None, out, self.payload.as_deref());
+    }
+
+    fn decode(input: &mut &[u8]) -> Result<Self> {
+        let (address, payload) = PendingAddress::decode_with_payload(None, input)?;
+        Ok(Self {
+            address,
+            payload: Some(payload.into()),
+        })
+    }
+
+    fn range_key(&self) -> Option<[u8; 8]> {
+        self.address.range_key()
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.address.resident_bytes()
+            + std::mem::size_of::<Option<Box<[u8]>>>()
+            + self.payload.as_ref().map_or(0, |payload| payload.len())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct House {
+    pub key: u128,
+    pub imported: bool,
+    pub seq: u64,
+    pub point: [f64; 2],
+    pub at: u64,
+    pub dataset: u32,
+    pub postcode: Option<u64>,
+    pub locality: Option<u64>,
+    pub areas: Option<u64>,
+}
+
+impl House {
+    pub(super) fn same_source(&self, other: &Self) -> bool {
+        self.imported && other.imported && self.dataset == other.dataset
+    }
+
+    pub(super) fn other_house(&self, other: &Self) -> bool {
+        fn differ(left: Option<u64>, right: Option<u64>) -> bool {
+            left.zip(right).is_some_and(|(left, right)| left != right)
+        }
+        differ(self.postcode, other.postcode)
+            || differ(self.locality, other.locality)
+            || differ(self.areas, other.areas)
+    }
+}
+
+impl Eq for House {}
+
+impl PartialOrd for House {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for House {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.key, self.imported, self.seq).cmp(&(other.key, other.imported, other.seq))
+    }
+}
+
+impl Spill for House {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.key.to_be_bytes());
+        let present = [self.postcode, self.locality, self.areas];
+        let mut flags = u8::from(self.imported);
+        for (bit, value) in present.iter().enumerate() {
+            flags |= u8::from(value.is_some()) << (bit + 1);
+        }
+        out.push(flags);
+        put_u64(out, self.seq);
+        put_u64(out, self.at);
+        put_u64(out, u64::from(self.dataset));
+        encode_compact_point(out, self.point);
+        for value in present.into_iter().flatten() {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn decode(input: &mut &[u8]) -> Result<Self> {
+        let (key, rest) = input
+            .split_at_checked(16)
+            .ok_or(Error::Decode("house key is truncated"))?;
+        *input = rest;
+        let key = u128::from_be_bytes(key.try_into().expect("16 bytes"));
+        let flags = get_u8(input)?;
+        let seq = get_u64(input)?;
+        let at = get_u64(input)?;
+        let dataset = u32::try_from(get_u64(input)?)?;
+        let point = decode_compact_point(input)?;
+        let mut present = [None; 3];
+        for (bit, value) in present.iter_mut().enumerate() {
+            if flags & (1 << (bit + 1)) != 0 {
+                let (bytes, rest) = input
+                    .split_at_checked(8)
+                    .ok_or(Error::Decode("house hash is truncated"))?;
+                *input = rest;
+                *value = Some(u64::from_le_bytes(bytes.try_into().expect("8 bytes")));
+            }
+        }
+        let [postcode, locality, areas] = present;
+        Ok(Self {
+            key,
+            imported: flags & 1 != 0,
+            seq,
+            point,
+            at,
+            dataset,
+            postcode,
+            locality,
+            areas,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlacedAddress {
+    pub at: u64,
+    pub lent: Option<u64>,
+    pub disputed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Lent {
+    pub postcodes: Vec<String>,
+    pub spellings: Vec<String>,
+}
+
+impl Spill for Lent {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_strs(out, &self.postcodes);
+        put_strs(out, &self.spellings);
+    }
+
+    fn decode(input: &mut &[u8]) -> Result<Self> {
+        Ok(Self {
+            postcodes: get_strings(input)?,
+            spellings: get_strings(input)?,
+        })
+    }
+}
+
+impl Entry for Lent {}
+
+impl Entry for PendingAddress {
+    fn encode_following(&self, previous: Option<&Self>, out: &mut Vec<u8>) {
+        self.encode_rest(previous, out);
+    }
+
+    fn decode_following(previous: Option<&Self>, input: &mut &[u8]) -> Result<Self> {
+        Self::decode_rest(previous, input)
+    }
+}
+
+fn encode_compact_point(out: &mut Vec<u8>, point: [f64; 2]) {
+    let compact = point.map(|degrees| {
+        let steps = (degrees * COORDINATE_SCALE).round();
+        if steps.is_nan() || steps.abs() > f64::from(i32::MAX) {
+            return None;
+        }
+        let steps = steps as i64;
+        [
+            (1, steps as f64 / COORDINATE_SCALE),
+            (2, 1e-9 * (steps * 100) as f64),
+        ]
+        .into_iter()
+        .find(|(_, decoded)| decoded.to_bits() == degrees.to_bits())
+        .map(|(kind, _)| (kind, steps))
+    });
+    out.push(
+        compact[0].map_or(0, |(kind, _)| kind) | (compact[1].map_or(0, |(kind, _)| kind) << 2),
+    );
+    for (degrees, compact) in point.into_iter().zip(compact) {
+        match compact {
+            Some((_, steps)) => put_i64(out, steps),
+            None => put_f64(out, degrees),
+        }
+    }
+}
+
+fn decode_compact_point(input: &mut &[u8]) -> Result<[f64; 2]> {
+    let kinds = get_u8(input)?;
+    let mut point = [0.0; 2];
+    for (index, value) in point.iter_mut().enumerate() {
+        *value = match (kinds >> (2 * index)) & 3 {
+            0 => get_spilled_f64(input)?,
+            1 => get_i64(input)? as f64 / COORDINATE_SCALE,
+            2 => 1e-9 * (get_i64(input)? * 100) as f64,
+            _ => return Err(Error::Decode("unknown spilled point")),
+        };
+    }
+    Ok(point)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PendingNamed {
+    pub order: Vec<u8>,
+    pub name_len: usize,
+    pub seq: u64,
+    pub record: Record,
+    pub identity: Option<Box<Identity>>,
+}
+
+impl PendingNamed {
+    pub(super) fn new(mut record: StreetRecord, seq: u64) -> Result<Self> {
+        as_spilled(&mut record.geometry);
+        let mut order = Vec::new();
+        put_order_text(
+            &mut order,
+            crate::text_index::street_search_text(&record.name).as_deref(),
+        );
+        let name_len = order.len();
+        order.extend_from_slice(&point_key(record.representative_point)?.to_be_bytes());
+        Ok(Self {
+            order,
+            name_len,
+            seq,
+            record: Record::Street(record),
+            identity: None,
+        })
+    }
+
+    pub(super) fn place(
+        Place {
+            mut record,
+            identity,
+        }: Place,
+        seq: u64,
+    ) -> Result<Self> {
+        as_spilled(&mut record.geometry);
+        let mut order = Vec::new();
+        put_order_text(
+            &mut order,
+            crate::util::fold::search_key(&record.name).as_deref(),
+        );
+        let name_len = order.len();
+        let point = Record::Poi(record.clone())
+            .display_point()
+            .ok_or_else(|| Error::BadGeometry(format!("place {} has no point", record.id())))?;
+        order.extend_from_slice(&point_key(point)?.to_be_bytes());
+        Ok(Self {
+            order,
+            name_len,
+            seq,
+            record: Record::Poi(record),
+            identity: Some(Box::new(identity)),
+        })
+    }
+
+    pub(super) fn into_place(self) -> Place {
+        match (self.record, self.identity) {
+            (Record::Poi(record), Some(identity)) => Place {
+                record,
+                identity: *identity,
+            },
+            _ => unreachable!("a pending place holds a POI and its identity"),
+        }
+    }
+
+    pub(super) fn name_key(&self) -> &[u8] {
+        &self.order[..self.name_len]
+    }
+
+    pub(super) fn into_street(self) -> StreetRecord {
+        match self.record {
+            Record::Street(record) => record,
+            _ => unreachable!("a pending street holds a street"),
+        }
+    }
+}
+
+impl Eq for PendingNamed {}
+
+impl PartialOrd for PendingNamed {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PendingNamed {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.order, self.seq).cmp(&(&other.order, other.seq))
+    }
+}
+
+impl PendingNamed {
+    fn encode_rest(&self, out: &mut Vec<u8>) {
+        put_u64(out, self.name_len as u64);
+        put_u64(out, self.seq);
+        encode_record(out, &self.record);
+        if let Some(identity) = &self.identity {
+            encode_identity(out, identity);
+        }
+    }
+
+    fn decode_rest(order: Vec<u8>, input: &mut &[u8]) -> Result<Self> {
+        let name_len = usize::try_from(get_u64(input)?)?;
+        if name_len > order.len() {
+            return Err(Error::Decode("street name key is longer than its sort key"));
+        }
+        let seq = get_u64(input)?;
+        let record = decode_record(input)?;
+        let identity = match record {
+            Record::Poi(_) => Some(Box::new(decode_identity(input)?)),
+            _ => None,
+        };
+        Ok(Self {
+            order,
+            name_len,
+            seq,
+            record,
+            identity,
+        })
+    }
+}
+
+impl Spill for PendingNamed {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_bytes(out, &self.order);
+        self.encode_rest(out);
+    }
+
+    fn decode(input: &mut &[u8]) -> Result<Self> {
+        let order = get_bytes(input)?.to_vec();
+        Self::decode_rest(order, input)
+    }
+
+    fn encode_after(&self, delta: &mut Delta, out: &mut Vec<u8>) {
+        put_front(out, delta, &self.order);
+        self.encode_rest(out);
+    }
+
+    fn decode_after(delta: &mut Delta, input: &mut &[u8]) -> Result<Self> {
+        let order = get_front(input, delta)?.to_vec();
+        Self::decode_rest(order, input)
+    }
+
+    fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.order.capacity()
+            + record_heap_bytes(&self.record)
+            + self.identity.as_deref().map_or(0, |identity| {
+                std::mem::size_of::<Identity>()
+                    + identity.outline.as_ref().map_or(0, Vec::capacity)
+                    + identity.nodes.capacity() * 8
+                    + strings_heap_bytes(&identity.websites)
+                    + strings_heap_bytes(&identity.phones)
+                    + strings_heap_bytes(&identity.refs)
+            })
+    }
+}
+
+fn put_order_text(order: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        None => order.push(0),
+        Some(value) => {
+            put_order_len(order, value.len() + 1);
+            order.extend_from_slice(value.as_bytes());
+        }
+    }
+}
+
+fn get_order_text<'a>(input: &mut &'a [u8]) -> Result<Option<&'a str>> {
+    let len = get_order_len(input)?;
+    if len == 0 {
+        return Ok(None);
+    }
+    let (value, rest) = input
+        .split_at_checked(len - 1)
+        .ok_or(Error::Decode("sort key text is truncated"))?;
+    *input = rest;
+    Ok(Some(std::str::from_utf8(value).map_err(|_| {
+        Error::Decode("sort key text is not UTF-8")
+    })?))
+}
+
+fn put_order_len(order: &mut Vec<u8>, len: usize) {
+    match u8::try_from(len) {
+        Ok(short) if short < LONG_ORDER_LEN => order.push(short),
+        _ => {
+            order.push(LONG_ORDER_LEN);
+            order.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes());
+        }
+    }
+}
+
+fn get_order_len(input: &mut &[u8]) -> Result<usize> {
+    let short = get_u8(input)?;
+    if short < LONG_ORDER_LEN {
+        return Ok(usize::from(short));
+    }
+    let (bytes, rest) = input
+        .split_at_checked(4)
+        .ok_or(Error::Decode("sort key length is truncated"))?;
+    *input = rest;
+    Ok(u32::from_be_bytes(bytes.try_into().expect("4 bytes")) as usize)
+}
+
+const LONG_ORDER_LEN: u8 = u8::MAX;
+
+impl Eq for PendingAddress {}
+
+impl PartialOrd for PendingAddress {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PendingAddress {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.order, self.seq).cmp(&(&other.order, other.seq))
+    }
+}
+
+impl Spill for PendingAddress {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.encode_rest(None, out);
+    }
+
+    fn decode(input: &mut &[u8]) -> Result<Self> {
+        Self::decode_rest(None, input)
+    }
+
+    fn range_key(&self) -> Option<[u8; 8]> {
+        self.order.first_chunk().copied()
+    }
+
+    fn resident_bytes(&self) -> usize {
+        let building = self.building.as_deref().map_or(0, |building| {
+            std::mem::size_of::<Building>() + building.name.as_ref().map_or(0, String::capacity)
+        });
+        std::mem::size_of::<Self>()
+            + self.order.capacity()
+            + entrances_heap_bytes(&self.access)
+            + building
+    }
+}
+
+impl Eq for PendingRecord {}
+
+impl PartialOrd for PendingRecord {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PendingRecord {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.key, self.seq).cmp(&(other.key, other.seq))
+    }
+}
+
+const PLACED_ADDRESS: u8 = 3;
+
+impl PendingRecord {
+    fn encode_rest(&self, out: &mut Vec<u8>) {
+        put_u64(out, self.seq);
+        if let Body::Address(placed) = &self.body {
+            out.push(PLACED_ADDRESS);
+            put_u64(out, placed.at);
+            put_u64(
+                out,
+                (placed.lent.map_or(0, |at| at + 1) << 1) | u64::from(placed.disputed),
+            );
+            return;
+        }
+        match &self.origin {
+            None => out.push(0),
+            Some(ContextOrigin::Boundary(index)) => {
+                out.push(1);
+                put_u64(out, u64::from(*index));
+            }
+            Some(ContextOrigin::DerivedCountry(code)) => {
+                out.push(2);
+                put_str(out, code);
+            }
+        }
+        if let Body::Record(record) = &self.body {
+            encode_record(out, record);
+        }
+    }
+
+    fn decode_rest(key: u64, input: &mut &[u8]) -> Result<Self> {
+        let seq = get_u64(input)?;
+        let origin = match get_u8(input)? {
+            0 => None,
+            1 => Some(ContextOrigin::Boundary(get_u32(input)?)),
+            2 => Some(ContextOrigin::DerivedCountry(get_string(input)?)),
+            PLACED_ADDRESS => {
+                let at = get_u64(input)?;
+                let lent = get_u64(input)?;
+                return Ok(Self {
+                    key,
+                    seq,
+                    origin: None,
+                    body: Body::Address(PlacedAddress {
+                        at,
+                        lent: (lent >> 1).checked_sub(1),
+                        disputed: lent & 1 != 0,
+                    }),
+                });
+            }
+            _ => return Err(Error::Decode("unknown record origin")),
+        };
+        Ok(Self {
+            key,
+            seq,
+            origin,
+            body: decode_record(input)?.into(),
+        })
+    }
+}
+
+impl Spill for PendingRecord {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_u64(out, self.key);
+        self.encode_rest(out);
+    }
+
+    fn decode(input: &mut &[u8]) -> Result<Self> {
+        Self::decode_rest(get_u64(input)?, input)
+    }
+
+    fn encode_after(&self, delta: &mut Delta, out: &mut Vec<u8>) {
+        put_delta(out, delta, self.key as i64);
+        self.encode_rest(out);
+    }
+
+    fn decode_after(delta: &mut Delta, input: &mut &[u8]) -> Result<Self> {
+        Self::decode_rest(get_delta(input, delta)? as u64, input)
+    }
+
+    fn resident_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match &self.body {
+                Body::Record(record) => std::mem::size_of::<Record>() + record_heap_bytes(record),
+                Body::Address(_) => 0,
+            }
+    }
+}
+
+fn entrances_heap_bytes(entrances: &[Entrance]) -> usize {
+    entrances
+        .iter()
+        .map(|entrance| std::mem::size_of::<Entrance>() + entrance.kind.len())
+        .sum()
+}
+
+fn record_heap_bytes(record: &Record) -> usize {
+    let strings = match record {
+        Record::Address(_) => 0,
+        Record::Poi(record) => {
+            record.name.len()
+                + strings_heap_bytes(&record.alt_names)
+                + record.gers_aliases.capacity() * std::mem::size_of::<uuid::Uuid>()
+                + record.category.len()
+                + record.address.as_ref().map_or(0, address_heap_bytes)
+                + record.details.as_ref().map_or(0, |details| {
+                    let contact = details.contact.as_ref();
+                    std::mem::size_of::<PoiDetails>()
+                        + [
+                            contact.and_then(|contact| contact.phone.as_ref()),
+                            contact.and_then(|contact| contact.website.as_ref()),
+                            contact.and_then(|contact| contact.email.as_ref()),
+                            contact.and_then(|contact| contact.fax.as_ref()),
+                            details.opening_hours.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .map(String::len)
+                        .sum::<usize>()
+                        + entrances_heap_bytes(&details.access)
+                        + strings_heap_bytes(&details.cuisine)
+                })
+        }
+        Record::Interpolation(_) => 96,
+        Record::Street(record) => {
+            record.name.len()
+                + strings_heap_bytes(&record.alt_names)
+                + record.locality.as_ref().map_or(0, String::len)
+                + record.other_ways.len() * 8
+        }
+        Record::Postcode(record) => record.postcode.len(),
+        Record::Place(_, record) => {
+            record.name.len() + strings_heap_bytes(&record.alt_names) + record.place_type.len()
+        }
+    };
+    let positions = line_parts(record.geometry()).map_or(40, |parts| {
+        parts.iter().map(|part| part.len() * 40 + 24).sum::<usize>()
+    });
+    strings + positions + 128
+}
+
+fn address_heap_bytes(address: &AddressComponents) -> usize {
+    address.number.len()
+        + [
+            &address.street,
+            &address.place,
+            &address.unit,
+            &address.locality,
+            &address.region,
+            &address.postcode,
+            &address.country,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::len)
+        .sum::<usize>()
+        + strings_heap_bytes(&address.areas)
+}
+
+fn strings_heap_bytes(values: &[String]) -> usize {
+    values.iter().map(|value| value.len() + 24).sum()
+}
+
+fn encode_identity(out: &mut Vec<u8>, identity: &Identity) {
+    match &identity.outline {
+        Some(block) => {
+            out.push(1);
+            put_bytes(out, block);
+        }
+        None => out.push(0),
+    }
+    put_u64(out, identity.nodes.len() as u64);
+    let mut delta = Delta::default();
+    for &node in &identity.nodes {
+        put_delta(out, &mut delta, node);
+    }
+    put_strs(out, &identity.websites);
+    put_strs(out, &identity.phones);
+    put_strs(out, &identity.refs);
+}
+
+fn decode_identity(input: &mut &[u8]) -> Result<Identity> {
+    let outline = match get_u8(input)? {
+        0 => None,
+        _ => Some(get_bytes(input)?.to_vec()),
+    };
+    let count = get_u64(input)?;
+    if count > input.len() as u64 {
+        return Err(Error::Decode("spilled node list is truncated"));
+    }
+    let mut delta = Delta::default();
+    let nodes = (0..count)
+        .map(|_| get_delta(input, &mut delta))
+        .collect::<Result<_>>()?;
+    Ok(Identity {
+        outline,
+        nodes,
+        websites: get_strings(input)?,
+        phones: get_strings(input)?,
+        refs: get_strings(input)?,
+        inherited_postcode: None,
+    })
+}
+
+pub(super) fn put_strs(out: &mut Vec<u8>, values: &[String]) {
+    put_u64(out, values.len() as u64);
+    for value in values {
+        put_str(out, value);
+    }
+}
+
+fn get_strings(input: &mut &[u8]) -> Result<Vec<String>> {
+    let count = get_u64(input)?;
+    if count > input.len() as u64 {
+        return Err(Error::Decode("spilled string list is truncated"));
+    }
+    (0..count).map(|_| get_string(input)).collect()
+}
+
+pub(super) fn encode_record(out: &mut Vec<u8>, record: &Record) {
+    out.push(
+        Layer::ALL
+            .iter()
+            .position(|layer| *layer == record.layer())
+            .expect("layer has a code") as u8,
+    );
+    match record {
+        Record::Address(_) => {
+            unreachable!("an address is pending as its place in the address book")
+        }
+        Record::Poi(record) => {
+            put_str(out, &record.name);
+            put_strs(out, &record.alt_names);
+            put_str(out, &record.category);
+            match &record.address {
+                Some(address) => {
+                    out.push(1);
+                    encode_address(out, address);
+                }
+                None => out.push(0),
+            }
+            encode_precision(out, record.location_precision);
+            out.push(record.prominence.to_byte());
+            out.push(record.prominence.importance);
+            put_u64(out, record.wikidata.map_or(0, u64::from));
+            crate::records::put_aliases(out, &record.aliases, &record.gers_aliases)
+                .expect("an alias is an OSM object the builder merged");
+            put_opt_str(out, record.brand.as_ref().map(|brand| brand.name.as_str()));
+            put_u64(
+                out,
+                record
+                    .brand
+                    .as_ref()
+                    .and_then(|brand| brand.wikidata)
+                    .map_or(0, u64::from),
+            );
+            let contact = record.contact();
+            for value in [
+                contact.and_then(|contact| contact.phone.as_deref()),
+                contact.and_then(|contact| contact.website.as_deref()),
+                contact.and_then(|contact| contact.email.as_deref()),
+                contact.and_then(|contact| contact.fax.as_deref()),
+                record.opening_hours(),
+            ] {
+                put_opt_str(out, value);
+            }
+            put_opt_extent(out, record.extent());
+            put_entrances(out, record.access());
+            put_strs(out, record.cuisine());
+            encode_source(out, &record.source);
+            encode_geometry(out, &record.geometry);
+        }
+        Record::Interpolation(record) => {
+            let address = &record.address;
+            for value in [
+                &address.street,
+                &address.place,
+                &address.locality,
+                &address.region,
+                &address.postcode,
+                &address.country,
+            ] {
+                put_opt_str(out, value.as_deref());
+            }
+            put_str(out, &record.interpolation.kind);
+            put_u64(out, u64::from(record.interpolation.start));
+            put_u64(out, u64::from(record.interpolation.end));
+            put_u64(out, u64::from(record.interpolation.step));
+            put_i64(out, record.anchor_node_ids[0]);
+            put_i64(out, record.anchor_node_ids[1]);
+            encode_point(out, record.representative_point);
+            encode_source(out, &record.source);
+            encode_geometry(out, &record.geometry);
+        }
+        Record::Street(record) => {
+            put_str(out, &record.name);
+            put_strs(out, &record.alt_names);
+            put_opt_str(out, record.locality.as_deref());
+            out.push(record.road_class.to_byte());
+            encode_point(out, record.representative_point);
+            encode_source(out, &record.source);
+            encode_geometry(out, &record.geometry);
+            put_u64(out, record.other_ways.len() as u64);
+            for way in record.other_ways.iter() {
+                put_i64(out, *way);
+            }
+        }
+        Record::Postcode(record) => {
+            put_str(out, &record.postcode);
+            put_u64(
+                out,
+                record.country.map_or(0, |country| country.to_u16().into()),
+            );
+            put_u64(out, record.source.record_count);
+            encode_geometry(out, &record.geometry);
+        }
+        Record::Place(_, record) => {
+            put_str(out, &record.name);
+            put_strs(out, &record.alt_names);
+            put_str(out, &record.place_type);
+            out.push(record.prominence.to_byte());
+            out.push(record.prominence.importance);
+            put_u64(out, record.wikidata.map_or(0, u64::from));
+            encode_source(out, &record.source);
+            encode_geometry(out, &record.geometry);
+        }
+    }
+}
+
+fn spilled_item(input: &mut &[u8]) -> Result<Option<u32>> {
+    match get_u64(input)? {
+        0 => Ok(None),
+        item => u32::try_from(item)
+            .map(Some)
+            .map_err(|_| Error::Decode("spilled Wikidata item is out of range")),
+    }
+}
+
+pub(super) fn decode_record(input: &mut &[u8]) -> Result<Record> {
+    let layer = *Layer::ALL
+        .get(usize::from(get_u8(input)?))
+        .ok_or(Error::Decode("unknown spilled record layer"))?;
+    Ok(match layer {
+        Layer::Address => return Err(Error::Decode("an address is pending as a record")),
+        Layer::Poi => {
+            let name = get_string(input)?;
+            let alt_names = get_strings(input)?;
+            let category = get_string(input)?;
+            let address = match get_u8(input)? {
+                0 => None,
+                _ => Some(decode_address(input)?),
+            };
+            let location_precision = decode_precision(input)?;
+            let prominence = Prominence::from_byte(get_u8(input)?, get_u8(input)?);
+            let wikidata = spilled_item(input)?;
+            let (aliases, gers_aliases) = crate::records::aliases_field(input)?;
+            let record = PoiRecord {
+                name,
+                alt_names,
+                category,
+                address,
+                location_precision,
+                prominence,
+                wikidata,
+                aliases,
+                gers_aliases,
+                brand: {
+                    let name = get_opt_string(input)?;
+                    let wikidata = spilled_item(input)?;
+                    name.map(|name| Brand { name, wikidata })
+                },
+                details: PoiDetails {
+                    contact: Contact::with_fax(
+                        get_opt_string(input)?,
+                        get_opt_string(input)?,
+                        get_opt_string(input)?,
+                        get_opt_string(input)?,
+                    ),
+                    opening_hours: get_opt_string(input)?,
+                    extent: get_opt_extent(input)?,
+                    access: get_entrances(input)?,
+                    cuisine: (0..get_u64(input)?)
+                        .map(|_| get_string(input))
+                        .collect::<crate::error::Result<Vec<_>>>()?,
+                }
+                .kept(),
+                source: decode_source(input)?,
+                geometry: decode_geometry(input)?,
+            };
+            Record::Poi(record)
+        }
+        Layer::Interpolation => {
+            let mut fields = [None, None, None, None, None, None];
+            for field in &mut fields {
+                *field = get_opt_string(input)?;
+            }
+            let [street, place, locality, region, postcode, country] = fields;
+            Record::Interpolation(InterpolationRecord {
+                address: InterpolationAddressComponents {
+                    street,
+                    place,
+                    locality,
+                    region,
+                    postcode,
+                    country,
+                },
+                interpolation: InterpolationRange {
+                    kind: get_string(input)?,
+                    start: get_u32(input)?,
+                    end: get_u32(input)?,
+                    step: get_u32(input)?,
+                },
+                anchor_node_ids: [get_i64(input)?, get_i64(input)?],
+                representative_point: decode_point(input)?,
+                source: decode_source(input)?,
+                geometry: decode_geometry(input)?,
+            })
+        }
+        Layer::Street => Record::Street(StreetRecord {
+            name: get_string(input)?,
+            alt_names: get_strings(input)?,
+            locality: get_opt_string(input)?,
+            road_class: RoadClass::from_byte(get_u8(input)?)
+                .ok_or(Error::Decode("spilled street has an unknown road class"))?,
+            representative_point: decode_point(input)?,
+            source: decode_source(input)?,
+            geometry: decode_geometry(input)?,
+            other_ways: {
+                let count = get_u64(input)?;
+                if count > input.len() as u64 {
+                    return Err(Error::Decode("spilled street's ways are truncated"));
+                }
+                (0..count)
+                    .map(|_| get_i64(input))
+                    .collect::<Result<Vec<_>>>()?
+                    .into()
+            },
+        }),
+        Layer::Postcode => Record::Postcode(PostcodeRecord {
+            postcode: get_string(input)?,
+            country: u16::try_from(get_u64(input)?)
+                .ok()
+                .and_then(CountryCode::from_u16),
+            source: DerivedSourceProvenance::osm_address_records(get_u64(input)?),
+            geometry: decode_geometry(input)?,
+        }),
+        layer => Record::Place(
+            layer.place_layer().expect("remaining layers are places"),
+            PlaceRecord {
+                name: get_string(input)?,
+                alt_names: get_strings(input)?,
+                place_type: get_string(input)?,
+                prominence: Prominence::from_byte(get_u8(input)?, get_u8(input)?),
+                wikidata: spilled_item(input)?,
+                source: decode_source(input)?,
+                geometry: decode_geometry(input)?,
+            },
+        ),
+    })
+}
+
+fn encode_address(out: &mut Vec<u8>, address: &AddressComponents) {
+    put_str(out, &address.number);
+    for value in [
+        &address.street,
+        &address.place,
+        &address.unit,
+        &address.locality,
+        &address.region,
+        &address.postcode,
+        &address.country,
+    ] {
+        put_opt_str(out, value.as_deref());
+    }
+    put_strs(out, &address.areas);
+    put_u64(
+        out,
+        address
+            .block_number_len
+            .map_or(0, |length| u64::from(length.get())),
+    );
+}
+
+fn decode_address(input: &mut &[u8]) -> Result<AddressComponents> {
+    let number = get_string(input)?;
+    let mut fields = [None, None, None, None, None, None, None];
+    for field in &mut fields {
+        *field = get_opt_string(input)?;
+    }
+    let [street, place, unit, locality, region, postcode, country] = fields;
+    Ok(AddressComponents {
+        areas: get_strings(input)?,
+        block_number_len: std::num::NonZeroU16::new(
+            u16::try_from(get_u64(input)?)
+                .map_err(|_| Error::Decode("invalid block number length"))?,
+        ),
+        number,
+        street,
+        place,
+        unit,
+        locality,
+        region,
+        postcode,
+        country,
+    })
+}
+
+fn encode_precision(out: &mut Vec<u8>, precision: LocationPrecision) {
+    out.push(match precision {
+        LocationPrecision::Point => 0,
+        LocationPrecision::Centroid => 1,
+    });
+}
+
+fn decode_precision(input: &mut &[u8]) -> Result<LocationPrecision> {
+    Ok(match get_u8(input)? {
+        0 => LocationPrecision::Point,
+        _ => LocationPrecision::Centroid,
+    })
+}
+
+fn encode_source(out: &mut Vec<u8>, source: &SourceProvenance) {
+    out.push(match source.object_type {
+        ObjectType::Node => 0,
+        ObjectType::Way => 1,
+        ObjectType::Relation => 2,
+        ObjectType::Row => 3,
+    });
+    put_i64(out, source.object_id);
+    if source.object_type == ObjectType::Row {
+        put_str(out, &source.dataset);
+        if let Some(gers) = source.gers() {
+            put_str(out, gers);
+        }
+    }
+}
+
+fn decode_source(input: &mut &[u8]) -> Result<SourceProvenance> {
+    let object_type = match get_u8(input)? {
+        0 => ObjectType::Node,
+        1 => ObjectType::Way,
+        2 => ObjectType::Relation,
+        3 => {
+            let row = get_i64(input)?;
+            let mut source = SourceProvenance::imported(get_string(input)?, row);
+            if source.dataset.starts_with(crate::licences::OVERTURE_PREFIX) {
+                source.set_gers(get_string(input)?);
+            }
+            return Ok(source);
+        }
+        _ => return Err(Error::Decode("unknown spilled object type")),
+    };
+    Ok(SourceProvenance::osm(object_type, get_i64(input)?))
+}
+
+fn encode_point(out: &mut Vec<u8>, point: [f64; 2]) {
+    for value in point {
+        put_f64(out, value);
+    }
+}
+
+fn decode_point(input: &mut &[u8]) -> Result<[f64; 2]> {
+    Ok([get_spilled_f64(input)?, get_spilled_f64(input)?])
+}
+
+fn get_spilled_f64(input: &mut &[u8]) -> Result<f64> {
+    let (bytes, rest) = input
+        .split_first_chunk()
+        .ok_or(Error::Decode("spilled point is truncated"))?;
+    *input = rest;
+    Ok(f64::from_le_bytes(*bytes))
+}
+
+fn encode_geometry(out: &mut Vec<u8>, geometry: &Geometry) {
+    match &geometry.value {
+        GeometryValue::LineString { coordinates } => {
+            let finite = coordinates
+                .iter()
+                .all(|position| position[0].is_finite() && position[1].is_finite());
+            if !finite {
+                out.push(2);
+                put_u64(out, coordinates.len() as u64);
+                for position in coordinates {
+                    encode_point(out, [position[0], position[1]]);
+                }
+                return;
+            }
+            out.push(1);
+            put_u64(out, coordinates.len() as u64);
+            let mut previous = (0i64, 0i64);
+            for position in coordinates {
+                let lon = scale(position[0]);
+                let lat = scale(position[1]);
+                put_i64(out, lon.wrapping_sub(previous.0));
+                put_i64(out, lat.wrapping_sub(previous.1));
+                previous = (lon, lat);
+            }
+        }
+        GeometryValue::Point { coordinates } => {
+            out.push(0);
+            encode_point(out, [coordinates[0], coordinates[1]]);
+        }
+        GeometryValue::MultiLineString { coordinates } => {
+            out.push(3);
+            put_u64(out, coordinates.len() as u64);
+            for part in coordinates {
+                encode_geometry(
+                    out,
+                    &Geometry::new(GeometryValue::LineString {
+                        coordinates: part.clone(),
+                    }),
+                );
+            }
+        }
+        _ => unreachable!("builder records are points or lines"),
+    }
+}
+
+fn scale(value: f64) -> i64 {
+    (value * COORDINATE_SCALE).round() as i64
+}
+
+fn decode_geometry(input: &mut &[u8]) -> Result<Geometry> {
+    let line = |coordinates| Ok(Geometry::new(GeometryValue::LineString { coordinates }));
+    match get_u8(input)? {
+        0 => {
+            let [lon, lat] = decode_point(input)?;
+            Ok(point_geometry(lon, lat))
+        }
+        1 => {
+            let count = usize::try_from(get_u64(input)?)?;
+            let mut coordinates = Vec::with_capacity(count.min(input.len()));
+            let mut previous = (0i64, 0i64);
+            for _ in 0..count {
+                previous.0 = previous.0.wrapping_add(get_i64(input)?);
+                previous.1 = previous.1.wrapping_add(get_i64(input)?);
+                coordinates.push(
+                    vec![
+                        previous.0 as f64 / COORDINATE_SCALE,
+                        previous.1 as f64 / COORDINATE_SCALE,
+                    ]
+                    .into(),
+                );
+            }
+            line(coordinates)
+        }
+        2 => {
+            let count = usize::try_from(get_u64(input)?)?;
+            let mut coordinates = Vec::with_capacity(count.min(input.len()));
+            for _ in 0..count {
+                coordinates.push(decode_point(input)?.to_vec().into());
+            }
+            line(coordinates)
+        }
+        3 => {
+            let count = usize::try_from(get_u64(input)?)?;
+            let mut parts = Vec::with_capacity(count.min(input.len()));
+            for _ in 0..count {
+                match decode_geometry(input)?.value {
+                    GeometryValue::LineString { coordinates } => parts.push(coordinates),
+                    _ => return Err(Error::Decode("spilled line part is not a line")),
+                }
+            }
+            Ok(Geometry::new(GeometryValue::MultiLineString {
+                coordinates: parts,
+            }))
+        }
+        _ => Err(Error::Decode("unknown spilled geometry")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::PlaceLayer;
+
+    fn round_trip<T: Spill + std::fmt::Debug + PartialEq>(value: &T) {
+        let mut out = Vec::new();
+        value.encode(&mut out);
+        let mut input = out.as_slice();
+        assert_eq!(&T::decode(&mut input).expect("decode"), value);
+        assert!(input.is_empty());
+    }
+
+    #[test]
+    fn out_of_range_line_coordinates_are_not_spilled_as_zero() {
+        let edge_road = |far: f64| {
+            Record::Street(StreetRecord {
+                other_ways: Default::default(),
+                road_class: RoadClass::Residential,
+                alt_names: Vec::new(),
+                name: "Edge Road".into(),
+                locality: None,
+                geometry: Geometry::new(GeometryValue::LineString {
+                    coordinates: vec![vec![-79.0, 43.0].into(), vec![far, 43.1].into()],
+                }),
+                representative_point: [-79.0, 43.05],
+                source: SourceProvenance::osm(ObjectType::Way, 13),
+            })
+        };
+        for record in [edge_road(300.0), edge_road(f64::INFINITY)] {
+            let mut out = Vec::new();
+            PendingRecord {
+                key: 0,
+                seq: 0,
+                origin: None,
+                body: record.clone().into(),
+            }
+            .encode(&mut out);
+            let decoded = PendingRecord::decode(&mut out.as_slice()).expect("decode");
+            assert_eq!(
+                decoded.body,
+                record.into(),
+                "spilling must not change coordinates"
+            );
+        }
+    }
+
+    #[test]
+    fn round_trips_pending_records() {
+        let line = Geometry::new(GeometryValue::LineString {
+            coordinates: vec![vec![-79.0, 43.0].into(), vec![-79.0000001, 43.1].into()],
+        });
+        let records = [
+            Record::Street(StreetRecord {
+                other_ways: Default::default(),
+                road_class: RoadClass::Residential,
+                alt_names: Vec::new(),
+                name: "King Street".into(),
+                locality: None,
+                geometry: line.clone(),
+                representative_point: [-79.0, 43.05],
+                source: SourceProvenance::osm(ObjectType::Way, 13),
+            }),
+            Record::Street(StreetRecord {
+                other_ways: vec![14, 2_000_000_000].into(),
+                road_class: RoadClass::Residential,
+                alt_names: vec!["Te Huarahi o King".into()],
+                name: "King Street".into(),
+                locality: Some("Toronto".into()),
+                geometry: Geometry::new(GeometryValue::MultiLineString {
+                    coordinates: vec![
+                        vec![vec![-79.0, 43.0].into(), vec![-79.0, 43.1].into()],
+                        vec![vec![-79.0, 43.1].into(), vec![-79.1, 43.1].into()],
+                    ],
+                }),
+                representative_point: [-79.0, 43.05],
+                source: SourceProvenance::osm(ObjectType::Way, 16),
+            }),
+            Record::Interpolation(InterpolationRecord {
+                address: InterpolationAddressComponents {
+                    street: Some("King Street".into()),
+                    place: None,
+                    locality: None,
+                    region: None,
+                    postcode: None,
+                    country: Some("CA".into()),
+                },
+                interpolation: InterpolationRange {
+                    kind: "even".into(),
+                    start: 2,
+                    end: 10,
+                    step: 2,
+                },
+                anchor_node_ids: [1, 2],
+                geometry: line,
+                representative_point: [-79.0, 43.05],
+                source: SourceProvenance::osm(ObjectType::Way, 14),
+            }),
+            Record::Postcode(PostcodeRecord {
+                postcode: "M5V".into(),
+                country: CountryCode::parse("CA"),
+                geometry: point_geometry(-79.0, 43.0),
+                source: DerivedSourceProvenance::osm_address_records(3),
+            }),
+            Record::Place(
+                PlaceLayer::Neighbourhood,
+                PlaceRecord {
+                    alt_names: Vec::new(),
+                    name: "Annex".into(),
+                    place_type: "suburb".into(),
+                    geometry: point_geometry(-79.4, 43.67),
+                    source: SourceProvenance::osm(ObjectType::Node, 15),
+                    prominence: Prominence {
+                        importance: 90,
+                        linked: true,
+                        languages: 3,
+                    },
+                    wikidata: Some(2_662_544),
+                },
+            ),
+            Record::Poi(PoiRecord {
+                alt_names: Vec::new(),
+                name: "Tim Hortons".into(),
+                category: "amenity:cafe".into(),
+                address: Some(AddressComponents {
+                    block_number_len: None,
+                    areas: Vec::new(),
+                    number: "123".into(),
+                    street: Some("King Street West".into()),
+                    place: None,
+                    unit: None,
+                    locality: None,
+                    region: None,
+                    postcode: Some("M5V 1A1".into()),
+                    country: None,
+                }),
+                geometry: point_geometry(-79.38, 43.65),
+                location_precision: LocationPrecision::Centroid,
+                source: SourceProvenance::osm(ObjectType::Way, 16),
+                prominence: Default::default(),
+                wikidata: None,
+                brand: None,
+                details: None,
+                gers_aliases: Vec::new(),
+                aliases: Vec::new(),
+            }),
+            Record::Poi(PoiRecord {
+                alt_names: Vec::new(),
+                name: "Riverdale Farm".into(),
+                category: "tourism:attraction".into(),
+                address: None,
+                geometry: point_geometry(-79.36, 43.67),
+                location_precision: LocationPrecision::Point,
+                source: SourceProvenance::osm(ObjectType::Node, 17),
+                prominence: Default::default(),
+                wikidata: None,
+                brand: None,
+                details: None,
+                gers_aliases: Vec::new(),
+                aliases: Vec::new(),
+            }),
+        ];
+        for (seq, record) in records.into_iter().enumerate() {
+            round_trip(&PendingRecord {
+                key: 99,
+                seq: seq as u64,
+                origin: match seq {
+                    0 => None,
+                    1 => Some(ContextOrigin::Boundary(4)),
+                    _ => Some(ContextOrigin::DerivedCountry("CA".into())),
+                },
+                body: record.into(),
+            });
+        }
+    }
+
+    fn address_record(
+        number: &str,
+        street: Option<&str>,
+        point: [f64; 2],
+        source: SourceProvenance,
+    ) -> AddressRecord {
+        AddressRecord {
+            building: None,
+            access: Vec::new(),
+            disputed: false,
+            street_postcodes: Vec::new(),
+            address: AddressComponents {
+                block_number_len: None,
+                areas: Vec::new(),
+                number: number.into(),
+                street: street.map(str::to_string),
+                place: None,
+                unit: None,
+                locality: None,
+                region: None,
+                postcode: None,
+                country: None,
+            },
+            geometry: point_geometry(point[0], point[1]),
+            location_precision: LocationPrecision::Point,
+            source,
+        }
+    }
+
+    fn varied_addresses() -> Vec<AddressRecord> {
+        let osm_node = |e7: i32| 1e-9 * (i64::from(e7) * 100) as f64;
+        let long = "Avenue ".repeat(40);
+        let mut full = address_record(
+            "10/1367",
+            Some("King Street"),
+            [-79.38321234567, 43.653],
+            SourceProvenance::imported("openaddresses:ca", 12),
+        );
+        full.address = AddressComponents {
+            block_number_len: None,
+            areas: vec!["Annex".into(), "Seaton Village".into()],
+            number: "10/1367".into(),
+            street: Some("King Street".into()),
+            place: Some("Rural Route".into()),
+            unit: Some("4".into()),
+            locality: Some("Toronto".into()),
+            region: Some("ON".into()),
+            postcode: Some("M5V 1A1".into()),
+            country: Some("CA".into()),
+        };
+        full.location_precision = LocationPrecision::Centroid;
+        vec![
+            full,
+            address_record(
+                "12",
+                Some("King Street"),
+                [osm_node(-793_832_123), osm_node(436_530_001)],
+                SourceProvenance::osm(ObjectType::Node, 5),
+            ),
+            address_record(
+                "14",
+                Some(&long),
+                [176.2450500, -38.1386],
+                SourceProvenance::osm(ObjectType::Way, 7),
+            ),
+            address_record(
+                "1",
+                None,
+                [-0.0, 0.1 + 0.2],
+                SourceProvenance::osm(ObjectType::Relation, 9),
+            ),
+            address_record(
+                "7",
+                Some("Tui Road"),
+                [179.9999999, -89.9999999],
+                SourceProvenance::imported("openaddresses:nz", 3),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_pending_address_is_its_record_and_round_trips() {
+        let mut datasets = Datasets::default();
+        let mut previous: Option<PendingAddress> = None;
+        for (seq, record) in varied_addresses().into_iter().enumerate() {
+            let dataset = match record.source.object_type {
+                ObjectType::Row => datasets.id(&record.source.dataset),
+                _ => 0,
+            };
+            let pending = PendingAddress::new(&record.clone(), seq as u64, dataset).expect("new");
+            assert_eq!(pending.record(&datasets).expect("record"), record);
+            round_trip(&pending);
+            let mut out = Vec::new();
+            pending.encode_following(previous.as_ref(), &mut out);
+            let mut input = out.as_slice();
+            assert_eq!(
+                PendingAddress::decode_following(previous.as_ref(), &mut input).expect("decode"),
+                pending
+            );
+            assert!(input.is_empty());
+            let house = pending.house(seq as u64 * 3, false);
+            round_trip(&house);
+            previous = Some(pending);
+        }
+        assert_eq!(datasets.name(1).expect("name"), "openaddresses:nz");
+    }
+
+    #[test]
+    fn a_pending_place_round_trips_with_what_resolves_it() {
+        let record = PoiRecord {
+            alt_names: Vec::new(),
+            name: "Shell".into(),
+            category: "amenity:fuel".into(),
+            address: None,
+            geometry: point_geometry(6.5665, 53.2194),
+            location_precision: LocationPrecision::Centroid,
+            source: SourceProvenance::osm(ObjectType::Way, 16),
+            prominence: Default::default(),
+            wikidata: None,
+            brand: None,
+            details: None,
+            gers_aliases: Vec::new(),
+            aliases: Vec::new(),
+        };
+        let mut outline = Vec::new();
+        super::super::containment::encode_shape(
+            &geo::MultiPolygon::new(vec![geo::Polygon::new(
+                geo::LineString::from(vec![(6.56, 53.21), (6.57, 53.21), (6.57, 53.22)]),
+                Vec::new(),
+            )]),
+            &mut outline,
+        );
+        for identity in [
+            Identity::default(),
+            Identity {
+                outline: Some(outline),
+                nodes: vec![-3, 7, 1 << 40],
+                websites: vec!["shell.nl".into()],
+                phones: vec!["501234567".into()],
+                refs: vec!["12".into(), "a".into()],
+                inherited_postcode: None,
+            },
+        ] {
+            let pending = PendingNamed::place(
+                Place {
+                    record: record.clone(),
+                    identity: identity.clone(),
+                },
+                3,
+            )
+            .expect("a place");
+            round_trip(&pending);
+            assert_eq!(pending.into_place().identity, identity);
+        }
+    }
+
+    #[test]
+    fn a_pending_address_keeps_the_entrances_of_its_record() {
+        let mut record = address_record(
+            "5",
+            Some("Kadeweg"),
+            [4.0002, 52.00015],
+            SourceProvenance::osm(ObjectType::Way, 100),
+        );
+        record.location_precision = LocationPrecision::Centroid;
+        record.access = vec![
+            Entrance {
+                at_e7: [40_000_000, 520_000_000],
+                kind: "main".into(),
+            },
+            Entrance {
+                at_e7: [40_004_000, 520_003_000],
+                kind: "service".into(),
+            },
+        ];
+        let datasets = Datasets::default();
+        let pending = PendingAddress::new(&record, 4, 0).expect("new");
+        assert_eq!(pending.record(&datasets).expect("record"), record);
+        round_trip(&pending);
+        let bare = PendingAddress::new(
+            &address_record(
+                "7",
+                Some("Kadeweg"),
+                [4.0003, 52.0002],
+                SourceProvenance::osm(ObjectType::Node, 7),
+            ),
+            5,
+            0,
+        )
+        .expect("new");
+        for (previous, address) in [(&bare, &pending), (&pending, &bare)] {
+            let mut out = Vec::new();
+            address.encode_following(Some(previous), &mut out);
+            let mut input = out.as_slice();
+            assert_eq!(
+                &PendingAddress::decode_following(Some(previous), &mut input).expect("decode"),
+                address
+            );
+            assert!(input.is_empty());
+        }
+        let mut restated = record.address.clone();
+        restated.street = Some("Kade Weg".into());
+        assert_eq!(
+            pending
+                .restated(&restated)
+                .record(&datasets)
+                .expect("record")
+                .access,
+            record.access
+        );
+        assert!(bare.record(&datasets).expect("record").access.is_empty());
+    }
+
+    #[test]
+    fn a_pending_place_round_trips_its_contact_and_hours() {
+        let text = |value: &str| Some(value.to_string());
+        for details in [
+            None,
+            PoiDetails::stated(None, text("24/7")),
+            PoiDetails::stated(Contact::stated(None, None, text("peize@shell.nl")), None),
+            PoiDetails {
+                extent: Some(crate::geo::Extent::from_sides([
+                    65_660_000,
+                    532_190_000,
+                    65_670_000,
+                    532_198_000,
+                ])),
+                cuisine: vec!["pizza".into(), "italian".into()],
+                ..PoiDetails::default()
+            }
+            .kept(),
+            PoiDetails {
+                access: vec![
+                    Entrance {
+                        at_e7: [65_664_000, 532_190_000],
+                        kind: "main".into(),
+                    },
+                    Entrance {
+                        at_e7: [65_670_000, 532_195_000],
+                        kind: "service".into(),
+                    },
+                ],
+                ..PoiDetails::default()
+            }
+            .kept(),
+            PoiDetails::stated(
+                Contact::stated(
+                    text("+31 50 123 4567"),
+                    text("https://shell.nl/peize"),
+                    text("peize@shell.nl"),
+                ),
+                text("Mo-Su 06:00-23:00"),
+            ),
+        ] {
+            let record = PoiRecord {
+                alt_names: Vec::new(),
+                name: "Shell".into(),
+                category: "amenity:fuel".into(),
+                address: None,
+                geometry: point_geometry(6.5665, 53.2194),
+                location_precision: LocationPrecision::Point,
+                source: SourceProvenance::osm(ObjectType::Node, 16),
+                prominence: Default::default(),
+                wikidata: None,
+                brand: None,
+                details,
+                gers_aliases: Vec::new(),
+                aliases: Vec::new(),
+            };
+            let pending = PendingNamed::place(
+                Place {
+                    record: record.clone(),
+                    identity: Identity::default(),
+                },
+                3,
+            )
+            .expect("a place");
+            round_trip(&pending);
+            assert_eq!(pending.into_place().record, record);
+        }
+    }
+
+    #[test]
+    fn round_trips_a_placed_address() {
+        for (lent, disputed) in [(None, false), (Some(0), true), (Some(70_000), false)] {
+            round_trip(&PendingRecord {
+                key: u64::MAX,
+                seq: 7,
+                origin: None,
+                body: Body::Address(PlacedAddress {
+                    at: 1 << 40,
+                    lent,
+                    disputed,
+                }),
+            });
+        }
+        round_trip(&Lent {
+            postcodes: vec!["M5V 1A1".into(), "M5V 2B2".into()],
+            spellings: Vec::new(),
+        });
+        round_trip(&Lent {
+            postcodes: Vec::new(),
+            spellings: vec!["Piazza della Repubblica".into()],
+        });
+    }
+}

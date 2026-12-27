@@ -1,0 +1,356 @@
+use axum::{
+    Json,
+    extract::{Path, Query, State, rejection::QueryRejection},
+};
+use serde::Serialize;
+
+use super::{Api, Params, not_found, searchbox};
+use crate::{
+    categories,
+    compat::{Args, VendorError, native},
+    http::server::AppState,
+    util::geo::METRES_PER_DEGREE,
+};
+
+const MAX_LIMIT: usize = 25;
+
+struct Category {
+    id: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    og: &'static [&'static str],
+}
+
+const CATEGORIES: &[Category] = &[
+    category("coffee", "Coffee", "cafe", &["amenity cafe"]),
+    category("cafe", "Cafe", "cafe", &["amenity cafe"]),
+    category("coffee_shop", "Coffee Shop", "cafe", &["amenity cafe"]),
+    category(
+        "restaurant",
+        "Restaurant",
+        "restaurant",
+        &["amenity restaurant"],
+    ),
+    category(
+        "fast_food",
+        "Fast Food",
+        "fast-food",
+        &["amenity fast_food"],
+    ),
+    category("bar", "Bar", "bar", &["amenity bar"]),
+    category("pub", "Pub", "beer", &["amenity pub"]),
+    category(
+        "ice_cream",
+        "Ice Cream",
+        "ice-cream",
+        &["amenity ice_cream"],
+    ),
+    category(
+        "food",
+        "Food",
+        "restaurant",
+        &[
+            "amenity cafe",
+            "amenity fast_food",
+            "amenity food_court",
+            "amenity ice_cream",
+            "amenity restaurant",
+        ],
+    ),
+    category("stadium", "Stadium", "stadium", &["leisure stadium"]),
+    category(
+        "sports",
+        "Sports",
+        "pitch",
+        &["leisure pitch", "leisure sports_centre", "leisure stadium"],
+    ),
+    category(
+        "food_and_drink",
+        "Food and Drink",
+        "restaurant",
+        &[
+            "amenity bar",
+            "amenity cafe",
+            "amenity fast_food",
+            "amenity food_court",
+            "amenity ice_cream",
+            "amenity pub",
+            "amenity restaurant",
+        ],
+    ),
+    category("bakery", "Bakery", "bakery", &["shop bakery"]),
+    category(
+        "supermarket",
+        "Supermarket",
+        "grocery",
+        &["shop supermarket"],
+    ),
+    category(
+        "grocery",
+        "Grocery",
+        "grocery",
+        &["shop convenience", "shop greengrocer", "shop supermarket"],
+    ),
+    category("shopping_mall", "Shopping Mall", "shop", &["shop mall"]),
+    category("shopping", "Shopping", "shop", &["shop"]),
+    category("gas_station", "Gas Station", "fuel", &["amenity fuel"]),
+    category(
+        "charging_station",
+        "Charging Station",
+        "charging-station",
+        &["amenity charging_station"],
+    ),
+    category(
+        "parking_lot",
+        "Parking Lot",
+        "parking",
+        &["amenity parking"],
+    ),
+    category("bank", "Bank", "bank", &["amenity bank"]),
+    category("pharmacy", "Pharmacy", "pharmacy", &["amenity pharmacy"]),
+    category("hospital", "Hospital", "hospital", &["amenity hospital"]),
+    category("dentist", "Dentist", "dentist", &["amenity dentist"]),
+    category("hotel", "Hotel", "lodging", &["tourism hotel"]),
+    category(
+        "lodging",
+        "Lodging",
+        "lodging",
+        &[
+            "tourism guest_house",
+            "tourism hostel",
+            "tourism hotel",
+            "tourism motel",
+        ],
+    ),
+    category("museum", "Museum", "museum", &["tourism museum"]),
+    category(
+        "tourist_attraction",
+        "Tourist Attraction",
+        "attraction",
+        &["tourism attraction"],
+    ),
+    category("park", "Park", "park", &["leisure park"]),
+    category("cinema", "Cinema", "cinema", &["amenity cinema"]),
+    category("theatre", "Theatre", "theatre", &["amenity theatre"]),
+    category("school", "School", "school", &["amenity school"]),
+    category(
+        "university",
+        "University",
+        "college",
+        &["amenity university"],
+    ),
+    category("library", "Library", "library", &["amenity library"]),
+    category(
+        "post_office",
+        "Post Office",
+        "post",
+        &["amenity post_office"],
+    ),
+    category(
+        "police_station",
+        "Police Station",
+        "police",
+        &["amenity police"],
+    ),
+    category(
+        "fire_station",
+        "Fire Station",
+        "fire-station",
+        &["amenity fire_station"],
+    ),
+    category(
+        "place_of_worship",
+        "Place of Worship",
+        "place-of-worship",
+        &["amenity place_of_worship"],
+    ),
+    category("airport", "Airport", "airport", &["aeroway aerodrome"]),
+    category(
+        "railway_station",
+        "Railway Station",
+        "rail",
+        &["railway station"],
+    ),
+];
+
+const fn category(
+    id: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    og: &'static [&'static str],
+) -> Category {
+    Category { id, name, icon, og }
+}
+
+pub(super) fn og_categories(id: &str) -> Option<Vec<&'static str>> {
+    let id = id.trim().to_ascii_lowercase();
+    if let Some(listed) = CATEGORIES.iter().find(|category| category.id == id) {
+        return Some(listed.og.to_vec());
+    }
+    let named = categories::presets_for_word(&id.replace('_', " "));
+    (!named.is_empty()).then_some(named)
+}
+
+pub(super) fn kinds(category: &str) -> Option<(Vec<String>, Vec<&'static str>)> {
+    let mut listed = CATEGORIES
+        .iter()
+        .filter(|listed| categories::holds(listed.og, category))
+        .map(|listed| (listed.name.to_lowercase(), listed.id))
+        .collect::<Vec<_>>();
+    listed.sort();
+    listed.dedup_by(|a, b| a.0 == b.0);
+    (!listed.is_empty()).then(|| listed.into_iter().unzip())
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct List {
+    #[serde(rename = "listItems")]
+    list_items: Vec<Item>,
+    attribution: &'static str,
+    version: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct Item {
+    canonical_id: &'static str,
+    icon: &'static str,
+    name: &'static str,
+    version: &'static str,
+    uuid: String,
+}
+
+pub(super) async fn list(
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<Json<List>, VendorError> {
+    Params::from_query(Api::SearchBox, query)?;
+    let version = env!("CARGO_PKG_VERSION");
+    Ok(Json(List {
+        list_items: CATEGORIES
+            .iter()
+            .map(|category| Item {
+                canonical_id: category.id,
+                icon: category.icon,
+                name: category.name,
+                version,
+                uuid: uuid::Uuid::new_v4().to_string(),
+            })
+            .collect(),
+        attribution: "",
+        version,
+    }))
+}
+
+pub(super) async fn search(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<Json<searchbox::Collection>, VendorError> {
+    let params = Params::from_query(Api::SearchBox, query)?;
+    let categories = og_categories(&id).ok_or_else(not_found)?;
+    if let Some(limit) = params.get("limit") {
+        let within = limit
+            .parse::<usize>()
+            .is_ok_and(|limit| (1..=MAX_LIMIT).contains(&limit));
+        if !within {
+            return Err(Api::SearchBox.invalid(format!(
+                "limit must be a whole number from 1 to {MAX_LIMIT}"
+            )));
+        }
+    }
+    let radius = params.get("radius").map(radius_metres).transpose()?;
+    if radius.is_some() && params.focus(Api::SearchBox)?.is_none() {
+        return Err(Api::SearchBox.invalid("radius needs proximity"));
+    }
+    let excluded = params
+        .get("poi_category_exclusions")
+        .map(|value| {
+            value
+                .split(',')
+                .filter_map(og_categories)
+                .flatten()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let args = Args::new()
+        .maybe("limit", params.get("limit"))
+        .maybe("country", params.get("country"))
+        .maybe("focus", params.focus(Api::SearchBox)?)
+        .maybe("radius", radius.map(|metres| metres.to_string()))
+        .maybe("bbox", params.bbox(Api::SearchBox)?)
+        .set("lang", searchbox::language(&params));
+    let mut collection = native::of_categories(&state, categories, args)
+        .await
+        .map_err(|problem| Api::SearchBox.failed(problem))?;
+    collection.features.retain(|feature| {
+        !feature
+            .properties
+            .common
+            .category
+            .as_deref()
+            .is_some_and(|category| categories::holds(&excluded, category))
+    });
+    Ok(Json(searchbox::Collection::forward(
+        &collection,
+        None,
+        state.pack(),
+    )))
+}
+
+fn radius_metres(value: &str) -> Result<f64, VendorError> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|degrees| (0.00001..=10.0).contains(degrees))
+        .map(|degrees| degrees * METRES_PER_DEGREE)
+        .ok_or_else(|| Api::SearchBox.invalid("radius must be a number from 0.00001 to 10"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_listed_category_is_one_og_has() {
+        for listed in CATEGORIES {
+            for category in listed.og {
+                assert!(categories::is_known(category), "{} {category}", listed.id);
+            }
+        }
+    }
+
+    #[test]
+    fn an_id_names_its_listed_kind_or_what_its_words_name() {
+        assert_eq!(og_categories("gas_station"), Some(vec!["amenity fuel"]));
+        assert_eq!(og_categories("Coffee"), Some(vec!["amenity cafe"]));
+        assert!(
+            og_categories("swimming_pool").is_some_and(|named| !named.is_empty()),
+            "the catalog's own words"
+        );
+        assert_eq!(og_categories("no_such_kind_of_place"), None);
+    }
+
+    #[test]
+    fn a_place_lists_its_kinds_by_name_in_lower_case() {
+        assert_eq!(
+            kinds("amenity:cafe"),
+            Some((
+                ["cafe", "coffee", "coffee shop", "food", "food and drink"]
+                    .map(str::to_string)
+                    .to_vec(),
+                vec!["cafe", "coffee", "coffee_shop", "food", "food_and_drink"]
+            ))
+        );
+        assert_eq!(
+            kinds("leisure:stadium"),
+            Some((
+                ["sports", "stadium"].map(str::to_string).to_vec(),
+                vec!["sports", "stadium"]
+            ))
+        );
+        assert_eq!(
+            kinds("shop:florist"),
+            Some((vec!["shopping".to_string()], vec!["shopping"]))
+        );
+        assert_eq!(kinds("craft:brewery"), None);
+    }
+}

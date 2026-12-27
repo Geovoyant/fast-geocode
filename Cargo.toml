@@ -1,0 +1,277 @@
+[package]
+name = "open-geocode"
+version = "1.1.1"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Lightweight geocoding engine: build a binary Pack from OSM extracts and serve search, autocomplete, and reverse geocoding from a single Rust runtime."
+repository = "https://github.com/open-geocode-rs/open-geocode"
+readme = "README.md"
+keywords = ["geocoding", "geocoder", "osm", "gis", "geospatial"]
+categories = ["science::geo", "command-line-utilities"]
+exclude = ["/.github/", "/assets/", "/catalog/*.py", "/catalog/requirements.txt", "/catalog/upstream/", "/data/", "/docs/", "/fixtures/", "/scripts/", "/src/parse/lattice/data/typed_queries.sample.tsv.zst", "*.pmtiles"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+# Every rustc warning is an error. Lints below can set their own level.
+warnings = { level = "deny", priority = -1 }
+dead_code = "deny"
+unreachable_pub = "deny"
+unused_imports = "deny"
+unused_variables = "deny"
+unused_mut = "deny"
+unused_assignments = "deny"
+unused_macros = "deny"
+unreachable_code = "deny"
+unreachable_patterns = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "deny"
+
+[lints.clippy]
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+
+undocumented_unsafe_blocks = "deny"
+not_unsafe_ptr_arg_deref = "deny"
+mem_forget = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+as_ptr_cast_mut = "deny"
+drop_non_drop = "deny"
+uninit_vec = "deny"
+
+redundant_clone = "deny"
+unnecessary_to_owned = "deny"
+needless_collect = "deny"
+or_fun_call = "deny"
+assigning_clones = "deny"
+implicit_clone = "deny"
+iter_overeager_cloned = "deny"
+map_clone = "deny"
+trivially_copy_pass_by_ref = "deny"
+large_types_passed_by_value = "deny"
+large_enum_variant = "deny"
+large_stack_frames = "deny"
+vec_init_then_push = "deny"
+format_collect = "deny"
+manual_memcpy = "deny"
+needless_pass_by_value = "deny"
+
+unnecessary_unwrap = "deny"
+derive_partial_eq_without_eq = "deny"
+derivable_impls = "deny"
+clone_on_ref_ptr = "deny"
+if_same_then_else = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+clone_on_copy = "deny"
+useless_conversion = "deny"
+vec_box = "deny"
+boxed_local = "deny"
+arc_with_non_send_sync = "deny"
+manual_swap = "deny"
+mem_replace_option_with_none = "deny"
+redundant_locals = "deny"
+manual_c_str_literals = "deny"
+precedence = "deny"
+implicit_saturating_sub = "deny"
+ptr_eq = "deny"
+
+cast_lossless = "deny"
+checked_conversions = "deny"
+comparison_chain = "deny"
+doc_markdown = "deny"
+elidable_lifetime_names = "deny"
+explicit_iter_loop = "deny"
+flat_map_option = "deny"
+if_not_else = "deny"
+ignored_unit_patterns = "deny"
+inconsistent_struct_constructor = "deny"
+items_after_statements = "deny"
+manual_string_new = "deny"
+map_unwrap_or = "deny"
+match_bool = "deny"
+match_same_arms = "deny"
+match_wildcard_for_single_variants = "deny"
+needless_continue = "deny"
+needless_for_each = "deny"
+nonminimal_bool = "deny"
+range_plus_one = "deny"
+redundant_closure_for_method_calls = "deny"
+ref_option = "deny"
+semicolon_if_nothing_returned = "deny"
+single_match_else = "deny"
+stable_sort_primitive = "deny"
+string_lit_as_bytes = "deny"
+unnecessary_semicolon = "deny"
+unnecessary_wraps = "deny"
+unnested_or_patterns = "deny"
+unreadable_literal = "deny"
+unused_self = "deny"
+used_underscore_binding = "deny"
+
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+mixed_read_write_in_expression = "deny"
+needless_raw_strings = "deny"
+panic = "deny"
+precedence_bits = "deny"
+rc_buffer = "deny"
+unnecessary_self_imports = "deny"
+unwrap_used = "deny"
+
+[dependencies]
+# The binaries and the benchmark and fixture tooling, which report a failure
+# to a person rather than to a caller who matches on it. The geocoding API
+# returns open_geocode::Error.
+anyhow = "1.0"
+# Copies a GeoJSON answer from the interactive `og` interface. Text only.
+arboard = { version = "3.7.0", default-features = false, optional = true }
+axum = "0.8"
+# Vendor ids under `/compat`, og's id as URL-safe base64. Already in the tree
+# through Tantivy.
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+csv = "1.3"
+# Where `og` keeps downloaded extracts and Packs when OG_HOME is not set.
+dirs = { version = "7.0.0", optional = true }
+# The parser's Pack dictionaries, memory-mapped like the text index.
+fst = "0.4"
+# Reads gzipped address files, the form OpenAddresses publishes.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# Trains the symbol table that compresses the Pack's record strings.
+fsst-rs = "0.7"
+# Reads a `/jobs` upload as a stream of chunks. Already in the tree
+# through axum.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+geo = "0.33"
+geojson = "1.0"
+# NFC and NFKC of search keys, and the General_Category that tells a mark,
+# already in the tree through ureq's url.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
+icu_properties = "2.3"
+indicatif = "0.18"
+jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-bundle-always"] }
+# Fuzzy dictionary lookup in the parser; the same automata Tantivy uses.
+levenshtein_automata = "0.2"
+# Checks a downloaded extract against the MD5 sum Geofabrik publishes.
+md-5 = { version = "0.11.0", optional = true }
+memmap2 = "0.9"
+# The global allocator: the Windows process heap serializes many-threaded
+# builds on its lock, and mimalloc's per-thread heaps do not. Version 2, the
+# long-deployed line: the crate's default, version 3, crashed a Germany build
+# with a null read in its arena bitmap (`mi_bitmap_try_find_and_claim`).
+mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
+osmpbf = "0.3"
+# The interactive `og` interface, drawn inline below the prompt.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
+rayon = "1.12"
+# Per-country postcode patterns in the parser.
+regex = "1.12"
+# Verifies the pinned Japan chiban download using the TLS backend already in the tree.
+ring = "0.17"
+rstar = "0.13"
+# Hashes the integer keys of hot maps (a training gradient's feature ids)
+# without SipHash's cost; nothing here hashes input an attacker controls.
+# Already in the tree through Tantivy.
+rustc-hash = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
+# Reads a batch item as the query string its `GET` would carry, with the
+# parser axum's `Query` uses. Already in the tree through axum.
+serde_urlencoded = "0.7"
+# Stops `og build` cleanly on Ctrl-C.
+signal-hook = { version = "0.4", default-features = false, optional = true }
+# Lets Pack sections share the file mapping with Tantivy (`OwnedBytes`).
+stable_deref_trait = "1.2"
+# Fetches TIGER archives from the Census FTP mirror when the Census website
+# refuses them.
+suppaftp = { version = "13.1.0", default-features = false }
+tantivy = "0.25.0"
+# The automaton trait Tantivy's term dictionaries walk, to find the terms a
+# query word may be a typo of. Tantivy's own fuzzy query has no prefix length.
+tantivy-fst = "0.5"
+thiserror = "2"
+tokio = { version = "1.45", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+# Stop token shared by the server and its jobs. Already in the tree through
+# tower-http.
+tokio-util = { version = "0.7", default-features = false }
+tower-http = { version = "0.7", features = ["compression-gzip", "compression-zstd", "fs"] }
+# The Unicode Script property: which characters the parser reads as a
+# script written without spaces.
+unicode-script = "0.5.7"
+# Downloads OpenAddresses data for a build, and extracts in the interactive `og`
+# interface.
+ureq = { version = "3.4.2", features = ["json"] }
+utoipa = { version = "6.0.0", features = ["axum_extras", "preserve_order"] }
+uuid = { version = "1", features = ["v4"] }
+# Reads OpenAddresses collection archives without unpacking them.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+# Compresses build scratch blocks: 2-5x less spill disk and I/O at zstd-1
+# speeds far above the scratch disk's. Already in the tree through Tantivy.
+zstd = { version = "0.14", default-features = false }
+tempfile = "3"
+ph = { version = "=0.11.0", default-features = false, features = ["xxhash-rust"] }
+shapefile = { version = "0.9.0", features = ["geo-types"] }
+
+# The resource probe: usable CPUs, memory and disk, and memory-map hints.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[features]
+# The interactive `og` interface and its commands, with what only they use.
+tui = [
+    "dep:arboard",
+    "dep:dirs",
+    "dep:md-5",
+    "dep:ratatui",
+    "dep:signal-hook",
+]
+
+[[bin]]
+name = "og"
+path = "src/bin/og/main.rs"
+required-features = ["tui"]
+
+[dev-dependencies]
+# Used only by the in-crate router tests to drive the Router via `oneshot`.
+tower = { version = "0.5", features = ["util"] }
+# Holds a batch result's `response` as the bytes it was sent as, so the
+# contract tests compare it with its `GET` byte for byte.
+serde_json = { version = "1.0", features = ["raw_value"] }
+fs4 = "0.13.1"
+# Pauses the clock in the job event-order test, so an upload stall is
+# stepped to instead of waited for.
+tokio = { version = "1.45", features = ["test-util"] }
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+# Whole-program LTO in one unit inlines across og, tantivy and fst and drops
+# duplicate generic copies. Smaller, faster binary for a slower build.
+lto = "fat"
+codegen-units = 1
+# dist does not strip what it ships, so the profile does. Panics stay unwind,
+# since batch answers a panicking item as an error.
+strip = "symbols"

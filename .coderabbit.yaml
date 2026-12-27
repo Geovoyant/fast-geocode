@@ -1,0 +1,13 @@
+knowledge_base:
+  code_guidelines:
+    filePatterns:
+      - "REVIEW.md"
+
+reviews:
+  auto_review:
+    ignore_usernames:
+      - abhigyaan-jha
+  path_instructions:
+    - path: "**"
+      instructions: |
+        Review this diff as REVIEW.md says, against the rules in AGENTS.md.

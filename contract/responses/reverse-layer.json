@@ -1,0 +1,69 @@
+{
+  "features": [
+    {
+      "geometry": {
+        "coordinates": [
+          -79.0,
+          43.0
+        ],
+        "type": "Point"
+      },
+      "properties": {
+        "accuracy": "street",
+        "bbox": [
+          -79.0,
+          43.0,
+          -79.0,
+          43.001
+        ],
+        "context": {
+          "country": {
+            "code": "CA",
+            "id": "osm:relation:1",
+            "name": "Canada"
+          },
+          "locality": {
+            "id": "osm:relation:3",
+            "name": "Toronto"
+          },
+          "region": {
+            "code": "CA-ON",
+            "id": "osm:relation:2",
+            "name": "Ontario"
+          }
+        },
+        "distance_m": 0.0,
+        "id": "osm:way:12",
+        "label": "King Street, Toronto, Ontario, Canada",
+        "layer": "street",
+        "name": "King Street",
+        "road_class": "residential",
+        "source": {
+          "dataset": "osm"
+        },
+        "timezone": "America/Toronto"
+      },
+      "type": "Feature"
+    }
+  ],
+  "geocoding": {
+    "attribution": [
+      {
+        "licence": "ODbL 1.0",
+        "text": "© OpenStreetMap contributors",
+        "url": "https://www.openstreetmap.org/copyright"
+      },
+      {
+        "licence": "ODbL 1.0",
+        "text": "Timezone boundaries © OpenStreetMap contributors",
+        "url": "https://github.com/evansiroky/timezone-boundary-builder"
+      }
+    ],
+    "point": {
+      "lat": 43.0,
+      "lon": -79.0
+    },
+    "version": "1"
+  },
+  "type": "FeatureCollection"
+}

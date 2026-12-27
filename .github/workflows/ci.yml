@@ -1,0 +1,429 @@
+name: CI
+
+on:
+  pull_request:
+  schedule:
+    - cron: "31 5 * * *"
+  workflow_dispatch:
+  merge_group:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Check changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      docs: ${{ steps.paths.outputs.docs }}
+      engine: ${{ steps.paths.outputs.engine }}
+      arm: ${{ steps.paths.outputs.arm }}
+      desktop: ${{ steps.paths.outputs.desktop }}
+      rust: ${{ steps.paths.outputs.rust }}
+      release: ${{ steps.paths.outputs.release }}
+      deps: ${{ steps.paths.outputs.deps }}
+      bench: ${{ steps.paths.outputs.bench }}
+      tooling: ${{ steps.paths.outputs.tooling }}
+      tooling_windows: ${{ steps.paths.outputs.tooling_windows }}
+      catalog: ${{ steps.paths.outputs.catalog }}
+      package: ${{ steps.paths.outputs.package }}
+      workflows: ${{ steps.paths.outputs.workflows }}
+      expected: ${{ steps.paths.outputs.expected }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: python3 -I scripts/ci.py plan
+
+  lint:
+    name: Lint
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check CI policy, docs publishing and binary size comparisons
+        run: |
+          python3 -I -m unittest discover -s scripts -p 'test_ci.py'
+          python3 -I -m unittest discover -s scripts -p 'test_publish_docs.py'
+          python3 -I -m unittest discover -s scripts -p 'test_binary_size.py'
+
+      - name: Validate workflows
+        if: needs.changes.outputs.workflows == 'true'
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/lint.tar.gz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/lint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/lint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -shellcheck="" -pyflakes=""
+
+      - name: Check documentation
+        run: |
+          test -s README.md
+          python3 -I - <<'PY'
+          import os, pathlib, subprocess
+          for name in subprocess.check_output(["git", "ls-files", "-z", "*.md"]).split(b"\0"):
+              if name:
+                  pathlib.Path(os.fsdecode(name)).read_text(encoding="utf-8")
+          PY
+
+      - name: Check region catalog
+        if: &catalog needs.changes.outputs.catalog == 'true'
+        run: python3 -I catalog/catalog.py check
+
+      - name: Test the catalog tool
+        if: *catalog
+        run: python3 -I -m unittest discover -s catalog
+
+      - name: Test search regression checks
+        if: &engine needs.changes.outputs.engine == 'true'
+        run: python3 -I -m unittest discover -s scripts/ranking
+
+      - name: Check comments
+        if: &rust needs.changes.outputs.rust == 'true'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/tree-sitter"
+          "$RUNNER_TEMP/tree-sitter/bin/pip" install --quiet tree-sitter==0.25.2 tree-sitter-rust==0.24.2
+          "$RUNNER_TEMP/tree-sitter/bin/python" -I -m unittest discover -s scripts -p 'test_comment_lint.py'
+          "$RUNNER_TEMP/tree-sitter/bin/python" -I scripts/comment_lint.py
+
+      - name: Check errors are built by their helpers
+        if: *rust
+        run: |
+          "$RUNNER_TEMP/tree-sitter/bin/python" -I -m unittest discover -s scripts -p 'test_construct_lint.py'
+          "$RUNNER_TEMP/tree-sitter/bin/python" -I scripts/construct_lint.py
+
+      - name: Install Rust
+        if: *rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Cache Rust builds
+        if: *rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            . -> target
+            bench/rideshare -> target
+
+      - name: Check formatting
+        if: *engine
+        run: cargo fmt --check
+
+      - name: Check lints
+        if: *engine
+        run: cargo clippy --locked --all-targets
+
+      - name: Check lints with the og interface
+        if: *engine
+        run: cargo clippy --locked --all-targets --all-features
+
+      - name: Check developer tooling
+        if: needs.changes.outputs.tooling == 'true'
+        run: |
+          manifest=tools/xtask/Cargo.toml
+          cargo fmt --manifest-path "$manifest" --check
+          cargo clippy --manifest-path "$manifest" --target-dir target --locked --all-targets -- -D warnings
+          cargo test --manifest-path "$manifest" --target-dir target --locked
+          cargo xtask storage audit
+
+      - name: Check benchmark harnesses
+        if: needs.changes.outputs.bench == 'true'
+        run: |
+          (
+            cd bench/rideshare
+            cargo fmt --check
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo test --locked
+          )
+          for suite in rideshare speed; do
+            for script in bench/"$suite"/*.sh; do bash -n "$script"; done
+            python3 -I -m unittest discover -s "bench/$suite"
+          done
+
+      - name: Build the library documentation
+        if: *engine
+        run: cargo doc --locked --lib --all-features --no-deps
+
+      - name: Verify the crates.io package
+        if: needs.changes.outputs.package == 'true'
+        run: cargo package --locked --all-features -p open-geocode
+
+      # crates.io refuses an upload over 10 MiB, and only the release finds out.
+      - name: Check the crates.io package size
+        if: needs.changes.outputs.package == 'true'
+        run: |
+          limit=10485760
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "open-geocode") | .version')
+          size=$(stat -c %s "target/package/open-geocode-$version.crate")
+          echo "open-geocode crate: $size bytes, crates.io limit $limit bytes"
+          if [ "$size" -gt "$limit" ]; then
+            echo "::error::The crate is $size bytes, over the crates.io upload limit of $limit. Exclude files the build does not read in Cargo.toml."
+            exit 1
+          fi
+
+  docs:
+    name: Docs
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # The label is read when the job runs, so a rerun sees one added after a failure.
+      - name: Ask for docs when the API or a command changes
+        if: ${{ !startsWith(github.head_ref, 'release-please--') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          changed() { ! git diff --quiet HEAD^1 HEAD -- "$@"; }
+          if changed docs || ! changed contract/openapi.json contract/help contract/batch-audit-columns.txt; then exit 0; fi
+
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/oasdiff.tar.gz" https://github.com/oasdiff/oasdiff/releases/download/v1.46.0/oasdiff_1.46.0_linux_amd64.tar.gz
+          echo "f426537c8798109d096d2b72e63b02bfcc1de03f3b732c215032b872f76b39c9  $RUNNER_TEMP/oasdiff.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/oasdiff.tar.gz" -C "$RUNNER_TEMP" oasdiff
+
+          api=0
+          "$RUNNER_TEMP/oasdiff" changelog --fail-on INFO --format singleline HEAD^1:contract/openapi.json HEAD:contract/openapi.json || api=$?
+          if (( api > 1 )); then exit "$api"; fi
+          if (( api == 0 )) && ! changed contract/help contract/batch-audit-columns.txt; then
+            echo "Only wording changed, and the API reference picks that up by itself."
+            exit 0
+          fi
+          git --no-pager diff HEAD^1 HEAD -- contract/help contract/batch-audit-columns.txt
+
+          if gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' | grep -qx 'accept:no-docs'; then exit 0; fi
+          echo "::error::The API or a command changed and docs/ did not. Update docs/, or ask a maintainer for the accept:no-docs label and rerun this job."
+          exit 1
+
+      # The site makes the API reference, the install scripts and the downloads, so it checks the links to them.
+      - name: Check links between the pages
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          args: --offline --include-fragments --no-progress --root-dir ${{ github.workspace }} --fallback-extensions md,mdx --index-files index.md --exclude '/docs/api(/|$)' --exclude '/(install|install\.ps1|openapi\.json)$' --exclude '/downloads/' docs
+
+  deny:
+    needs: changes
+    if: &dependencies needs.changes.outputs.deps == 'true'
+    name: Dependencies
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Advisories, licenses, duplicate crates and sources, as deny.toml sets them.
+      - name: Check dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/cargo-deny.sh
+
+  licenses:
+    needs: changes
+    if: *dependencies
+    name: Third-party licenses
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check about.toml accepts what deny.toml allows
+        run: |
+          python3 -I - <<'EOF'
+          import sys, tomllib
+          deny = tomllib.load(open("deny.toml", "rb"))["licenses"]["allow"]
+          about = tomllib.load(open("about.toml", "rb"))["accepted"]
+          if sorted(deny) != sorted(about):
+              sys.exit(f"deny.toml allows {sorted(deny)}, about.toml accepts {sorted(about)}")
+          EOF
+
+      - name: Install cargo-about
+        run: cargo install cargo-about --locked --features cli --version 0.9.3
+
+      # Fails when a crate's license is not accepted or not found, the same
+      # command the release and the Docker image run.
+      - name: Generate THIRD-PARTY-LICENSES
+        run: cargo about generate --all-features --locked --fail -o THIRD-PARTY-LICENSES about.hbs
+
+  minimum-rust:
+    name: Compile on the minimum Rust
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the minimum Rust
+        run: |
+          minimum=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
+          rustup toolchain install "$minimum" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$minimum" >> "$GITHUB_ENV"
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - run: cargo check --locked --all-features
+
+  test-linux:
+    name: Test (ubuntu-latest)
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-latest
+    env: &test_profile
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps: &engine_tests
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install --no-self-update
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: test-${{ runner.os }}-${{ runner.arch }}-opt1-line-tables
+
+      - name: Name the runner image
+        id: image
+        shell: bash
+        run: echo "name=$ImageOS-$ImageVersion" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned osmium
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/osmium/bin
+          key: osmium-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.name }}-${{ hashFiles('scripts/install_test_osmium.py') }}
+
+      - name: Check cached osmium and its runtime libraries
+        id: osmium
+        shell: bash
+        run: |
+          if ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/install_test_osmium.py "$RUNNER_TEMP/osmium" --check; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install pinned osmium for producer tests (Linux)
+        if: runner.os == 'Linux' && steps.osmium.outputs.ready != 'true'
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libboost-program-options-dev libbz2-dev libexpat1-dev liblz4-dev nlohmann-json3-dev zlib1g-dev
+          python3 scripts/install_test_osmium.py "$RUNNER_TEMP/osmium"
+
+      - name: Install pinned osmium for producer tests (macOS)
+        if: runner.os == 'macOS' && steps.osmium.outputs.ready != 'true'
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_UPGRADE: "1"
+        run: |
+          brew install boost nlohmann-json
+          python3 scripts/install_test_osmium.py "$RUNNER_TEMP/osmium" "-DCMAKE_PREFIX_PATH=$(brew --prefix)" -DBoost_USE_STATIC_LIBS=ON
+
+      - name: Install pinned osmium for producer tests (Windows)
+        if: runner.os == 'Windows' && steps.osmium.outputs.ready != 'true'
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install boost-program-options:x64-windows bzip2:x64-windows expat:x64-windows lz4:x64-windows nlohmann-json:x64-windows zlib:x64-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/install_test_osmium.py "$env:RUNNER_TEMP/osmium" "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=x64-windows"
+
+      - name: Run tests
+        # Concurrent Pack builds can exhaust the HTTP deadline on Windows debug runners.
+        run: cargo test --locked --all-features ${{ runner.os == 'Windows' && '-- --test-threads=1' || '' }}
+
+  test-linux-arm:
+    name: Test (ubuntu-24.04-arm)
+    needs: changes
+    if: needs.changes.outputs.arm == 'true'
+    runs-on: ubuntu-24.04-arm
+    env: *test_profile
+    steps: *engine_tests
+
+  test-macos:
+    name: Test (macos-latest)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true' && needs.changes.outputs.release != 'true'
+    runs-on: macos-latest
+    env: *test_profile
+    steps: *engine_tests
+
+  test-macos-release:
+    name: Release tests (macos-latest)
+    needs: changes
+    if: needs.changes.outputs.release == 'true'
+    runs-on: macos-latest
+    env: *test_profile
+    steps: *engine_tests
+
+  tooling-windows:
+    name: Test developer tooling (Windows)
+    needs: changes
+    if: needs.changes.outputs.tooling_windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - run: cargo test --manifest-path tools/xtask/Cargo.toml --target-dir target --locked
+      - run: cargo xtask storage audit
+
+  test-windows:
+    name: Test (windows-latest)
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    runs-on: windows-latest
+    env: *test_profile
+    steps: *engine_tests
+
+  passed:
+    name: CI passed
+    if: always()
+    needs: [changes, lint, docs, deny, licenses, minimum-rust, test-linux, test-linux-arm, test-windows, test-macos-release, tooling-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci.py
+          sparse-checkout-cone-mode: false
+      - name: Verify every planned job completed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -I scripts/ci.py verify

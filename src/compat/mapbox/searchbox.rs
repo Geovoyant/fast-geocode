@@ -1,0 +1,467 @@
+use axum::{
+    Json,
+    extract::{Path, Query, State, rejection::QueryRejection},
+};
+use serde::Serialize;
+
+use super::{
+    Api, Context, Coordinates, Found, Geometry, LayerFields, Params, Translated, Types, admitted,
+    attribution, category, not_found,
+};
+use crate::{
+    api::{Common, ForwardCollection, ReverseCollection},
+    categories,
+    compat::{Args, VendorError, decode_id, native},
+    http::server::AppState,
+    pack::Reader,
+    record::Contact,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Layer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(flatten)]
+    fields: LayerFields,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Described {
+    name: String,
+    mapbox_id: String,
+    feature_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place_formatted: Option<String>,
+    context: Context<Layer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Poi {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maki: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brand: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poi_category: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    poi_category_ids: Option<Vec<&'static str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    external_ids: Option<ExternalIds>,
+    #[serde(skip_serializing_if = "Metadata::is_empty")]
+    metadata: Metadata,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ExternalIds {
+    wikidata: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+struct Metadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    website: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open_hours: Option<super::hours::OpenHours>,
+}
+
+impl Metadata {
+    fn of(common: &Common) -> Self {
+        let contact = common
+            .contact
+            .as_ref()
+            .map_or_else(Contact::default, Clone::clone);
+        Self {
+            phone: contact.phone,
+            website: contact.website,
+            email: contact.email,
+            open_hours: common
+                .opening_hours
+                .as_deref()
+                .and_then(super::hours::OpenHours::parse),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct Placed {
+    coordinates: Coordinates,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bbox: Option<[f64; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distance: Option<f64>,
+}
+
+fn described(found: Found, pack: &Reader) -> (Described, Placed, Poi) {
+    let common = found.common;
+    let translated = Translated::of(Api::SearchBox, found);
+    let kinds = common.category.as_deref().and_then(category::kinds);
+    let context = Context {
+        secondary_address: None,
+        block: common
+            .address
+            .block_parts()
+            .map(|(block, _)| super::Area::named(None, block)),
+        ..translated.context
+    };
+    (
+        Described {
+            name: translated.name,
+            mapbox_id: translated.mapbox_id,
+            feature_type: translated.feature_type,
+            address: translated.address,
+            full_address: translated.full_address,
+            place_formatted: translated.place_formatted,
+            context: context.map(|area| {
+                let (id, fields) = area.split();
+                Layer { id, fields }
+            }),
+        },
+        Placed {
+            coordinates: translated.coordinates,
+            bbox: translated.bbox,
+            distance: found.distance_m,
+        },
+        Poi {
+            maki: translated.maki,
+            brand: translated.brand.map(|brand| vec![brand]),
+            poi_category: kinds.clone().map(|(names, _)| names),
+            poi_category_ids: kinds.map(|(_, ids)| ids),
+            external_ids: common
+                .record_id
+                .and_then(|id| pack.records().wikidata(id).ok().flatten())
+                .map(|item| ExternalIds {
+                    wikidata: format!("Q{item}"),
+                }),
+            metadata: Metadata::of(common),
+        },
+    )
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct Suggestions {
+    suggestions: Vec<Suggestion>,
+    attribution: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Suggestion {
+    #[serde(flatten)]
+    described: Described,
+    language: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distance: Option<f64>,
+    #[serde(flatten)]
+    poi: Poi,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct Collection {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    features: Vec<Feature>,
+    attribution: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Feature {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    geometry: Geometry,
+    properties: Properties,
+}
+
+#[derive(Debug, Serialize)]
+struct Properties {
+    #[serde(flatten)]
+    described: Described,
+    #[serde(flatten)]
+    placed: Placed,
+    #[serde(flatten)]
+    poi: Poi,
+}
+
+impl Collection {
+    fn of<'a>(
+        features: impl Iterator<Item = Found<'a>>,
+        types: Option<&Types>,
+        credits: &[crate::api::Attribution],
+        pack: &Reader,
+    ) -> Self {
+        Self {
+            kind: "FeatureCollection",
+            features: features
+                .filter(|found| admitted(types, found.common))
+                .map(|found| {
+                    let (described, placed, poi) = described(found, pack);
+                    Feature {
+                        kind: "Feature",
+                        geometry: Geometry::point(found.coordinates),
+                        properties: Properties {
+                            described,
+                            placed,
+                            poi,
+                        },
+                    }
+                })
+                .collect(),
+            attribution: attribution(credits),
+        }
+    }
+
+    pub(super) fn forward(
+        collection: &ForwardCollection,
+        types: Option<&Types>,
+        pack: &Reader,
+    ) -> Self {
+        Self::of(
+            collection.features.iter().map(Found::forward),
+            types,
+            &collection.geocoding.attribution,
+            pack,
+        )
+    }
+
+    fn reverse(collection: &ReverseCollection, types: Option<&Types>, pack: &Reader) -> Self {
+        Self::of(
+            collection.features.iter().map(Found::reverse),
+            types,
+            &collection.geocoding.attribution,
+            pack,
+        )
+    }
+}
+
+pub(super) fn language(params: &Params) -> &str {
+    params
+        .get("language")
+        .and_then(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .find(|code| !code.is_empty())
+        })
+        .unwrap_or("en")
+}
+
+const MAX_LIMIT: usize = 10;
+
+struct Asked {
+    limit: Option<usize>,
+    categories: Option<Vec<&'static str>>,
+    excluded: Vec<&'static str>,
+}
+
+const UNHONOURED: [&str; 10] = [
+    "near",
+    "origin",
+    "route",
+    "route_geometry",
+    "sar_type",
+    "time_deviation",
+    "eta_type",
+    "navigation_profile",
+    "radius",
+    "rank_strategy",
+];
+
+impl Asked {
+    fn of(params: &Params) -> Result<Self, VendorError> {
+        if let Some(name) = UNHONOURED
+            .into_iter()
+            .find(|name| params.get(name).is_some())
+        {
+            return Err(Api::SearchBox.invalid(format!("{name} is not supported by this server")));
+        }
+        if params
+            .get("open_now")
+            .is_some_and(|value| !value.eq_ignore_ascii_case("false"))
+        {
+            return Err(Api::SearchBox.invalid("open_now is not supported by this server"));
+        }
+        let limit = params.limit(Api::SearchBox, MAX_LIMIT)?;
+        let categories = |name: &str| {
+            params
+                .get(name)
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(|id| {
+                            category::og_categories(id).ok_or_else(|| {
+                                Api::SearchBox.invalid(format!("Unknown {name} \"{id}\""))
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(|lists| lists.concat())
+                })
+                .transpose()
+        };
+        Ok(Self {
+            limit,
+            categories: categories("poi_category")?,
+            excluded: categories("poi_category_exclusions")?.unwrap_or_default(),
+        })
+    }
+
+    fn keep(&self, collection: &mut ForwardCollection) {
+        collection.features.retain(|feature| {
+            let category = feature.properties.common.category.as_deref();
+            let held = |kinds: &[&str]| {
+                category.is_some_and(|category| categories::holds(kinds, category))
+            };
+            self.categories.as_deref().is_none_or(held) && !held(&self.excluded)
+        });
+        if let Some(limit) = self.limit {
+            collection.features.truncate(limit);
+        }
+    }
+
+    fn fetch(&self) -> Option<String> {
+        if self.categories.is_some() || !self.excluded.is_empty() {
+            Some(MAX_LIMIT.to_string())
+        } else {
+            self.limit.map(|limit| limit.to_string())
+        }
+    }
+}
+
+fn required_q(params: &Params) -> Result<&str, VendorError> {
+    params
+        .get("q")
+        .ok_or_else(|| Api::SearchBox.invalid("q is required"))
+}
+
+fn failed(problem: crate::http::problem::Problem) -> VendorError {
+    Api::SearchBox.failed(problem)
+}
+
+pub(super) async fn suggest(
+    State(state): State<AppState>,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<Json<Suggestions>, VendorError> {
+    let params = Params::from_query(Api::SearchBox, query)?;
+    let q = required_q(&params)?;
+    let types = params.types(Api::SearchBox)?;
+    let asked = Asked::of(&params)?;
+    let args = Args::new()
+        .set("q", q)
+        .maybe("limit", asked.fetch())
+        .maybe("country", params.get("country"))
+        .maybe("focus", params.focus(Api::SearchBox)?)
+        .maybe("bbox", params.bbox(Api::SearchBox)?)
+        .set("lang", language(&params));
+    let mut collection = super::autocomplete_with_interpolation(&state, args, types.as_ref())
+        .await
+        .map_err(failed)?;
+    asked.keep(&mut collection);
+    let suggestions = collection
+        .features
+        .iter()
+        .filter(|feature| admitted(types.as_ref(), &feature.properties.common))
+        .map(|feature| {
+            let (mut described, placed, poi) = described(Found::forward(feature), state.pack());
+            described.place_formatted.get_or_insert_default();
+            Suggestion {
+                described,
+                language: language(&params).to_string(),
+                distance: placed.distance,
+                poi,
+            }
+        })
+        .collect();
+    Ok(Json(Suggestions {
+        suggestions,
+        attribution: attribution(&collection.geocoding.attribution),
+    }))
+}
+
+pub(super) async fn retrieve(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<Json<Collection>, VendorError> {
+    let params = Params::from_query(Api::SearchBox, query)?;
+    let named = decode_id(&id).ok_or_else(not_found)?;
+    let lang = language(&params);
+    let collection = native::lookup(&state, &named, Some(lang))
+        .await
+        .map_err(failed)?
+        .ok_or_else(not_found)?;
+    if collection.features.is_empty() {
+        return Err(not_found());
+    }
+    Ok(Json(Collection::forward(&collection, None, state.pack())))
+}
+
+pub(super) async fn forward(
+    State(state): State<AppState>,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<Json<Collection>, VendorError> {
+    let params = Params::from_query(Api::SearchBox, query)?;
+    let q = required_q(&params)?;
+    let types = params.types(Api::SearchBox)?;
+    let asked = Asked::of(&params)?;
+    let layer = types.as_ref().and_then(Types::og_layer);
+    let args = Args::new()
+        .set("q", q)
+        .maybe("limit", asked.fetch())
+        .maybe("country", params.get("country"))
+        .maybe("focus", params.focus(Api::SearchBox)?)
+        .maybe("bbox", params.bbox(Api::SearchBox)?)
+        .set("lang", language(&params));
+    let autocomplete = params
+        .get("auto_complete")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let mut collection = if autocomplete {
+        super::autocomplete_with_interpolation(&state, args, types.as_ref()).await
+    } else {
+        match layer {
+            Some("poi") => native::places(&state, args).await,
+            Some(_) => super::geocode_with_interpolation(&state, args, types.as_ref()).await,
+            None => native::search(&state, args).await,
+        }
+    }
+    .map_err(failed)?;
+    asked.keep(&mut collection);
+    Ok(Json(Collection::forward(
+        &collection,
+        types.as_ref(),
+        state.pack(),
+    )))
+}
+
+pub(super) async fn reverse(
+    State(state): State<AppState>,
+    query: Result<Query<Vec<(String, String)>>, QueryRejection>,
+) -> Result<Json<Collection>, VendorError> {
+    let params = Params::from_query(Api::SearchBox, query)?;
+    let types = params.types(Api::SearchBox)?;
+    let countries = super::countries(Api::SearchBox, &params)?;
+    let (lon, lat) = params.point(Api::SearchBox)?;
+    let limit = params.limit(Api::SearchBox, MAX_LIMIT)?;
+    let layer = types.as_ref().and_then(Types::reverse_layer);
+    let args = super::reverse_args(lon, lat, layer, limit).set("lang", language(&params));
+    let mut collection = native::reverse(&state, args).await.map_err(failed)?;
+    super::keep_countries(&mut collection, &countries);
+    if let Some(limit) = limit {
+        collection.features.truncate(limit);
+    }
+    Ok(Json(Collection::reverse(
+        &collection,
+        types.as_ref(),
+        state.pack(),
+    )))
+}

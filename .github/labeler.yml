@@ -1,0 +1,27 @@
+area:parse:
+  - changed-files:
+      - any-glob-to-any-file: ["src/parse/**", "src/record/labels.rs"]
+area:search:
+  - changed-files:
+      - any-glob-to-any-file: ["src/search/**", "src/pack/text_index.rs", "src/pack/context.rs", "src/calibration.rs"]
+area:reverse:
+  - changed-files:
+      - any-glob-to-any-file: ["src/reverse.rs", "src/pack/spatial_index.rs"]
+area:batch:
+  - changed-files:
+      - any-glob-to-any-file: ["src/batch.rs", "src/bin/og/batch.rs"]
+area:builder:
+  - changed-files:
+      - any-glob-to-any-file: ["src/builder/**", "src/extsort/**"]
+area:pack:
+  - changed-files:
+      - any-glob-to-any-file: ["src/pack/**", "src/record.rs"]
+area:api:
+  - changed-files:
+      - any-glob-to-any-file: ["src/http/**", "src/response.rs", "src/address_template/**", "contract/**"]
+area:ci:
+  - changed-files:
+      - any-glob-to-any-file: [".github/**"]
+area:fixtures:
+  - changed-files:
+      - any-glob-to-any-file: ["fixtures/**", "scripts/fixtures/**"]
