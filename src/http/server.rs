@@ -74,6 +74,8 @@ pub(crate) struct AppState {
     answers: Arc<Answers>,
 }
 
+const LOOKUPS_PER_CPU_ON_DISK: usize = 8;
+
 type CallerCache = Memo<(u64, u64), Arc<crate::search::Caller>, 4_096>;
 
 impl AppState {
@@ -86,7 +88,8 @@ impl AppState {
     pub(crate) fn open(path: &Path, jobs: &Path, limits: Limits) -> Result<Self> {
         let pack = Arc::new(Reader::open(path)?);
         let resources = Resources::probe();
-        pack.container()
+        let fits = pack
+            .container()
             .advise_random_reads(resources.available_memory_bytes, ROWS_SECTION);
         crate::categories::load();
         crate::parse::lattice::postcode::Table::global();
@@ -100,7 +103,7 @@ impl AppState {
             .build()
             .map_err(std::io::Error::other)?;
         let lookups = Lookups::new(
-            resources.usable_cpus,
+            resources.usable_cpus * if fits { 1 } else { LOOKUPS_PER_CPU_ON_DISK },
             limits.queue_wait,
             limits.lookup_timeout(),
         )?;

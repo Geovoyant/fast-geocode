@@ -2658,12 +2658,15 @@ A lookup may therefore run for 30 seconds, which only stops one that is stuck, a
 A lookup no worker took in that time is refused 503 busy with Retry-After 1, before any work, so none waits forever.
 Each lookup also puts one token on the rayon lookup pool, and a token runs whichever waiting lookup comes first by class, so the pool keeps its own wake and idle handling and priority is decided at the moment a worker frees.
 The work deadline is the lookup timeout for both classes and starts when a worker takes the lookup.
+A Pack that fits in memory gets one worker per CPU, and one that does not gets eight, because its lookups mostly wait on the disk.
 A lookup past the timeout is answered 503 timeout with no Retry-After because the same lookup takes as long the next time.
 The queue is bounded by time, so it holds at most ten seconds of arrivals and needs no count limit, and one whose client has left is dropped without running.
 
 Rejected.
 
 - **A fixed count of lookup slots shared by every endpoint.** A burst of slow lookups took every slot and cheap lookups were refused at once.
+- **One lookup per CPU when the Pack does not fit in memory.** The CPU stands idle while a lookup waits on the disk.
+- **Sixteen lookups per CPU.** Twice the threads for a tenth less time.
 - **Stop a lookup after one second.** With 150 MB for the Argentina Pack on a disk that takes 0.7 ms over each read, 5 to 7 of 121 new searches failed, and 4 or 5 failed again when repeated. With 30 seconds none did.
 - **Refuse a lookup that waited 50 ms (interactive) or 300 ms (standard).** One slow lookup on a machine with one CPU made the server refuse whatever came next.
 - **Start the work deadline at arrival.** Time in the queue would cut the time to answer and change answers under load.
@@ -2671,6 +2674,17 @@ Rejected.
 - **A timer per waiting lookup.** It cost about 3 percent of the CPU of a reverse lookup, where one reaper thread wakes only while every worker is busy.
 - **Refuse at once instead of queueing.** A worker frees about every millisecond under load, so a short queue answers requests a refusal would lose.
 - **Send Retry-After on a timeout.** Retrying would take as long again.
+
+Evidence.
+
+The Argentina Pack with one CPU and 240 MB on a disk that takes 0.7 ms over each read, 140 new searches from 32 clients.
+
+| Lookups at once | Time for all | Median | Slowest 5% |
+|---|---|---|---|
+| 1 | 7.1 s | 1,021 ms | 3,829 ms |
+| 4 | 2.3 s | 302 ms | 1,138 ms |
+| 8 | 1.6 s | 166 ms | 758 ms |
+| 16 | 1.4 s | 118 ms | 699 ms |
 
 ### Missing, empty and valued parameters are told apart once
 
