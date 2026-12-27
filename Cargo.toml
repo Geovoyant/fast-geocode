@@ -167,7 +167,7 @@ memmap2 = "0.9"
 # builds on its lock, and mimalloc's per-thread heaps do not. Version 2, the
 # long-deployed line: the crate's default, version 3, crashed a Germany build
 # with a null read in its arena bitmap (`mi_bitmap_try_find_and_claim`).
-mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
+mimalloc = { version = "3.7", default-features = false, features = ["v2"] }
 num-bigint = "0.4"
 num-rational = "0.4"
 num-traits = "0.2"
