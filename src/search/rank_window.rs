@@ -15,8 +15,8 @@ use tantivy::{
 };
 
 use super::{
-    BIAS_BANDS, ExtentColumns, NEAR_MARGIN_DEGREES, POSTCODE_NEARNESS_BANDS_M, QueryPostcode,
-    Ranking, Request, SegmentColumns, TextSearchHit, bias_bounds,
+    BIAS_BANDS, NEAR_MARGIN_DEGREES, POSTCODE_NEARNESS_BANDS_M, QueryPostcode, Ranking, Request,
+    SegmentColumns, TextSearchHit, bias_bounds,
     estimate::{Estimator, NEIGHBOUR_STREET_RADIUS_M},
     known_abroad, near, number_runs, quantized_bounds, search_words, street_or_place, top,
     typo_distance, unit_of_number, unit_rank,
@@ -24,9 +24,9 @@ use super::{
 use crate::country::CountryCode;
 use crate::{
     confidence::Features,
-    error::{Error, Result},
+    error::Result,
     geo::{dequantize, quantize},
-    pack::{Point, PointPrecision, RowIndex, Summary},
+    pack::{Point, PointPrecision, RowIndex, Summary, candidates::Rows},
     parse::lattice,
     rank::Signals,
     record::{Layer, ObjectType, Prominence, place_rank},
@@ -223,6 +223,13 @@ impl RankWindow<'_> {
         let mut abbreviations = Vec::new();
         let mut placed = 0;
         let mut secured = 0;
+        let ahead = top_docs
+            .iter()
+            .take(limit.saturating_mul(RANK_WINDOW_FACTOR))
+            .map(|(_, doc)| document_records(self.estimator.columns, self.searcher, *doc))
+            .map(|records| records.map(|(first, _)| first))
+            .collect::<Result<Vec<_>>>()?;
+        self.estimator.pack.records().read_ahead(&ahead);
         for (key, doc) in top_docs {
             crate::stop::check()?;
             if let Some(enough) = self.ranking.enough {
@@ -536,13 +543,7 @@ pub(super) fn document_records(
     doc: DocAddress,
 ) -> Result<(RowIndex, u64)> {
     let columns = segment_columns(columns, searcher.segment_reader(doc.segment_ord))?;
-    let record_id = columns
-        .record_id
-        .values_for_doc(doc.doc_id)
-        .next()
-        .ok_or_else(|| {
-            Error::Inconsistent("text index hit is missing structured record_id".into())
-        })?;
+    let record_id = columns.rows.record_id(doc.doc_id);
     let count = columns.record_count.first(doc.doc_id).unwrap_or(1);
     Ok((record_id, count))
 }
@@ -715,19 +716,19 @@ pub(super) fn nearer_first<T, E: PartialEq>(
 
 pub(super) struct SegmentFocus {
     focus: [f64; 2],
-    extent: ExtentColumns,
+    rows: Rows,
 }
 
 impl SegmentFocus {
     fn of(focus: Option<[f64; 2]>, columns: &SegmentColumns) -> Option<Self> {
         focus.map(|focus| Self {
             focus,
-            extent: columns.extent.clone(),
+            rows: columns.rows.clone(),
         })
     }
 
     pub(super) fn nearness(&self, doc: DocId) -> u8 {
-        let Some([min_lon, min_lat, max_lon, max_lat]) = self.extent.extent(doc) else {
+        let Some([min_lon, min_lat, max_lon, max_lat]) = self.rows.extent(doc) else {
             return 0;
         };
         let [lon, lat] = self.focus;
@@ -824,13 +825,13 @@ impl PostcodeColumn {
 }
 
 struct PostcodeNearness {
-    extent: ExtentColumns,
+    rows: Rows,
     postcode: QueryPostcode,
 }
 
 impl PostcodeNearness {
     fn band(&self, doc: DocId) -> Option<u8> {
-        let [lon, lat] = super::extent_middle(self.extent.extent(doc)?).map(dequantize);
+        let [lon, lat] = super::extent_middle(self.rows.extent(doc)?).map(dequantize);
         let distance = self.postcode.distance_m(lon, lat)?;
         POSTCODE_NEARNESS_BANDS_M
             .iter()
@@ -888,7 +889,7 @@ impl RankKeys<'_> {
                 own: column(&columns.rank_postcode)?,
                 area: column(&columns.area_postcode)?,
                 nearness: (!named.areas.is_empty()).then(|| PostcodeNearness {
-                    extent: columns.extent.clone(),
+                    rows: columns.rows.clone(),
                     postcode: named.clone(),
                 }),
             })
@@ -1273,7 +1274,10 @@ mod tests {
                 HELD_SCORES,
             )
         });
-        assert!(matches!(found, Err(Error::TimedOut { .. })), "{found:?}");
+        assert!(
+            matches!(found, Err(crate::Error::TimedOut { .. })),
+            "{found:?}"
+        );
     }
 
     static NEAR_RUNS: LazyLock<TempDir> = LazyLock::new(|| {

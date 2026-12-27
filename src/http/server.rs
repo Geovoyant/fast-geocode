@@ -37,7 +37,7 @@ use crate::{
     },
     ids::{self, Catalogue, RecordId},
     limits::Limits,
-    pack::Reader,
+    pack::{Reader, candidates::ROWS_SECTION},
     record::Layer,
     resources::Resources,
     reverse::{GeocodeOptions, PackReverseGeocoder},
@@ -87,7 +87,7 @@ impl AppState {
         let pack = Arc::new(Reader::open(path)?);
         let resources = Resources::probe();
         pack.container()
-            .advise_random_reads(resources.available_memory_bytes);
+            .advise_random_reads(resources.available_memory_bytes, ROWS_SECTION);
         crate::categories::load();
         crate::parse::lattice::postcode::Table::global();
         let searcher = TextSearcher::from_pack(Arc::clone(&pack))?;

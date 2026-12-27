@@ -7000,6 +7000,7 @@ mod tests {
         let formats = section_formats(&TOWN.pack());
         let expected = [
             ("areas/*", 3),
+            ("candidates/*", 1),
             ("context/*", 1),
             ("context/*", 4),
             ("country_codes", 1),
@@ -7024,13 +7025,13 @@ mod tests {
             ("spatial/*", 4),
             ("streets/*", 2),
             ("subdivision_codes", 1),
-            ("text/*", 17),
+            ("text/*", 18),
             ("text_context/*", 1),
         ]
         .map(|(name, version)| (name.to_string(), version));
         assert_eq!(
             (crate::pack::PACK_SCHEMA_VERSION, formats),
-            (13, expected.to_vec())
+            (14, expected.to_vec())
         );
     }
 

@@ -1483,6 +1483,7 @@ fn put_palette(out: &mut Vec<u8>, ids: &[u32]) {
 #[derive(Debug, Clone)]
 pub struct Reader {
     record_count: u64,
+    ahead: container::Ahead,
     index: container::Bytes,
     blocks: container::Bytes,
     strings: strings::Table,
@@ -1550,6 +1551,7 @@ impl Reader {
         }
         Ok(Self {
             record_count,
+            ahead: container.ahead(),
             index,
             blocks,
             strings,
@@ -1999,6 +2001,27 @@ impl Reader {
 
     pub fn block_count(&self) -> u64 {
         self.record_count.div_ceil(BLOCK_RECORDS)
+    }
+
+    pub(crate) fn read_ahead(&self, ids: &[RowIndex]) {
+        let entry = |id: &RowIndex| {
+            let at = usize::try_from(id / BLOCK_RECORDS).ok()? * 8 + 8;
+            self.index.get(at..at + 16)
+        };
+        for id in ids {
+            if let Some(entry) = entry(id) {
+                self.ahead.read(entry);
+            }
+        }
+        for id in ids {
+            let block = entry(id).and_then(|entry| {
+                let offset = |at| usize::try_from(read_u64_le(entry, at)?).ok();
+                self.blocks.get(offset(0)?..offset(8)?)
+            });
+            if let Some(block) = block {
+                self.ahead.read(block);
+            }
+        }
     }
 
     fn block(&self, block: u64) -> Result<Block<'_>> {

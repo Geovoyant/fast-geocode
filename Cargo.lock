@@ -912,6 +912,7 @@ dependencies = [
  "suppaftp",
  "tantivy",
  "tantivy-fst",
+ "tantivy-sstable",
  "tempfile",
  "thiserror 2.0.21",
  "tikv-jemallocator",

@@ -2428,21 +2428,56 @@ Evidence.
 On planet with equal lists shared, the 2,125 MB of `context_text` postings become 435 MB, and the other fields together go from 4,316 MB to 4,142 MB.
 On the Denmark OSM extract of 2026-11-28, built with `RAYON_NUM_THREADS=16`, `.idx` goes from 20.4 MB to 12.4 MB beside 0.8 MB in the two new sections, and the Pack from 121.4 MB to 114.0 MB, with 0 of 13,148 answers different.
 
-### A Pack is read in whole when it fits, and read without readahead when it does not
+### A Pack is read in whole when it fits, and each section by its size when it does not
 
-Where. `Container::advise_random_reads`, `Container::prefault_sections` and `prefault_ranges` in `src/container.rs`.
+Where. `Container::advise_random_reads`, `Container::prefault_sections`, `Ahead` and `prefault_ranges` in `src/container.rs`; `PackFile` in `src/pack/text_index.rs`; `Reader::read_ahead` in `src/pack/record_store.rs`.
 
 A reader that looks things up all over the Pack, such as the server or parser training, tells the OS how it will touch the mapping.
 A Pack that fits in half the available memory is read in at once in large reads, so no lookup waits on a fault of its own.
 On Linux that is `MADV_POPULATE_READ`, or `MADV_WILLNEED` before Linux 5.14.
-A Pack that does not fit is mapped with `MADV_RANDOM`.
+A Pack that does not fit is mapped with `MADV_RANDOM`, except its smallest sections, up to a quarter of the available memory together, and the candidate rows, which keep the default readahead.
+Small sections are read all over by every search, and neighbouring rows are places near each other, so a large read there brings in bytes the search needs next.
+A word's list and the records a search is about to answer with are asked for with `MADV_WILLNEED` before they are read, so a disk that takes long over each read serves several at once.
 A reader that only looks things up in some sections reads in only those, when they fit in half the available memory, so parser training reads `parse/*` without the whole file having to fit.
 The mapping is read-only and never flushed, and a hint the OS refuses changes nothing else.
 
 Rejected.
 
-- **Leave a Pack larger than memory to default readahead.** Readahead pulls in pages no lookup asked for and pushes out the pages lookups did ask for.
+- **Leave a Pack larger than memory to default readahead.** Readahead pulls in pages no lookup asked for and pushes out the pages lookups did ask for. On the Argentina Pack, with 60 MB left for the file, some searches read 14 MB each.
+- **Set one read size for the whole file.** 16 KB did best, but the size is a setting of the disk that a program without root cannot change.
 - **Read in parser sections only when the whole Pack fits.** Parser training reads only `parse/*`, which fits on machines where the whole Pack does not.
+
+Evidence.
+
+The Argentina OSM extract on a file system that takes 0.7 ms over each read, 121 searches, each new to the server, with this decision and the next one together.
+
+| Memory | | Start | Reads to start | Median | Slowest 5% | Mean |
+|---|---|---|---|---|---|---|
+| 500 MB | before | 4.2 s | 7,938 | 48 ms | 356 ms | 99 ms |
+| 500 MB | after | 0.7 s | 403 | 24 ms | 131 ms | 37 ms |
+| 240 MB | before | 3.9 s | 7,938 | 48 ms | 336 ms | 94 ms |
+| 240 MB | after | 1.0 s | 749 | 33 ms | 211 ms | 60 ms |
+
+With 150 MB, of which the server itself holds 90 MB, neither is reliably faster.
+
+### Where a candidate is and which record it stands for are one row of 18 bytes
+
+Where. `src/pack/candidates.rs`; `Blocks` in `src/search/near.rs`.
+
+A search looks at many documents and asks each where it is and which record it stands for.
+Tantivy keeps those as five columns in five parts of its file, so a document no search has touched costs five reads.
+The build writes them side by side, once the merged index has its final order, and drops the columns.
+A row holds the west and south sides in full and the width and height in 24 bits each; the few places wider than 1.6 degrees keep their sides in a table of their own.
+The box around each 1,024 documents is written too, so the server does not read every document to start.
+
+Rejected.
+
+- **Put every ranking value in the row.** At 24 bytes a row it made the Argentina Pack 7 percent larger, and the seven other values caused 6 percent of the waits on those columns.
+- **Keep the columns and store only the boxes.** That gives the faster start, and leaves the five columns behind 74 percent of the waits in a search.
+
+Evidence.
+
+On Argentina the Pack goes from 317.6 MB to 332.5 MB, because Tantivy packs the four sides into fewer bits than the row does, and reads per search from 83 to 66.
 
 ### A Pack's checksums are checked on publish and on request, never on open
 

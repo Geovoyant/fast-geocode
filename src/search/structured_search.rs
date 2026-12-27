@@ -902,7 +902,7 @@ mod tests {
                 .documents
                 .doc_columns(spots[0].head.doc)
                 .expect("a document");
-            let record_id = columns.record_id.first(doc).expect("a record");
+            let record_id = columns.rows.record_id(doc);
             let record = searcher.pack.record_summary(record_id).expect("summary");
             assert_eq!(record.id, "osm:node:1", "{postcode}");
         }

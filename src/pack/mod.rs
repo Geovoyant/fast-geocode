@@ -36,6 +36,7 @@ pub use crate::{
 
 pub use crate::record::RowIndex;
 
+pub(crate) mod candidates;
 pub mod context;
 pub mod context_postings;
 pub mod enclosing;
@@ -54,7 +55,7 @@ pub const PACK_FILE: &str = "pack.ogp";
 pub const AUDIT_DIR: &str = "audit";
 pub const REJECTIONS_FILE: &str = "rejections.jsonl";
 pub const BUILD_REPORT_FILE: &str = "build-report.json";
-pub const PACK_SCHEMA_VERSION: u32 = 13;
+pub const PACK_SCHEMA_VERSION: u32 = 14;
 
 pub(crate) const OVERTURE_NOTICES_SECTION: &str = "overture/notices";
 const MANIFEST_SECTION: &str = "manifest";
@@ -2495,17 +2496,16 @@ mod tests {
         let mut spans = Vec::new();
         for segment in searcher.segment_readers() {
             let fields = segment.fast_fields();
-            let ids = fields.u64("record_id").expect("record ids");
+            let rows =
+                candidates::Rows::open(pack.container(), segment.max_doc()).expect("record ids");
             let counts = fields
                 .u64(text_index::RECORD_COUNT_FIELD)
                 .expect("record spans");
-            spans.extend((0..segment.max_doc()).map(|doc| (ids.first(doc), counts.first(doc))));
+            spans
+                .extend((0..segment.max_doc()).map(|doc| (rows.record_id(doc), counts.first(doc))));
         }
         spans.sort_unstable();
-        assert_eq!(
-            spans,
-            [(Some(0), Some(3)), (Some(3), Some(1)), (Some(4), Some(2))]
-        );
+        assert_eq!(spans, [(0, Some(3)), (3, Some(1)), (4, Some(2))]);
         assert_eq!(
             first_hit(&root, "14 King Street").as_deref(),
             Some("osm:node:3")

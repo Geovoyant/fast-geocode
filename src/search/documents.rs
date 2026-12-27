@@ -77,14 +77,18 @@ impl<'a> Documents<'a> {
 
     pub(super) fn doc_layer(&self, doc: DocId) -> Option<u8> {
         let (columns, doc) = self.doc_columns(doc)?;
-        let record_id = columns.record_id.first(doc)?;
-        let layer = self.pack.records().header(record_id).ok()?.layer;
+        let layer = self
+            .pack
+            .records()
+            .header(columns.rows.record_id(doc))
+            .ok()?
+            .layer;
         Some(structured_layer(layer))
     }
 
     pub(super) fn doc_point(&self, doc: DocId) -> Option<[i32; 2]> {
         let (columns, doc) = self.doc_columns(doc)?;
-        Some(extent_middle(columns.extent.extent(doc)?)).filter(|point| *point != [0, 0])
+        Some(extent_middle(columns.rows.extent(doc)?)).filter(|point| *point != [0, 0])
     }
 
     #[inline]

@@ -760,6 +760,7 @@ async fn main() -> Result<()> {
         Commands::Pack(PackCommand::Verify { pack }) => {
             let reader = Reader::open(pack)?;
             reader.verify()?;
+            fast_geocode::pack::places::verify(&reader)?;
             write_json(&serde_json::json!({
                 "path": reader.path().display().to_string(),
                 "sections": reader.container().sections().len(),

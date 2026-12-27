@@ -1213,6 +1213,9 @@ impl<'a> Queries<'a> {
 mod tests {
     use super::*;
     use crate::search::test_corpus::*;
+    use crate::text_index::{
+        MAX_LAT_FIELD, MAX_LON_FIELD, MIN_LAT_FIELD, MIN_LON_FIELD, RECORD_ID_FIELD,
+    };
 
     fn extent_index() -> (
         Searcher,
@@ -1225,7 +1228,7 @@ mod tests {
         let mut schema = tantivy::schema::Schema::builder();
         let text = schema.add_text_field("text", TEXT);
         let counts = [
-            "record_id",
+            RECORD_ID_FIELD,
             RECORD_COUNT_FIELD,
             HOUSE_NUMBER_FIELD,
             INTERPOLATION_START_FIELD,
@@ -1266,18 +1269,9 @@ mod tests {
         let mut columns = HashMap::new();
         let mut blocks = near::Blocks::default();
         for segment in searcher.segment_readers() {
-            let held = SegmentColumns::read(segment).expect("columns");
-            let extent = &held.extent;
-            blocks.add(
-                segment.segment_id(),
-                segment.max_doc(),
-                [
-                    &extent.min_lon,
-                    &extent.min_lat,
-                    &extent.max_lon,
-                    &extent.max_lat,
-                ],
-            );
+            let rows = Rows::of_segment(segment);
+            blocks.add(segment.segment_id(), rows.boxes());
+            let held = SegmentColumns::read(segment, rows).expect("columns");
             columns.insert(segment.segment_id(), held);
         }
         (searcher, text, Arc::new(columns), blocks)
@@ -1306,26 +1300,14 @@ mod tests {
                 let expected = every
                     .iter()
                     .filter(|(address, _)| {
-                        let held = &columns
-                            [&searcher.segment_reader(address.segment_ord).segment_id()]
-                            .extent;
-                        let doc = address.doc_id;
+                        let segment = searcher.segment_reader(address.segment_ord);
+                        let fields = segment.fast_fields();
+                        let side = |name| fields.i64(name).expect("extent").first(address.doc_id);
                         boxes.iter().any(|&[low_lon, low_lat, high_lon, high_lat]| {
-                            held.min_lon
-                                .first(doc)
-                                .is_some_and(|value| value <= high_lon)
-                                && held
-                                    .max_lon
-                                    .first(doc)
-                                    .is_some_and(|value| value >= low_lon)
-                                && held
-                                    .min_lat
-                                    .first(doc)
-                                    .is_some_and(|value| value <= high_lat)
-                                && held
-                                    .max_lat
-                                    .first(doc)
-                                    .is_some_and(|value| value >= low_lat)
+                            side(MIN_LON_FIELD).is_some_and(|value| value <= high_lon)
+                                && side(MAX_LON_FIELD).is_some_and(|value| value >= low_lon)
+                                && side(MIN_LAT_FIELD).is_some_and(|value| value <= high_lat)
+                                && side(MAX_LAT_FIELD).is_some_and(|value| value >= low_lat)
                         })
                     })
                     .copied()
