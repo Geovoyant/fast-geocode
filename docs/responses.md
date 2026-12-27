@@ -157,8 +157,8 @@ Branch on `error_code`, which is one of a fixed set.
 | `too_many_items` | 413 | A batch has more than 1,000 lookups. | Split the batch. |
 | `body_too_large` | 413 | The request body is over the size limit. | Send a smaller body. |
 | `unsupported_media_type` | 415 | The body was sent with the wrong `Content-Type`. | Send the type `detail` names. |
-| `busy` | 503 | The server is answering as many requests as it can. | Retry after the seconds in the `Retry-After` header. |
-| `timeout` | 503 | The lookup took longer than the server allows. | Retry. If it keeps failing, report it with `request_id`. |
+| `busy` | 503 | The server is answering as many requests as it can, and the lookup waited 10 seconds for its turn. | Retry after the seconds in the `Retry-After` header. |
+| `timeout` | 503 | The lookup took longer than the server allows, 30 seconds unless `--lookup-timeout-ms` sets another limit. | Retry. If it keeps failing, report it with `request_id`. |
 | `pack_outdated` | 501 | The pack was built before this feature, such as looking places up by id. | Rebuild the pack with the current og. |
 | `internal_error` | 500 | Something failed on the server. | Report it with `request_id`. |
 

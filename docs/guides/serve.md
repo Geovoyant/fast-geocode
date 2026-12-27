@@ -40,6 +40,12 @@ There is no database to provision or migrate.
 
 The server memory-maps the pack at startup. The operating system loads its pages as the server reads them.
 A server with less memory than the pack still answers, but more slowly, because it reads from disk more often.
+More memory makes it faster until the whole pack fits.
+On a server where it does not fit, up to eight searches run at once per CPU, because each mostly waits for the disk.
+
+A search may run for 30 seconds, and may wait up to 10 seconds for its turn on a busy server.
+Set `--lookup-timeout-ms` to end slow searches sooner, with a [`timeout`](../responses.md) error.
+
 The server also keeps recent answers in memory, up to 64 MiB, so a repeated search returns at once.
 The server can start on demand on platforms such as Cloud Run or Fly Machines.
 
