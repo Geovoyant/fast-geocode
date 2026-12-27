@@ -150,7 +150,7 @@ fsst-rs = "0.7"
 # Reads a `/jobs` upload as a stream of chunks. Already in the tree
 # through axum.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-geo = "0.33"
+geo = "0.34"
 geojson = "1.0"
 # NFC and NFKC of search keys, and the General_Category that tells a mark,
 # already in the tree through ureq's url.
