@@ -1408,11 +1408,11 @@ Where. `State` in `src/builder/osm/checkpoint.rs`.
 
 A checkpoint saves the cheap in-memory state whole and names the scratch files holding the rest.
 It does not save what is cheaper to compute again.
-The boundary index, context names and country codes are derived again from the saved boundary set and record ids in a fraction of the time the boundary stage took, and the node store's rank index from its bitmap in one pass.
+The boundary index, context names and country codes are derived again from the saved boundary set and record ids in a fraction of the time the boundary stage took.
 
 Rejected.
 
-- **Save the boundary index, context names, country codes and rank index in the checkpoint.** Each is rebuilt from saved data far faster than the stage that produced it, so saving them only adds checkpoint size.
+- **Save the boundary index, context names and country codes in the checkpoint.** Each is rebuilt from saved data far faster than the stage that produced it, so saving them only adds checkpoint size.
 
 ### Choosing a record's town and nesting around it
 
@@ -1618,7 +1618,7 @@ The spill thread uses a channel of size 0, and the in-place write is taken when 
 
 Where. `MIN_FAIR_SHARE_BYTES` and `Budget::fair_share` in `src/memory.rs`.
 
-While buffers that cannot spill hold the pool (such as the node store while ways are assembled), each spillable buffer still gets at least 16 MiB.
+While buffers that cannot spill hold the pool (such as the node coordinates while ways are assembled), each spillable buffer still gets at least 16 MiB.
 The floor is capped at half a fair share of the whole pool, so all floors together go at most half the limit over it.
 
 Rejected.
@@ -1803,7 +1803,7 @@ A Canada Pack with every level 2 to 11 has ten levels for nine tiers.
 
 Where. `BuildPlan.sorter_bytes` and `derived_budget` in `src/builder/plan.rs`, and `MAX_DERIVED_BUDGET_BYTES` in `src/memory.rs`.
 
-The most one sorter may hold is capped at the derived budget ceiling, and the rest of the budget serves the node store.
+The most one sorter may hold is capped at the derived budget ceiling, and the rest of the budget serves the buffers that cannot spill.
 Sorting and indexing in buffers far larger than the CPU caches cost more than the spill they save.
 Germany with a 6.2 GiB budget scanned, joined and wrote records slower than with 1 GiB.
 The derived memory budget is clamped between MIN_BUDGET_BYTES and 1 GiB, and takes half of the usable memory below that.
@@ -1864,13 +1864,13 @@ AU and NZ both use "2110".
 Where. `as_spilled` and `encode_geometry` in `src/builder/osm/spill.rs`.
 
 A geometry a sorter keeps in memory is passed through the spill encoding and decoding so it holds exactly what a spilled one reads back.
-Line vertices spill as 1e-7 degree deltas and are read back by a division that the node store's conversion does not always match to the last bit.
+Line vertices spill as 1e-7 degree deltas and are read back by a division that the node conversion does not always match to the last bit.
 Without this, a record kept in memory would differ from a spilled one, so a street joined from it would get another representative point and, near a border, another context.
 The delta encoding keeps the record store's precision without its range limit, so an out-of-range vertex fails the build the same way whether or not it was spilled, and non-finite vertices keep their raw bits for the same reason.
 
 Rejected.
 
-- **Keep in-memory geometry as converted from the node store.** It can differ from the spilled copy in the last bit, which changes a joined street's representative point and a border record's context.
+- **Keep in-memory geometry as converted from the node coordinates.** It can differ from the spilled copy in the last bit, which changes a joined street's representative point and a border record's context.
 
 ### Street ways of one name join within 50 metres
 
@@ -2122,33 +2122,43 @@ Evidence.
 
 The prefixes tested are disused, abandoned, was, demolished and razed, with a pub named De Pindol as the example.
 
-### Node store keyed by rank in a bitmap of needed ids
+### Node coordinates joined to ways through scratch buckets
 
-Where. `NodeSet` and `Locations` in `src/builder/osm/locations.rs`.
+Where. `NodeRefs`, `Locations` and `load` in `src/builder/osm/locations.rs`, and `BucketWriter` in `src/builder/osm/buckets.rs`.
 
-The scan marks every node a kept way or multipolygon POI references in a bitmap over the id space.
-The node pass keeps only the coordinates of marked nodes, appended in id order, and a node's slot is its rank (the number of marked ids below it), answered by a popcount index in a few word reads.
-Marked ids the input lacks are unmarked as the pass goes so ranks stay dense.
-This costs 8 B per needed node plus 0.13 B per id of the id space, and og needs about one node in seven.
-Coordinates are memory-mapped from scratch when the budget cannot hold them.
-Before a block of ways is assembled, the pages its nodes need are asked for together in file order, and the system's own read-ahead is off, because it reads 128 KiB around each lookup and pushes out pages still in use.
-After the mapped node pass clears missing ids, sparse bitmap chunks become sorted 16-bit offsets wherever the offsets and their directory use less memory than the bitmap.
-The bitmap serves concurrent marking, so the memory savings begin after the node pass finds the needed coordinates.
-The dense rank path remains in use for dense chunks and for coordinates held in memory.
-A checkpoint still stores the same bitmap words, and mapped restore builds the compact directory as it reads those words.
-The number of restored ids must match the saved coordinate slot count.
+Every node reference of a kept way or multipolygon POI gets a position, counted in the order the way pass reads the references back.
+The scan writes each position and node id to the bucket for that range of ids.
+The node pass holds the coordinates of one range at a time, answers its references, and writes each answer to the bucket for that range of positions.
+The way pass reads the answers in order and holds only the few ranges its workers are in.
+Both files store differences from the item before, and are read forward one bucket at a time.
+Memory no longer depends on the size of the input, and no pass looks a node up on disk.
 
 Rejected.
 
-- **Sort references and coordinates by way id through scratch.** It wrote 21 B per reference to scratch twice over.
+- **Coordinates in a file, found by rank in a bitmap of needed ids.** The bitmap took 0.13 B per id of the id space, and every lookup was a random read once the file outgrew memory. A planet build on 16 GB spent 9.4 hours assembling ways with 0.3 of 4 cores busy.
+- **Sort references and coordinates by way id through scratch.** It wrote 21 B per reference to scratch twice over. Buckets need no order inside them, so each item is written once.
 - **Store every node, as dense and sparse index stores in other OSM tools do.** Costs 16 B per stored node and stores nodes no way needs.
 
 Evidence.
 
-8 B per needed node plus 0.13 B per id, against 21 B per reference written twice by the sort approach.
-About one node in seven is needed.
-The IWT squeeze with a 256 MiB builder budget reached its 1,690 MiB cgroup limit during ways assembly on `67109f8`.
-The baseline retained a 837 MiB node bitmap for 84.5 MiB of mapped coordinate slots, and the capped run read 89.8 GiB while the way input barely advanced.
+On Argentina the references took 2.6 B each and the answers 5.9 B, so the plan allows 12 B per reference.
+With 4 cores and a 5,000 MiB budget, peak memory fell from 3,852 to 1,803 MiB there and from 2,070 to 1,367 MiB on Denmark, at the same speed.
+The Packs matched except for random segment ids, the build time and their checksums.
+In a 1 GiB cgroup with 2 cores and 3,000 reads a second, Argentina built in 297 s. The bitmap version was killed for memory at 2 GiB.
+
+### Address tags of interpolation nodes packed into one buffer
+
+Where. `NodeTags` in `src/builder/osm/locations.rs`.
+
+The node pass keeps the address tags of every node an interpolation way uses, encoded one after another and decoded when the way is assembled.
+
+Rejected.
+
+- **A map of strings for each node.** Argentina has 2.05 million such nodes, and their maps held about 1.5 GB until the way pass ended.
+
+Evidence.
+
+With a 256 MiB budget, Argentina's process held 1,850 MiB while assembling ways with a map per node, and under 450 MiB with the buffer.
 
 ### Import Overture Places through DuckDB and resolve matches against OSM
 

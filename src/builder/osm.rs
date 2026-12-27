@@ -4,6 +4,7 @@ pub(crate) use address::LOCALITY_KEYS;
 mod admin_levels;
 mod book;
 mod boundary;
+mod buckets;
 mod checkpoint;
 pub(crate) mod containment;
 mod emit;
@@ -96,16 +97,14 @@ use boundary::{
     BoundaryIndex, BoundarySet, ContextOrigin, PolygonRelation, SetItem, Settlement, SourceContext,
     TownDot, Vertex, record_context,
 };
+use buckets::BucketFile;
 use checkpoint::{
-    AddressState, AuditState, ContextState, GeometryItem, Id, InputState, KeptWays, NamedPoint,
-    Pass, SEALED_PARTS, ScanCounts, State, Step,
+    AddressState, AuditState, ContextState, GeometryItem, Id, InputState, KeptWays, MarkedState,
+    NamedPoint, Pass, SEALED_PARTS, ScanCounts, State, Step,
 };
 use emitted::{Emitted, Ready};
-pub(crate) use locations::{
-    CHUNK_BYTES as NODE_SET_CHUNK_BYTES, CHUNK_IDS as NODE_SET_CHUNK_IDS,
-    LOCATION_BYTES as NODE_SLOT_BYTES, LoadStats, TABLE_BYTES as NODE_SET_TABLE_BYTES,
-};
-use locations::{ChunkBits, Locations, NodeSet, Slots};
+pub(crate) use locations::LoadStats;
+use locations::{Locations, NodeRef, NodeRefs};
 use pbf::for_each_block;
 pub use pbf::replication_timestamp;
 use scan::scan_block;
@@ -395,7 +394,8 @@ struct MarkedInput {
 }
 
 struct Marked {
-    nodes: NodeSet,
+    refs: Vec<BucketFile<NodeRef>>,
+    next_ref: u64,
     tag_ids: Vec<i64>,
 }
 
@@ -1283,7 +1283,7 @@ impl<'a> Run<'a> {
     fn scan(&mut self, mut gathered: Gathered, index: usize) -> Result<MarkedInput> {
         let input = &self.options.inputs[index];
         let phase = Instant::now();
-        let nodes = NodeSet::new(&self.memory);
+        let mut refs = NodeRefs::create(&self.scratch, &self.memory, 0)?;
         let mut interpolation_anchor_ids = Vec::new();
         let mut node_blobs = Vec::new();
         let mut way_blobs = Vec::new();
@@ -1305,9 +1305,6 @@ impl<'a> Run<'a> {
             |offset, block| {
                 let mut output = scan_block(&block);
                 output.emitted.prepare()?;
-                for (_, refs) in &output.ways {
-                    nodes.mark(refs)?;
-                }
                 Ok((offset, output))
             },
             |(offset, output)| {
@@ -1319,11 +1316,12 @@ impl<'a> Run<'a> {
                     way_blobs.push(offset);
                 }
                 if !output.ways.is_empty() {
-                    kept_blobs.push(offset);
+                    kept_blobs.push((offset, refs.next()));
                 }
-                for (feature, refs) in output.ways {
+                for (feature, nodes) in output.ways {
+                    refs.push(&nodes)?;
                     let resolution = &mut build.report.geometry_resolution;
-                    resolution.required_node_refs += refs.len() as u64;
+                    resolution.required_node_refs += nodes.len() as u64;
                     kept.records += 1;
                     match feature.kind {
                         WayKind::Address => {
@@ -1337,7 +1335,7 @@ impl<'a> Run<'a> {
                         }
                         WayKind::Interpolation => {
                             resolution.interpolation_way_stubs += 1;
-                            interpolation_anchor_ids.extend_from_slice(&refs);
+                            interpolation_anchor_ids.extend_from_slice(&nodes);
                         }
                     }
                 }
@@ -1368,6 +1366,7 @@ impl<'a> Run<'a> {
             node_blobs,
             way_blobs,
             kept_blobs,
+            member_blobs: Vec::new(),
             kept,
             members: HashSet::new(),
             saved: InputSaved::default(),
@@ -1377,7 +1376,8 @@ impl<'a> Run<'a> {
             gathered,
             input,
             marked: Marked {
-                nodes,
+                next_ref: refs.next(),
+                refs: vec![refs.finish()?],
                 tag_ids: interpolation_anchor_ids,
             },
         })
@@ -1392,7 +1392,6 @@ impl<'a> Run<'a> {
         let index = input.index;
         let input_path = &self.options.inputs[index];
         let phase = Instant::now();
-        let nodes = &marked.nodes;
         let member_ids = boundary::relation_way_ids(&gathered.relations);
         let build = &mut self.build;
         if member_ids.is_empty() {
@@ -1400,7 +1399,8 @@ impl<'a> Run<'a> {
             self.progress.finish(BuildStage::PoiMembers);
         } else {
             let members = &mut input.members;
-            let kept_blobs = &mut input.kept_blobs;
+            let member_blobs = &mut input.member_blobs;
+            let mut refs = NodeRefs::create(&self.scratch, &self.memory, marked.next_ref)?;
             let read = for_each_block(
                 input_path,
                 &self.progress,
@@ -1409,20 +1409,21 @@ impl<'a> Run<'a> {
                 |offset, block| Ok((offset, member_ways(&block, &member_ids))),
                 |(offset, found)| {
                     if !found.is_empty() {
-                        kept_blobs.push(offset);
+                        member_blobs.push((offset, refs.next()));
                     }
-                    for (way_id, refs) in found {
-                        if !members.insert(way_id) {
-                            continue;
+                    for (way_id, nodes) in found {
+                        refs.push(&nodes)?;
+                        if members.insert(way_id) {
+                            build.report.geometry_resolution.required_node_refs +=
+                                nodes.len() as u64;
                         }
-                        nodes.mark(&refs)?;
-                        let refs = refs.len() as u64;
-                        build.report.geometry_resolution.required_node_refs += refs;
                     }
                     Ok(())
                 },
             )?;
             build.report.geometry_passes.poi_member_read_bytes += read;
+            marked.next_ref = refs.next();
+            marked.refs.push(refs.finish()?);
         }
         build.report.phases.poi_member_scan_ms += phase.elapsed().as_millis();
         input.changed = true;
@@ -1434,8 +1435,7 @@ impl<'a> Run<'a> {
         let kept = &input.kept;
         let scanned = ScanCounts {
             items: ItemCounts {
-                needed_nodes: nodes.len(),
-                node_set_bytes: nodes.bytes(),
+                node_refs: marked.next_ref,
                 kept_ways: build.report.geometry_passes.kept_ways + kept.records,
                 records: accepted.total + kept.records,
                 addresses: counted("address") + kept.addresses,
@@ -1465,26 +1465,22 @@ impl<'a> Run<'a> {
         let MarkedInput {
             gathered,
             mut input,
-            marked: Marked { nodes, mut tag_ids },
+            marked: Marked {
+                refs, mut tag_ids, ..
+            },
         } = open;
         let index = input.index;
         tag_ids.sort_unstable();
         tag_ids.dedup();
-        let slots = Slots::new(
-            nodes.len(),
-            self.plan.locations_in_memory,
-            &self.memory,
-            &self.scratch,
-        )?;
         let (locations, stored) = locations::load(
             &self.options.inputs[index],
             &input.node_blobs,
-            nodes,
+            &refs,
             &tag_ids,
-            slots,
+            &self.scratch,
+            &self.memory,
             &self.progress,
         )?;
-        input.saved.node_set = None;
         input.saved.tag_ids = None;
         self.build.report.geometry_passes.add(&stored);
         self.build.report.phases.node_join_ms += phase.elapsed().as_millis();
@@ -1499,12 +1495,24 @@ impl<'a> Run<'a> {
         let phase = Instant::now();
         let LocatedInput {
             mut gathered,
-            mut input,
+            input,
             locations,
         } = open;
         let index = input.index;
-        input.kept_blobs.sort_unstable();
-        input.kept_blobs.dedup();
+        let (kept, members) = (&input.kept_blobs, &input.member_blobs);
+        let mut blobs = kept
+            .iter()
+            .chain(members)
+            .map(|(offset, _)| *offset)
+            .collect::<Vec<_>>();
+        blobs.sort_unstable();
+        blobs.dedup();
+        let reader = |blobs: &[(u64, u64)], offset: u64| {
+            blobs
+                .binary_search_by_key(&offset, |(blob, _)| *blob)
+                .ok()
+                .map(|at| locations.from(blobs[at].1))
+        };
         let mut input_members = HashSet::new();
         let mut part = Spool::create(&self.scratch, "geometry")?;
         let build = &mut self.build;
@@ -1513,9 +1521,15 @@ impl<'a> Run<'a> {
             &self.options.inputs[index],
             &self.progress,
             BuildStage::AssembleWays,
-            Some(&input.kept_blobs),
-            |_, block| {
-                let mut assembled = emit::assemble(&block, &locations, &input.members);
+            Some(&blobs),
+            |offset, block| {
+                let mut assembled = emit::assemble(
+                    &block,
+                    &locations,
+                    reader(kept, offset),
+                    reader(members, offset),
+                    &input.members,
+                )?;
                 assembled.emitted.prepare()?;
                 Ok(assembled)
             },
@@ -1963,16 +1977,6 @@ impl<'a> Run<'a> {
             let margin = cap / 100 * OVERTURE_SCRATCH_HEADROOM_PERCENT;
             cap.saturating_sub(self.plan.scratch_disk_needed_bytes.saturating_add(margin))
         });
-        let locations = if self.plan.locations_in_memory {
-            self.plan.items.needed_nodes.saturating_mul(NODE_SLOT_BYTES)
-        } else {
-            0
-        };
-        let reserve = self
-            .plan
-            .budget_needed_bytes
-            .saturating_add(locations)
-            .max(self.plan.memory_budget_bytes / 2);
         let footprint =
             overture_footprint(&self.options.inputs, &self.fingerprint.overture_boundaries).ok()?;
         overture::EarlyQuery::start(
@@ -1982,7 +1986,8 @@ impl<'a> Run<'a> {
             &self.memory,
             overture::EarlyAllowance {
                 workers: rayon::current_num_threads(),
-                build_memory: usize::try_from(reserve).unwrap_or(usize::MAX),
+                build_memory: usize::try_from(self.plan.memory_budget_bytes / 2)
+                    .unwrap_or(usize::MAX),
                 scratch_bytes: disk_room.min(cap_room),
             },
             footprint,
@@ -2968,7 +2973,7 @@ impl Restore<'_> {
                 let locations = saved
                     .locations
                     .as_ref()
-                    .ok_or_else(|| self.lacks("its node store"))?;
+                    .ok_or_else(|| self.lacks("its node coordinates"))?;
                 Stage::Located(Box::new(LocatedInput {
                     gathered: self.gathered()?,
                     input,
@@ -2976,10 +2981,14 @@ impl Restore<'_> {
                 }))
             }
             Step::Input { pass, .. } => {
-                let (_, input) = self.input()?;
+                let (saved, input) = self.input()?;
+                let marked = saved
+                    .marked
+                    .as_ref()
+                    .ok_or_else(|| self.lacks("its node references"))?;
                 let open = Box::new(MarkedInput {
                     gathered: self.gathered()?,
-                    marked: input.marked(self.memory, || self.lacks("its node set"))?,
+                    marked: input.marked(self.scratch, marked)?,
                     input,
                 });
                 if pass == Pass::Scan {
@@ -4189,7 +4198,8 @@ struct InputPasses {
     index: usize,
     node_blobs: Vec<u64>,
     way_blobs: Vec<u64>,
-    kept_blobs: Vec<u64>,
+    kept_blobs: Vec<(u64, u64)>,
+    member_blobs: Vec<(u64, u64)>,
     kept: KeptWays,
     members: HashSet<i64>,
     saved: InputSaved,
@@ -4201,8 +4211,8 @@ struct InputSaved {
     node_blobs: Option<SpoolFile<Id>>,
     way_blobs: Option<SpoolFile<Id>>,
     kept_blobs: Option<SpoolFile<Id>>,
+    member_blobs: Option<SpoolFile<Id>>,
     tag_ids: Option<SpoolFile<Id>>,
-    node_set: Option<SpoolFile<ChunkBits>>,
     members: Option<SpoolFile<Id>>,
 }
 
@@ -4241,9 +4251,15 @@ impl InputPasses {
         locations: Option<&mut Locations>,
     ) -> Result<(InputState, Vec<PathBuf>)> {
         let offsets = |values: &[u64]| values.iter().map(|value| *value as i64).collect::<Vec<_>>();
+        let starts = |values: &[(u64, u64)]| {
+            values
+                .iter()
+                .flat_map(|(offset, start)| [*offset as i64, *start as i64])
+                .collect::<Vec<_>>()
+        };
         let saved = &mut self.saved;
         if self.changed {
-            saved.kept_blobs = None;
+            saved.member_blobs = None;
             saved.members = None;
         }
         let node_blobs = saved_once(&mut saved.node_blobs, || {
@@ -4254,23 +4270,24 @@ impl InputPasses {
             save_ids(scratch, "way-blobs", offsets(&self.way_blobs))
         })?
         .state();
-        let (tag_ids, node_set) = match marked {
-            Some(marked) => {
+        let marked = marked
+            .map(|marked| {
                 let tag_ids = saved_once(&mut saved.tag_ids, || {
                     save_ids(scratch, "tag-ids", marked.tag_ids.iter().copied())
-                })?
-                .state();
-                if self.changed {
-                    saved.node_set = None;
-                }
-                let node_set =
-                    saved_once(&mut saved.node_set, || marked.nodes.save(scratch))?.state();
-                (Some(tag_ids), Some(node_set))
-            }
-            None => (None, None),
-        };
+                })?;
+                Ok::<_, Error>(MarkedState {
+                    refs: marked.refs.iter().map(BucketFile::state).collect(),
+                    next_ref: marked.next_ref,
+                    tag_ids: tag_ids.state(),
+                })
+            })
+            .transpose()?;
         let kept_blobs = saved_once(&mut saved.kept_blobs, || {
-            save_ids(scratch, "kept-blobs", offsets(&self.kept_blobs))
+            save_ids(scratch, "kept-blobs", starts(&self.kept_blobs))
+        })?
+        .state();
+        let member_blobs = saved_once(&mut saved.member_blobs, || {
+            save_ids(scratch, "member-blobs", starts(&self.member_blobs))
         })?
         .state();
         let members = saved_once(&mut saved.members, || {
@@ -4282,7 +4299,7 @@ impl InputPasses {
         let locations = match locations {
             Some(locations) => {
                 let state = locations.save(scratch)?;
-                files.extend(locations.files(scratch));
+                files.extend(state.files(scratch));
                 Some(state)
             }
             None => None,
@@ -4293,8 +4310,8 @@ impl InputPasses {
             node_blobs,
             way_blobs,
             kept_blobs,
-            node_set,
-            tag_ids,
+            member_blobs,
+            marked,
             members,
             locations,
         };
@@ -4302,8 +4319,8 @@ impl InputPasses {
             Some(&input.node_blobs),
             Some(&input.way_blobs),
             Some(&input.kept_blobs),
-            input.node_set.as_ref(),
-            input.tag_ids.as_ref(),
+            Some(&input.member_blobs),
+            input.marked.as_ref().map(|marked| &marked.tag_ids),
             Some(&input.members),
         ]
         .into_iter()
@@ -4311,46 +4328,65 @@ impl InputPasses {
         {
             files.extend(run.files(scratch));
         }
+        if let Some(marked) = &input.marked {
+            files.extend(marked.refs.iter().map(|refs| refs.file(scratch)));
+        }
         Ok((input, files))
     }
 
     fn restore(scratch: &Arc<Scratch>, state: &InputState) -> Result<Self> {
         let spool = |run: &RunState| SpoolFile::<Id>::restore(scratch, run);
         let unsigned = |values: Vec<i64>| values.into_iter().map(|value| value as u64).collect();
+        let starts = |values: Vec<i64>| {
+            let (pairs, _) = values.as_chunks::<2>();
+            pairs
+                .iter()
+                .map(|[offset, start]| (*offset as u64, *start as u64))
+                .collect()
+        };
         let node_blobs = spool(&state.node_blobs)?;
         let way_blobs = spool(&state.way_blobs)?;
         let kept_blobs = spool(&state.kept_blobs)?;
-        let tag_ids = state.tag_ids.as_ref().map(spool).transpose()?;
-        let members = spool(&state.members)?;
-        let node_set = state
-            .node_set
+        let member_blobs = spool(&state.member_blobs)?;
+        let tag_ids = state
+            .marked
             .as_ref()
-            .map(|run| SpoolFile::<ChunkBits>::restore(scratch, run))
+            .map(|marked| spool(&marked.tag_ids))
             .transpose()?;
+        let members = spool(&state.members)?;
         Ok(Self {
             index: state.index,
             node_blobs: unsigned(load_ids(&node_blobs)?),
             way_blobs: unsigned(load_ids(&way_blobs)?),
-            kept_blobs: unsigned(load_ids(&kept_blobs)?),
+            kept_blobs: starts(load_ids(&kept_blobs)?),
+            member_blobs: starts(load_ids(&member_blobs)?),
             kept: state.kept.clone(),
             members: load_ids(&members)?.into_iter().collect(),
             saved: InputSaved {
                 node_blobs: Some(node_blobs),
                 way_blobs: Some(way_blobs),
                 kept_blobs: Some(kept_blobs),
+                member_blobs: Some(member_blobs),
                 tag_ids,
-                node_set,
                 members: Some(members),
             },
             changed: false,
         })
     }
 
-    fn marked(&self, memory: &Arc<Budget>, lacks: impl Fn() -> Error) -> Result<Marked> {
-        let nodes = self.saved.node_set.as_ref().ok_or_else(&lacks)?;
-        let tag_ids = self.saved.tag_ids.as_ref().ok_or_else(&lacks)?;
+    fn marked(&self, scratch: &Arc<Scratch>, state: &MarkedState) -> Result<Marked> {
+        let tag_ids = self
+            .saved
+            .tag_ids
+            .as_ref()
+            .expect("restored with its state");
         Ok(Marked {
-            nodes: NodeSet::load(memory, nodes)?,
+            refs: state
+                .refs
+                .iter()
+                .map(|refs| BucketFile::restore(scratch, refs))
+                .collect::<Result<_>>()?,
+            next_ref: state.next_ref,
             tag_ids: load_ids(tag_ids)?,
         })
     }
@@ -5925,7 +5961,7 @@ mod tests {
             (9, 8, 2)
         );
         assert_eq!(report.geometry_resolution.resolved_node_refs, 10);
-        assert_eq!(passes.mapped_location_bytes, 0);
+        assert!(passes.node_ref_bytes > 0 && passes.way_location_bytes > 0);
         let input_bytes = fs::metadata(input).expect("input").len();
         assert_eq!(passes.scan_read_bytes, input_bytes);
         assert_eq!(passes.poi_member_read_bytes, 0);
@@ -5933,7 +5969,7 @@ mod tests {
             assert!(read > 0 && read <= input_bytes, "{passes:?}");
         }
         let plan = &report.resources.plan;
-        assert!(plan.counted && plan.locations_in_memory);
+        assert!(plan.counted);
         assert!(report.scratch.peak_tracked_bytes > 0);
         assert!(report.scratch.peak_tracked_bytes <= report.scratch.memory_budget_bytes);
 
@@ -7557,8 +7593,6 @@ mod tests {
             .count();
         assert!(spilling_sorters >= 3, "{:?}", spilled.scratch);
         assert!(spilled.scratch.spilled_bytes > 0);
-        assert!(spilled.geometry_passes.mapped_location_bytes > 0);
-        assert_eq!(in_memory.geometry_passes.mapped_location_bytes, 0);
         assert_eq!(in_memory.geometry_resolution, spilled.geometry_resolution);
         let ledger = &spilled.scratch;
         assert!(ledger.peak_live_bytes > 0 && !ledger.peak_owners.is_empty());

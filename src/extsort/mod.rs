@@ -29,7 +29,7 @@ use block::{
     BLOCK_BYTES, Block, Cursor, Failure, Frame, MIN_BLOCK_BYTES, Prefetch, Run, RunWriter, Stream,
 };
 pub use merge::Merge;
-pub(crate) use scratch::{CheckpointDirectory, file_name, flushed, mapped, nanos, tree_bytes};
+pub(crate) use scratch::{CheckpointDirectory, flushed, mapped, nanos, tree_bytes};
 pub use scratch::{
     IoTimes, Ledger, MANIFEST_FILE, Owner, Scratch, ScratchFile, Shortfall, Traffic,
 };

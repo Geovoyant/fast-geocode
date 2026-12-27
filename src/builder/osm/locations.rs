@@ -1,14 +1,12 @@
 use std::{
-    collections::{BTreeMap, HashMap},
-    fs::{File, OpenOptions},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use memmap2::MmapMut;
 use osmpbf::{Element, PrimitiveBlock};
 use rayon::prelude::*;
 
@@ -17,485 +15,34 @@ use serde::{Deserialize, Serialize};
 use crate::{
     builder::progress::{BuildStage, Progress},
     error::{Error, Result},
-    extsort::{Owner, RunState, Scratch, ScratchFile, Spill, Spool, SpoolFile, flushed},
+    extsort::{RunState, Scratch, Spill, Spool, SpoolFile},
     memory::{Budget, Reservation},
-    util::{
-        bits::low_bits,
-        codec::{
-            Delta, get_delta, get_i64, get_string, get_u64, put_delta, put_i64, put_str, put_u64,
-        },
-    },
+    util::codec::{get_i64, get_string, get_u64, put_i64, put_str, put_u64},
 };
 
 use super::{
     address::{collect_addr_tags_from_map, collect_clean_tags},
+    buckets::{BucketFile, BucketState, BucketWriter, Item, items},
     checkpoint::{get_tags, put_tags, tags_bytes},
     pbf::for_each_block,
 };
 
-const CHUNK_BITS: u32 = 16;
-pub(crate) const CHUNK_IDS: u64 = 1 << CHUNK_BITS;
-const WORDS: usize = (CHUNK_IDS / 64) as usize;
-const BLOCK_WORDS: usize = 8;
-const BLOCKS: usize = WORDS / BLOCK_WORDS;
-pub(crate) const ID_LIMIT: u64 = 1 << 36;
-const CHUNKS: usize = (ID_LIMIT / CHUNK_IDS) as usize;
-pub(crate) const CHUNK_BYTES: u64 = std::mem::size_of::<Chunk>() as u64;
-pub(crate) const TABLE_BYTES: u64 = (CHUNKS * std::mem::size_of::<OnceLock<Box<Chunk>>>()) as u64;
-pub(crate) const LOCATION_BYTES: u64 = 8;
-const LOCATIONS_LABEL: &str = "node-locations";
+const ID_LIMIT: u64 = 1 << 36;
+const NODE_BITS: u32 = 22;
+const POSITION_BITS: u32 = 19;
 
-#[derive(Debug)]
-struct Chunk {
-    words: [AtomicU64; WORDS],
-    base: u64,
-    blocks: [u16; BLOCKS],
-}
-
-impl Chunk {
-    fn new() -> Box<Self> {
-        Box::new(Self {
-            words: std::array::from_fn(|_| AtomicU64::new(0)),
-            base: 0,
-            blocks: [0; BLOCKS],
-        })
-    }
-
-    fn word(&self, index: usize) -> u64 {
-        self.words[index].load(Ordering::Relaxed)
-    }
-
-    fn rank(&mut self) -> u64 {
-        let mut count = 0;
-        for block in 0..BLOCKS {
-            self.blocks[block] = count as u16;
-            count += (block * BLOCK_WORDS..(block + 1) * BLOCK_WORDS)
-                .map(|word| u64::from(self.word(word).count_ones()))
-                .sum::<u64>();
-        }
-        count
-    }
-
-    fn slot(&self, word: usize, bit: u32) -> Option<usize> {
-        let bits = self.word(word);
-        if bits & (1 << bit) == 0 {
-            return None;
-        }
-        let block = word / BLOCK_WORDS;
-        let before = (block * BLOCK_WORDS..word)
-            .map(|word| u64::from(self.word(word).count_ones()))
-            .sum::<u64>()
-            + u64::from((bits & ((1u64 << bit) - 1)).count_ones());
-        Some((self.base + u64::from(self.blocks[block]) + before) as usize)
-    }
-
-    fn restore_words(&self, words: Vec<u64>) {
-        for (word, bits) in self.words.iter().zip(words) {
-            word.store(bits, Ordering::Relaxed);
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct NodeSet {
-    chunks: Box<[OnceLock<Box<Chunk>>]>,
-    reservation: Mutex<Reservation>,
-}
-
-fn position(id: i64) -> Option<(usize, usize, u32)> {
-    let id = u64::try_from(id).ok().filter(|id| *id < ID_LIMIT)?;
-    let within = id % CHUNK_IDS;
-    Some((
-        (id / CHUNK_IDS) as usize,
-        (within / 64) as usize,
-        (within % 64) as u32,
-    ))
-}
-
-impl NodeSet {
-    pub(crate) fn new(memory: &Arc<Budget>) -> Self {
-        Self {
-            chunks: (0..CHUNKS).map(|_| OnceLock::new()).collect(),
-            reservation: Mutex::new(Reservation::forced(memory, TABLE_BYTES as usize)),
-        }
-    }
-
-    pub(crate) fn mark(&self, ids: &[i64]) -> Result<()> {
-        for &id in ids {
-            let (chunk, word, bit) = position(id).ok_or_else(|| {
-                Error::BadInput(format!(
-                    "a way references node {id}, outside the node ids 0 to {ID_LIMIT} a build \
-                     can hold; ids below 0 are edits never uploaded to OSM"
-                ))
-            })?;
-            let word = &self.chunk(chunk).words[word];
-            if word.load(Ordering::Relaxed) & (1 << bit) == 0 {
-                word.fetch_or(1 << bit, Ordering::Relaxed);
-            }
-        }
-        Ok(())
-    }
-
-    fn chunk(&self, index: usize) -> &Chunk {
-        self.chunks[index].get_or_init(|| {
-            self.reservation
-                .lock()
-                .expect("node set reservation")
-                .force_grow(CHUNK_BYTES as usize);
-            Chunk::new()
-        })
-    }
-
-    fn contains(&self, id: i64) -> bool {
-        position(id).is_some_and(|(chunk, word, bit)| {
-            self.chunks[chunk]
-                .get()
-                .is_some_and(|chunk| chunk.word(word) & (1 << bit) != 0)
-        })
-    }
-
-    pub(crate) fn len(&self) -> u64 {
-        self.chunks
-            .par_iter()
-            .filter_map(OnceLock::get)
-            .map(|chunk| {
-                (0..WORDS)
-                    .map(|word| u64::from(chunk.word(word).count_ones()))
-                    .sum::<u64>()
-            })
-            .sum()
-    }
-
-    pub(crate) fn bytes(&self) -> u64 {
-        self.reservation
-            .lock()
-            .expect("node set reservation")
-            .bytes() as u64
-    }
-
-    fn clear(&self, low: u64, high: u64) {
-        let high = high.min(ID_LIMIT);
-        let mut id = low;
-        while id < high {
-            let chunk_index = (id / CHUNK_IDS) as usize;
-            let chunk_end = (chunk_index as u64 + 1) * CHUNK_IDS;
-            let end = high.min(chunk_end);
-            if let Some(chunk) = self.chunks[chunk_index].get() {
-                let mut at = id;
-                while at < end {
-                    let word = ((at % CHUNK_IDS) / 64) as usize;
-                    let word_end = (at / 64 + 1) * 64;
-                    let until = end.min(word_end);
-                    let width = until - at;
-                    let shift = at % 64;
-                    let mask = low_bits(u64::MAX, width as u32) << shift;
-                    chunk.words[word].fetch_and(!mask, Ordering::Relaxed);
-                    at = until;
-                }
-            }
-            id = end;
-        }
-    }
-
-    pub(crate) fn save(&self, scratch: &Arc<Scratch>) -> Result<SpoolFile<ChunkBits>> {
-        self.save_ranked(scratch, &[])
-    }
-
-    fn save_ranked(
-        &self,
-        scratch: &Arc<Scratch>,
-        sparse: &[SparseChunk],
-    ) -> Result<SpoolFile<ChunkBits>> {
-        let mut spool = Spool::create(scratch, "node-set")?;
-        let mut sparse = sparse.iter().peekable();
-        for (index, chunk) in self.chunks.iter().enumerate() {
-            let words = if let Some(chunk) = chunk.get() {
-                (0..WORDS).map(|word| chunk.word(word)).collect()
-            } else if let Some(chunk) = sparse.next_if(|chunk| chunk.index == index) {
-                chunk.words()
-            } else {
-                continue;
-            };
-            spool.write(&ChunkBits {
-                index: index as u64,
-                words,
-            })?;
-        }
-        spool.finish()
-    }
-
-    pub(crate) fn load(memory: &Arc<Budget>, saved: &SpoolFile<ChunkBits>) -> Result<Self> {
-        let set = Self::new(memory);
-        for chunk in saved_chunks(saved)? {
-            let (index, words) = chunk?;
-            set.chunk(index).restore_words(words);
-        }
-        Ok(set)
-    }
-
-    fn rank(&mut self) {
-        let counts = self
-            .chunks
-            .par_iter_mut()
-            .map(|slot| slot.get_mut().map_or(0, |chunk| chunk.rank()))
-            .collect::<Vec<_>>();
-        let mut base = 0;
-        for (slot, count) in self.chunks.iter_mut().zip(counts) {
-            if let Some(chunk) = slot.get_mut() {
-                chunk.base = base;
-            }
-            base += count;
-        }
-    }
-}
-
-#[derive(Debug)]
-struct RankedNodes {
-    sparse: Vec<SparseChunk>,
-    dense: NodeSet,
-}
-
-impl RankedNodes {
-    fn in_memory(mut dense: NodeSet) -> Self {
-        dense.rank();
-        Self {
-            sparse: Vec::new(),
-            dense,
-        }
-    }
-
-    fn mapped(mut dense: NodeSet) -> Result<Self> {
-        let memory = dense.reservation.get_mut().expect("node set reservation");
-        let mut sparse = Vec::new();
-        let mut base = 0;
-        for (index, slot) in dense.chunks.iter_mut().enumerate() {
-            let Some(chunk) = slot.get_mut() else {
-                continue;
-            };
-            let count = chunk.rank();
-            if count == 0 {
-                drop(slot.take());
-                memory.shrink(size_of::<Chunk>());
-            } else if SparseChunk::smaller_than_dense(count) {
-                SparseChunk::append(
-                    &mut sparse,
-                    memory,
-                    index,
-                    base,
-                    count,
-                    (0..WORDS).map(|word| chunk.word(word)),
-                )?;
-                drop(slot.take());
-                memory.shrink(size_of::<Chunk>());
-            } else {
-                chunk.base = base;
-            }
-            base += count;
-        }
-        Ok(Self { sparse, dense })
-    }
-
-    fn restore(memory: &Arc<Budget>, saved: &SpoolFile<ChunkBits>, len: usize) -> Result<Self> {
-        let _decoded_chunk = Reservation::forced(memory, WORDS * size_of::<u64>());
-        let mut dense = NodeSet::new(memory);
-        let mut sparse = Vec::new();
-        let mut base = 0;
-        for chunk in saved_chunks(saved)? {
-            let (index, words) = chunk?;
-            let count = words.iter().map(|word| u64::from(word.count_ones())).sum();
-            if count == 0 {
-                continue;
-            }
-            if SparseChunk::smaller_than_dense(count) {
-                SparseChunk::append(
-                    &mut sparse,
-                    dense.reservation.get_mut().expect("node set reservation"),
-                    index,
-                    base,
-                    count,
-                    words.into_iter(),
-                )?;
-            } else {
-                dense.chunk(index).restore_words(words);
-                let chunk = dense.chunks[index].get_mut().expect("restored node chunk");
-                chunk.rank();
-                chunk.base = base;
-            }
-            base += count;
-        }
-        if usize::try_from(base)? != len {
-            return Err(Error::Decode(
-                "node set does not match its coordinate slots",
-            ));
-        }
-        Ok(Self { sparse, dense })
-    }
-
-    fn save(&self, scratch: &Arc<Scratch>) -> Result<SpoolFile<ChunkBits>> {
-        self.dense.save_ranked(scratch, &self.sparse)
-    }
-
-    fn bytes(&self) -> u64 {
-        self.dense.bytes()
-    }
-
-    fn slot(&self, id: i64) -> Option<usize> {
-        let (chunk, word, bit) = position(id)?;
-        if let Some(chunk) = self.dense.chunks[chunk].get() {
-            return chunk.slot(word, bit);
-        }
-        let at = self
-            .sparse
-            .binary_search_by_key(&chunk, |chunk| chunk.index)
-            .ok()?;
-        self.sparse[at].slot(word, bit)
-    }
-}
-
-#[derive(Debug)]
-struct SparseChunk {
-    index: usize,
-    base: u64,
-    ids: Box<[u16]>,
-}
-
-impl SparseChunk {
-    fn smaller_than_dense(count: u64) -> bool {
-        2 * size_of::<Self>() + count as usize * size_of::<u16>() < size_of::<Chunk>()
-    }
-
-    fn append(
-        chunks: &mut Vec<Self>,
-        memory: &mut Reservation,
-        index: usize,
-        base: u64,
-        count: u64,
-        words: impl Iterator<Item = u64>,
-    ) -> Result<()> {
-        if chunks.len() == chunks.capacity() {
-            let old = chunks.capacity();
-            let growth = old.max(1);
-            let reserved = (old + growth) * size_of::<Self>();
-            memory.force_grow(reserved);
-            chunks.try_reserve_exact(growth).map_err(|_| {
-                Error::OutOfResources("not enough memory for the sparse node directory".into())
-            })?;
-            memory.shrink(old * size_of::<Self>());
-            let actual = chunks.capacity() * size_of::<Self>();
-            memory.force_grow(actual.saturating_sub(reserved));
-            memory.shrink(reserved.saturating_sub(actual));
-        }
-        let count = count as usize;
-        memory.force_grow(count * size_of::<u16>());
-        let mut ids = Vec::new();
-        ids.try_reserve_exact(count).map_err(|_| {
-            Error::OutOfResources("not enough memory for the sparse node IDs".into())
-        })?;
-        for (word, mut bits) in words.enumerate() {
-            while bits != 0 {
-                ids.push(Self::offset(word, bits.trailing_zeros()));
-                bits &= bits - 1;
-            }
-        }
-        chunks.push(Self {
-            index,
-            base,
-            ids: ids.into_boxed_slice(),
-        });
-        Ok(())
-    }
-
-    fn offset(word: usize, bit: u32) -> u16 {
-        (word * u64::BITS as usize + bit as usize) as u16
-    }
-
-    fn slot(&self, word: usize, bit: u32) -> Option<usize> {
-        let before = self.ids.binary_search(&Self::offset(word, bit)).ok()?;
-        Some(self.base as usize + before)
-    }
-
-    fn words(&self) -> Vec<u64> {
-        let mut words = vec![0; WORDS];
-        for &offset in &self.ids {
-            let offset = usize::from(offset);
-            words[offset / u64::BITS as usize] |= 1 << (offset % u64::BITS as usize);
-        }
-        words
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct ChunkBits {
-    index: u64,
-    words: Vec<u64>,
-}
-
-fn saved_chunks(
-    saved: &SpoolFile<ChunkBits>,
-) -> Result<impl Iterator<Item = Result<(usize, Vec<u64>)>>> {
-    let mut previous = None;
-    Ok(saved.reader()?.map(move |chunk| {
-        let ChunkBits { index, words } = chunk?;
-        let index = usize::try_from(index)
-            .ok()
-            .filter(|index| *index < CHUNKS && words.len() == WORDS)
-            .ok_or(Error::Decode("node set chunk out of range"))?;
-        if previous.is_some_and(|previous| previous >= index) {
-            return Err(Error::Decode("node set chunks are out of order"));
-        }
-        previous = Some(index);
-        Ok((index, words))
-    }))
-}
-
-impl Spill for ChunkBits {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.encode_after(&mut Delta::default(), out);
-    }
-
-    fn decode(input: &mut &[u8]) -> Result<Self> {
-        Self::decode_after(&mut Delta::default(), input)
-    }
-
-    fn encode_after(&self, delta: &mut Delta, out: &mut Vec<u8>) {
-        put_delta(out, delta, self.index as i64);
-        put_u64(out, self.words.len() as u64);
-        for word in &self.words {
-            out.extend_from_slice(&word.to_le_bytes());
-        }
-    }
-
-    fn decode_after(delta: &mut Delta, input: &mut &[u8]) -> Result<Self> {
-        let index = get_delta(input, delta)? as u64;
-        let count = usize::try_from(get_u64(input)?)
-            .ok()
-            .filter(|count| *count <= WORDS)
-            .ok_or(Error::Decode("node set chunk too long"))?;
-        let bytes = input
-            .get(..count * 8)
-            .ok_or(Error::Decode("node set chunk truncated"))?;
-        *input = &input[count * 8..];
-        let words = bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|word| u64::from_le_bytes(*word))
-            .collect();
-        Ok(Self { index, words })
-    }
-
-    fn resident_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.words.len() * 8
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Location {
     pub lat_e7: i32,
     pub lon_e7: i32,
 }
 
 impl Location {
+    const MISSING: Self = Self {
+        lat_e7: i32::MIN,
+        lon_e7: i32::MIN,
+    };
+
     pub(crate) fn lat(self) -> f64 {
         degrees(self.lat_e7)
     }
@@ -509,197 +56,111 @@ pub(crate) fn degrees(value: i32) -> f64 {
     1e-9 * (i64::from(value) * 100) as f64
 }
 
-#[derive(Debug)]
-pub(crate) enum Slots {
-    Memory {
-        locations: Vec<Location>,
-        _reservation: Reservation,
-    },
-    Mapped(MappedSlots),
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct NodeRef {
+    position: u64,
+    node: u64,
 }
 
-#[derive(Debug)]
-pub(crate) struct MappedSlots {
-    map: Option<MmapMut>,
-    file: Option<File>,
-    path: PathBuf,
-    len: usize,
-    scratch: Arc<Scratch>,
-    owner: Arc<Owner>,
-    bytes: u64,
+impl Item for NodeRef {
+    const LABEL: &'static str = "node-refs";
+
+    fn bucket(&self) -> u32 {
+        (self.node >> NODE_BITS) as u32
+    }
+
+    fn put(&self, last: &Self, out: &mut Vec<u8>) {
+        put_u64(out, self.position - last.position);
+        put_i64(out, self.node.wrapping_sub(last.node) as i64);
+    }
+
+    fn get(last: &Self, input: &mut &[u8]) -> Result<Self> {
+        Ok(Self {
+            position: last.position.wrapping_add(get_u64(input)?),
+            node: last.node.wrapping_add(get_i64(input)? as u64),
+        })
+    }
 }
 
-impl MappedSlots {
-    fn create(scratch: &Arc<Scratch>, capacity: u64) -> Result<Self> {
-        let bytes = capacity * LOCATION_BYTES;
-        let owner = scratch.owner(LOCATIONS_LABEL);
-        scratch.reserve(&owner, bytes)?;
-        let path = scratch.new_file(LOCATIONS_LABEL);
-        let io = |source| Error::io_path("failed to create node location file", &path, source);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(io)?;
-        file.set_len(bytes).map_err(io)?;
-        let map = if bytes == 0 {
-            None
-        } else {
-            // SAFETY: the file was just created in the build's own scratch
-            // directory and nothing else opens, truncates or maps it; it is
-            // unmapped before it is closed and removed (see Drop).
-            Some(unsafe { MmapMut::map_mut(&file) }.map_err(io)?)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Located {
+    position: u64,
+    location: Location,
+}
+
+impl Item for Located {
+    const LABEL: &'static str = "way-locations";
+
+    fn bucket(&self) -> u32 {
+        (self.position >> POSITION_BITS) as u32
+    }
+
+    fn put(&self, last: &Self, out: &mut Vec<u8>) {
+        let (at, from) = (self.location, last.location);
+        put_i64(out, self.position.wrapping_sub(last.position) as i64);
+        put_i64(out, i64::from(at.lat_e7) - i64::from(from.lat_e7));
+        put_i64(out, i64::from(at.lon_e7) - i64::from(from.lon_e7));
+    }
+
+    fn get(last: &Self, input: &mut &[u8]) -> Result<Self> {
+        let position = last.position.wrapping_add(get_i64(input)? as u64);
+        let mut moved = |from: i32| {
+            Ok::<_, Error>(i32::try_from(
+                i64::from(from).wrapping_add(get_i64(input)?),
+            )?)
         };
         Ok(Self {
-            map,
-            file: Some(file),
-            path,
-            len: 0,
-            scratch: Arc::clone(scratch),
-            owner,
-            bytes,
+            position,
+            location: Location {
+                lat_e7: moved(last.location.lat_e7)?,
+                lon_e7: moved(last.location.lon_e7)?,
+            },
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct NodeRefs {
+    writer: BucketWriter<NodeRef>,
+    next: u64,
+}
+
+impl NodeRefs {
+    pub(super) fn create(scratch: &Arc<Scratch>, memory: &Arc<Budget>, next: u64) -> Result<Self> {
+        Ok(Self {
+            writer: BucketWriter::create(scratch, memory)?,
+            next,
         })
     }
 
-    fn push(&mut self, location: Location) -> Result<()> {
-        let start = self.len * LOCATION_BYTES as usize;
-        let slot = self
-            .map
-            .as_mut()
-            .and_then(|map| map.get_mut(start..start + LOCATION_BYTES as usize))
-            .ok_or(Error::Decode("more node locations than were marked"))?;
-        slot[..4].copy_from_slice(&location.lat_e7.to_le_bytes());
-        slot[4..].copy_from_slice(&location.lon_e7.to_le_bytes());
-        self.len += 1;
+    pub(super) fn next(&self) -> u64 {
+        self.next
+    }
+
+    pub(super) fn push(&mut self, refs: &[i64]) -> Result<()> {
+        for &id in refs {
+            let node = node_id(id).ok_or_else(|| {
+                Error::BadInput(format!(
+                    "a way references node {id}, outside the node ids 0 to {ID_LIMIT} a build \
+                     can hold; ids below 0 are edits never uploaded to OSM"
+                ))
+            })?;
+            self.writer.push(NodeRef {
+                position: self.next,
+                node,
+            })?;
+            self.next += 1;
+        }
         Ok(())
     }
 
-    fn reopen(scratch: &Arc<Scratch>, name: &str, len: usize) -> Result<Self> {
-        let path = scratch.path().join(name);
-        let failed = |source| Error::io_path("failed to reopen node location file", &path, source);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(failed)?;
-        let bytes = file.metadata().map_err(failed)?.len();
-        let needed = u64::try_from(len)?
-            .checked_mul(LOCATION_BYTES)
-            .ok_or(Error::Decode("node coordinates exceed the address space"))?;
-        if bytes < needed {
-            return Err(Error::BadScratch {
-                path: path.clone(),
-                detail: "node location file is shorter than its checkpoint",
-            });
-        }
-        let map = if bytes == 0 {
-            None
-        } else {
-            // SAFETY: the file is in the build's own scratch directory, named
-            // by its checkpoint, and nothing else opens, truncates or maps
-            // it; it is unmapped before it is closed and removed (see Drop).
-            Some(unsafe { MmapMut::map_mut(&file) }.map_err(failed)?)
-        };
-        let owner = scratch.owner(LOCATIONS_LABEL);
-        scratch.adopt(&owner, bytes);
-        Ok(Self {
-            map,
-            file: Some(file),
-            path,
-            len,
-            scratch: Arc::clone(scratch),
-            owner,
-            bytes,
-        })
-    }
-
-    fn advise_random(&self) {
-        if let Some(map) = &self.map {
-            let _ = map.advise(memmap2::Advice::Random);
-        }
-    }
-
-    fn fetch(&self, mut indexes: Vec<usize>) {
-        const PER_PAGE: usize = 4096 / LOCATION_BYTES as usize;
-        const JOINED_PAGES: usize = 4;
-        for index in &mut indexes {
-            *index /= PER_PAGE;
-        }
-        indexes.sort_unstable();
-        indexes.dedup();
-        if let Some(map) = &self.map {
-            for pages in indexes.chunk_by(|page, next| next - page <= JOINED_PAGES) {
-                let start = pages[0] * 4096;
-                let end = ((pages[pages.len() - 1] + 1) * 4096).min(map.len());
-                let _ = map.advise_range(memmap2::Advice::WillNeed, start, end - start);
-            }
-        }
-    }
-
-    fn get(&self, index: usize) -> Location {
-        let start = index * LOCATION_BYTES as usize;
-        let map = self.map.as_ref().expect("a ranked slot is stored");
-        let slot = &map[start..start + LOCATION_BYTES as usize];
-        Location {
-            lat_e7: i32::from_le_bytes(slot[..4].try_into().expect("4 bytes")),
-            lon_e7: i32::from_le_bytes(slot[4..].try_into().expect("4 bytes")),
-        }
+    pub(super) fn finish(self) -> Result<BucketFile<NodeRef>> {
+        self.writer.finish()
     }
 }
 
-impl Drop for MappedSlots {
-    fn drop(&mut self) {
-        drop(self.map.take());
-        drop(self.file.take());
-        self.scratch.remove(&self.owner, &self.path, self.bytes);
-    }
-}
-
-impl Slots {
-    pub(crate) fn new(
-        capacity: u64,
-        in_memory: bool,
-        memory: &Arc<Budget>,
-        scratch: &Arc<Scratch>,
-    ) -> Result<Self> {
-        let mut reservation = Reservation::empty(memory);
-        if in_memory
-            && let Ok(bytes) = usize::try_from(capacity * LOCATION_BYTES)
-            && reservation.try_grow(bytes)
-        {
-            return Ok(Self::Memory {
-                locations: Vec::with_capacity(capacity as usize),
-                _reservation: reservation,
-            });
-        }
-        Ok(Self::Mapped(MappedSlots::create(scratch, capacity)?))
-    }
-
-    fn push(&mut self, location: Location) -> Result<()> {
-        match self {
-            Self::Memory { locations, .. } => {
-                locations.push(location);
-                Ok(())
-            }
-            Self::Mapped(mapped) => mapped.push(location),
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Memory { locations, .. } => locations.len(),
-            Self::Mapped(mapped) => mapped.len,
-        }
-    }
-
-    fn get(&self, index: usize) -> Location {
-        match self {
-            Self::Memory { locations, .. } => locations[index],
-            Self::Mapped(mapped) => mapped.get(index),
-        }
-    }
+fn node_id(id: i64) -> Option<u64> {
+    u64::try_from(id).ok().filter(|id| *id < ID_LIMIT)
 }
 
 #[derive(Debug, Default)]
@@ -737,30 +198,76 @@ impl Entrances {
     }
 }
 
+#[derive(Debug, Default)]
+struct NodeTags {
+    ids: Vec<i64>,
+    ends: Vec<usize>,
+    bytes: Vec<u8>,
+}
+
+impl NodeTags {
+    fn push(&mut self, id: i64, tags: &BTreeMap<String, String>) {
+        put_tags(&mut self.bytes, tags);
+        self.ids.push(id);
+        self.ends.push(self.bytes.len());
+    }
+
+    fn shrink(&mut self) {
+        self.ids.shrink_to_fit();
+        self.ends.shrink_to_fit();
+        self.bytes.shrink_to_fit();
+    }
+
+    fn at(&self, at: usize) -> Result<BTreeMap<String, String>> {
+        let start = at.checked_sub(1).map_or(0, |before| self.ends[before]);
+        get_tags(&mut &self.bytes[start..self.ends[at]])
+    }
+
+    fn get(&self, id: i64) -> Result<Option<BTreeMap<String, String>>> {
+        self.ids
+            .binary_search(&id)
+            .ok()
+            .map(|at| self.at(at))
+            .transpose()
+    }
+
+    fn resident_bytes(&self) -> usize {
+        self.ids.len() * (size_of::<i64>() + size_of::<usize>()) + self.bytes.len()
+    }
+}
+
+type Window = Arc<Mutex<Option<Arc<[Location]>>>>;
+
 #[derive(Debug)]
 pub(crate) struct Locations {
-    set: RankedNodes,
-    slots: Slots,
-    tags: Vec<(i64, BTreeMap<String, String>)>,
+    located: BucketFile<Located>,
+    windows: Mutex<VecDeque<(u32, Window)>>,
+    kept_windows: usize,
+    _memory: Reservation,
+    tags: NodeTags,
     entrances: Entrances,
     saved: Option<Saved>,
 }
 
 #[derive(Debug)]
 struct Saved {
-    set: SpoolFile<ChunkBits>,
     tags: SpoolFile<Tagged>,
     entrances: SpoolFile<EntranceNode>,
-    slots: Option<ScratchFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LocationsState {
-    set: RunState,
+    located: BucketState,
     tags: RunState,
     entrances: RunState,
-    slots: String,
-    len: usize,
+}
+
+impl LocationsState {
+    pub(crate) fn files<'a>(&'a self, scratch: &'a Scratch) -> impl Iterator<Item = PathBuf> + 'a {
+        std::iter::once(self.located.file(scratch))
+            .chain(self.tags.files(scratch))
+            .chain(self.entrances.files(scratch))
+    }
 }
 
 #[derive(Debug)]
@@ -803,80 +310,57 @@ impl Spill for EntranceNode {
 pub(crate) struct LoadStats {
     pub needed: u64,
     pub stored: u64,
-    pub set_bytes: u64,
+    pub ref_bytes: u64,
     pub location_bytes: u64,
-    pub mapped: bool,
     pub tagged: u64,
     pub entrances: u64,
     pub read_bytes: u64,
 }
 
 impl Locations {
+    fn new(
+        located: BucketFile<Located>,
+        mut tags: NodeTags,
+        entrances: Entrances,
+        memory: &Arc<Budget>,
+    ) -> Self {
+        let kept_windows = 2 * rayon::current_num_threads() + 2;
+        let window_bytes = size_of::<Location>() << POSITION_BITS;
+        let windows = located.buckets().count().min(kept_windows);
+        tags.shrink();
+        let bytes = windows * window_bytes + tags.resident_bytes();
+        Self {
+            located,
+            windows: Mutex::default(),
+            kept_windows,
+            _memory: Reservation::forced(memory, bytes),
+            tags,
+            entrances,
+            saved: None,
+        }
+    }
+
     pub(crate) fn save(&mut self, scratch: &Arc<Scratch>) -> Result<LocationsState> {
         if self.saved.is_none() {
-            let set = self.set.save(scratch)?;
             let mut tags = Spool::create(scratch, "node-tags")?;
-            for (id, values) in &self.tags {
-                tags.write(&Tagged(*id, values.clone()))?;
+            for (at, id) in self.tags.ids.iter().enumerate() {
+                tags.write(&Tagged(*id, self.tags.at(at)?))?;
             }
             let mut entrances = Spool::create(scratch, "node-entrances")?;
             for (id, kind) in self.entrances.iter() {
                 entrances.write(&EntranceNode(id, kind.to_string()))?;
             }
-            let slots = match &self.slots {
-                Slots::Memory { locations, .. } => {
-                    let mut file = std::io::BufWriter::with_capacity(
-                        1 << 20,
-                        ScratchFile::create_numbered(scratch, LOCATIONS_LABEL, LOCATIONS_LABEL)?,
-                    );
-                    for location in locations {
-                        std::io::Write::write_all(&mut file, &location.lat_e7.to_le_bytes())?;
-                        std::io::Write::write_all(&mut file, &location.lon_e7.to_le_bytes())?;
-                    }
-                    Some(flushed(file)?)
-                }
-                Slots::Mapped(mapped) => {
-                    if let Some(map) = &mapped.map {
-                        map.flush()?;
-                    }
-                    None
-                }
-            };
             self.saved = Some(Saved {
-                set,
                 tags: tags.finish()?,
                 entrances: entrances.finish()?,
-                slots,
             });
         }
         let saved = self.saved.as_ref().expect("saved");
-        let slots = match (&saved.slots, &self.slots) {
-            (Some(file), _) => file.name(),
-            (None, Slots::Mapped(mapped)) => crate::extsort::file_name(&mapped.path),
-            (None, Slots::Memory { .. }) => unreachable!("coordinates in memory are saved"),
-        };
         Ok(LocationsState {
-            set: saved.set.state(),
+            located: self.located.state(),
             tags: saved.tags.state(),
             entrances: saved.entrances.state(),
-            slots,
-            len: self.slots.len(),
         })
-    }
-
-    pub(crate) fn files(&self, scratch: &Scratch) -> Vec<PathBuf> {
-        let Some(saved) = &self.saved else {
-            return Vec::new();
-        };
-        let mut files = saved.set.state().files(scratch).collect::<Vec<_>>();
-        files.extend(saved.tags.state().files(scratch));
-        files.extend(saved.entrances.state().files(scratch));
-        match (&saved.slots, &self.slots) {
-            (Some(file), _) => files.push(file.path().to_path_buf()),
-            (None, Slots::Mapped(mapped)) => files.push(mapped.path.clone()),
-            (None, Slots::Memory { .. }) => {}
-        }
-        files
     }
 
     pub(crate) fn restore(
@@ -884,69 +368,107 @@ impl Locations {
         memory: &Arc<Budget>,
         state: &LocationsState,
     ) -> Result<Self> {
-        let set_file = SpoolFile::restore(scratch, &state.set)?;
-        let set = RankedNodes::restore(memory, &set_file, state.len)?;
         let tags_file = SpoolFile::<Tagged>::restore(scratch, &state.tags)?;
-        let tags = tags_file
-            .reader()?
-            .map(|tagged| tagged.map(|Tagged(id, tags)| (id, tags)))
-            .collect::<Result<Vec<_>>>()?;
+        let mut tags = NodeTags::default();
+        for tagged in tags_file.reader()? {
+            let Tagged(id, values) = tagged?;
+            tags.push(id, &values);
+        }
         let entrances_file = SpoolFile::<EntranceNode>::restore(scratch, &state.entrances)?;
         let mut entrances = Entrances::default();
         for entrance in entrances_file.reader()? {
             let EntranceNode(id, kind) = entrance?;
             entrances.push(id, &kind);
         }
-        let slots = MappedSlots::reopen(scratch, &state.slots, state.len)?;
-        slots.advise_random();
-        let slots = Slots::Mapped(slots);
-        Ok(Self {
-            set,
-            slots,
-            tags,
-            entrances,
-            saved: Some(Saved {
-                set: set_file,
-                tags: tags_file,
-                entrances: entrances_file,
-                slots: None,
-            }),
-        })
+        let located = BucketFile::restore(scratch, &state.located)?;
+        let mut locations = Self::new(located, tags, entrances, memory);
+        locations.saved = Some(Saved {
+            tags: tags_file,
+            entrances: entrances_file,
+        });
+        Ok(locations)
     }
 
-    pub(crate) fn fetch(&self, ids: impl Iterator<Item = i64>) {
-        if let Slots::Mapped(mapped) = &self.slots {
-            mapped.fetch(ids.filter_map(|id| self.set.slot(id)).collect());
+    fn window(&self, bucket: u32) -> Result<Arc<[Location]>> {
+        let window = {
+            let mut windows = self.windows.lock().expect("windows lock");
+            let kept = windows.iter().position(|(kept, _)| *kept == bucket);
+            let window = kept
+                .and_then(|at| windows.remove(at))
+                .map_or_else(Window::default, |(_, window)| window);
+            windows.push_back((bucket, Arc::clone(&window)));
+            if windows.len() > self.kept_windows {
+                windows.pop_front();
+            }
+            window
+        };
+        let mut window = window.lock().expect("window lock");
+        if let Some(window) = &*window {
+            return Ok(Arc::clone(window));
         }
+        let mut read =
+            std::iter::repeat_n(Location::MISSING, 1 << POSITION_BITS).collect::<Arc<[Location]>>();
+        let slots = Arc::get_mut(&mut read).expect("not shared yet");
+        for block in self.located.bucket(bucket) {
+            for located in items::<Located>(block) {
+                let Located { position, location } = located?;
+                slots[offset(position, POSITION_BITS)] = location;
+            }
+        }
+        Ok(Arc::clone(window.insert(read)))
     }
 
-    pub(crate) fn get(&self, id: i64) -> Option<Location> {
-        self.set.slot(id).map(|slot| self.slots.get(slot))
+    pub(crate) fn from(&self, position: u64) -> LocationReader<'_> {
+        LocationReader {
+            locations: self,
+            position,
+            window: None,
+        }
     }
 
     pub(crate) fn entrance(&self, id: i64) -> Option<&str> {
         self.entrances.get(id)
     }
 
-    pub(crate) fn tags(&self, id: i64) -> Option<&BTreeMap<String, String>> {
-        self.tags
-            .binary_search_by_key(&id, |(node, _)| *node)
-            .ok()
-            .map(|index| &self.tags[index].1)
+    pub(crate) fn tags(&self, id: i64) -> Result<Option<BTreeMap<String, String>>> {
+        self.tags.get(id)
     }
+}
+
+pub(crate) struct LocationReader<'a> {
+    locations: &'a Locations,
+    position: u64,
+    window: Option<(u32, Arc<[Location]>)>,
+}
+
+impl LocationReader<'_> {
+    pub(crate) fn read(&mut self) -> Result<Option<Location>> {
+        let bucket = (self.position >> POSITION_BITS) as u32;
+        let at = offset(self.position, POSITION_BITS);
+        self.position += 1;
+        let window = match &mut self.window {
+            Some((held, window)) if *held == bucket => window,
+            held => &mut held.insert((bucket, self.locations.window(bucket)?)).1,
+        };
+        Ok(Some(window[at]).filter(|location| *location != Location::MISSING))
+    }
+}
+
+fn offset(value: u64, bits: u32) -> usize {
+    (value & ((1 << bits) - 1)) as usize
 }
 
 #[derive(Debug, Default)]
 struct Found {
-    nodes: Vec<(i64, Location)>,
+    nodes: Vec<(u64, Location)>,
     tags: Vec<(i64, BTreeMap<String, String>)>,
-    entrances: Vec<(i64, String)>,
+    entrances: Vec<(u64, String)>,
     first: Option<i64>,
     last: Option<i64>,
     unsorted: Option<(i64, i64)>,
 }
 
-fn find(block: &PrimitiveBlock, set: &NodeSet, tag_ids: &[i64]) -> Found {
+fn find(block: &PrimitiveBlock, mut tag_ids: &[i64]) -> Found {
     let mut found = Found::default();
     let mut visit = |id: i64,
                      lat_e7: i32,
@@ -959,16 +481,22 @@ fn find(block: &PrimitiveBlock, set: &NodeSet, tag_ids: &[i64]) -> Found {
         {
             found.unsorted = Some((last, id));
         }
-        found.first.get_or_insert(id);
+        if found.first.is_none() {
+            found.first = Some(id);
+            tag_ids = &tag_ids[tag_ids.partition_point(|tag_id| *tag_id < id)..];
+        }
         found.last = Some(id);
-        if !set.contains(id) {
+        let Some(node) = node_id(id) else {
             return;
-        }
-        found.nodes.push((id, Location { lat_e7, lon_e7 }));
+        };
+        found.nodes.push((node, Location { lat_e7, lon_e7 }));
         if let Some(kind) = entrance() {
-            found.entrances.push((id, kind));
+            found.entrances.push((node, kind));
         }
-        if tag_ids.binary_search(&id).is_ok() {
+        while tag_ids.first().is_some_and(|tag_id| *tag_id < id) {
+            tag_ids = &tag_ids[1..];
+        }
+        if tag_ids.first() == Some(&id) {
             let tags = tags();
             if !tags.is_empty() {
                 found.tags.push((id, tags));
@@ -1022,25 +550,118 @@ fn unsorted(earlier: i64, later: i64) -> Error {
     ))
 }
 
-pub(crate) fn load(
+struct Join<'a> {
+    refs: &'a [BucketFile<NodeRef>],
+    buckets: std::iter::Peekable<std::vec::IntoIter<u32>>,
+    nodes: Vec<Location>,
+    present: Vec<u64>,
+    waiting: Vec<(u64, String)>,
+    entrances: Entrances,
+    located: BucketWriter<Located>,
+    seen: Vec<AtomicU64>,
+    needed: u64,
+    stored: u64,
+}
+
+impl Join<'_> {
+    fn nodes(&mut self, found: &[(u64, Location)]) -> Result<bool> {
+        let bucket = (found[0].0 >> NODE_BITS) as u32;
+        while self.buckets.peek().is_some_and(|next| *next < bucket) {
+            self.resolve()?;
+        }
+        let wanted = self.buckets.peek() == Some(&bucket);
+        if wanted {
+            for (id, location) in found {
+                let at = offset(*id, NODE_BITS);
+                self.nodes[at] = *location;
+                self.present[at / 64] |= 1 << (at % 64);
+            }
+        }
+        Ok(wanted)
+    }
+
+    fn resolve(&mut self) -> Result<()> {
+        let bucket = self.buckets.next().expect("a bucket is open");
+        let (nodes, present, seen) = (&self.nodes, &self.present, &self.seen);
+        let batch = rayon::current_num_threads() * 4;
+        for refs in self.refs {
+            for blocks in refs.bucket(bucket).chunks(batch) {
+                let located = blocks
+                    .par_iter()
+                    .map(|block| {
+                        let mut located = Vec::new();
+                        for item in items::<NodeRef>(block) {
+                            let NodeRef { position, node } = item?;
+                            let at = offset(node, NODE_BITS);
+                            let bit = 1 << (at % 64);
+                            seen[at / 64].fetch_or(bit, Ordering::Relaxed);
+                            if present[at / 64] & bit != 0 {
+                                located.push(Located {
+                                    position,
+                                    location: nodes[at],
+                                });
+                            }
+                        }
+                        Ok(located)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                for located in located.into_iter().flatten() {
+                    self.located.push(located)?;
+                }
+            }
+        }
+        for (id, kind) in self.waiting.drain(..) {
+            let at = offset(id, NODE_BITS);
+            if self.seen[at / 64].load(Ordering::Relaxed) & (1 << (at % 64)) != 0 {
+                self.entrances.push(id as i64, &kind);
+            }
+        }
+        for (seen, present) in self.seen.iter_mut().zip(&mut self.present) {
+            let seen = std::mem::take(seen.get_mut());
+            self.needed += u64::from(seen.count_ones());
+            self.stored += u64::from((seen & std::mem::take(present)).count_ones());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn load(
     input: &Path,
     node_blobs: &[u64],
-    set: NodeSet,
+    refs: &[BucketFile<NodeRef>],
     tag_ids: &[i64],
-    mut slots: Slots,
+    scratch: &Arc<Scratch>,
+    memory: &Arc<Budget>,
     progress: &Progress,
 ) -> Result<(Locations, LoadStats)> {
-    let needed = set.len();
-    let mut tags = Vec::new();
-    let mut entrances = Entrances::default();
+    let mut buckets = refs
+        .iter()
+        .flat_map(BucketFile::buckets)
+        .collect::<Vec<_>>();
+    buckets.sort_unstable();
+    buckets.dedup();
+    let _window = Reservation::forced(memory, size_of::<Location>() << NODE_BITS);
+    let words = (1 << NODE_BITS) / u64::BITS as usize;
+    let mut join = Join {
+        refs,
+        buckets: buckets.into_iter().peekable(),
+        nodes: vec![Location::default(); 1 << NODE_BITS],
+        present: vec![0; words],
+        waiting: Vec::new(),
+        entrances: Entrances::default(),
+        located: BucketWriter::create(scratch, memory)?,
+        seen: (0..words).map(|_| AtomicU64::default()).collect(),
+        needed: 0,
+        stored: 0,
+    };
+    let mut tags = NodeTags::default();
     let mut last: Option<i64> = None;
-    let mut cleared_to = 0u64;
     let read_bytes = for_each_block(
         input,
         progress,
         BuildStage::NodeJoin,
         Some(node_blobs),
-        |_, block| Ok(find(&block, &set, tag_ids)),
+        |_, block| Ok(find(&block, tag_ids)),
         |found| {
             if let Some((earlier, later)) = found.unsorted {
                 return Err(unsorted(earlier, later));
@@ -1051,215 +672,147 @@ pub(crate) fn load(
                 return Err(unsorted(last, first));
             }
             last = found.last.or(last);
-            for (id, location) in found.nodes {
-                let id = id as u64;
-                set.clear(cleared_to, id);
-                cleared_to = id + 1;
-                slots.push(location)?;
+            for (id, values) in &found.tags {
+                tags.push(*id, values);
             }
-            tags.extend(found.tags);
-            for (id, kind) in found.entrances {
-                entrances.push(id, &kind);
+            let mut entrances = found.entrances.into_iter().peekable();
+            for nodes in found
+                .nodes
+                .chunk_by(|(one, _), (next, _)| one >> NODE_BITS == next >> NODE_BITS)
+            {
+                let wanted = join.nodes(nodes)?;
+                let last = nodes[nodes.len() - 1].0;
+                while let Some(entrance) = entrances.next_if(|(id, _)| *id <= last) {
+                    if wanted {
+                        join.waiting.push(entrance);
+                    }
+                }
             }
             Ok(())
         },
     )?;
-    set.clear(cleared_to, ID_LIMIT);
-    if let Slots::Mapped(mapped) = &slots {
-        mapped.advise_random();
+    while join.buckets.peek().is_some() {
+        join.resolve()?;
     }
-    let mapped = matches!(slots, Slots::Mapped(_));
-    let set = if mapped {
-        RankedNodes::mapped(set)?
-    } else {
-        RankedNodes::in_memory(set)
-    };
+    let located = join.located.finish()?;
     let stats = LoadStats {
-        needed,
-        stored: slots.len() as u64,
-        set_bytes: set.bytes(),
-        location_bytes: needed * LOCATION_BYTES,
-        mapped,
-        tagged: tags.len() as u64,
-        entrances: entrances.ids.len() as u64,
+        needed: join.needed,
+        stored: join.stored,
+        ref_bytes: refs.iter().map(BucketFile::written_bytes).sum(),
+        location_bytes: located.written_bytes(),
+        tagged: tags.ids.len() as u64,
+        entrances: join.entrances.ids.len() as u64,
         read_bytes,
     };
-    Ok((
-        Locations {
-            set,
-            slots,
-            tags,
-            entrances,
-            saved: None,
-        },
-        stats,
-    ))
+    Ok((Locations::new(located, tags, join.entrances, memory), stats))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::test_support::TempDir;
+    use super::{
+        super::test_pbf::{node, write_pbf},
+        *,
+    };
+    use crate::{builder::progress::TerminalObserver, test_support::TempDir};
 
-    fn ranked(ids: &[i64]) -> NodeSet {
-        let set = NodeSet::new(&Budget::unlimited());
-        set.mark(ids).expect("mark");
-        set
+    fn refs(scratch: &Arc<Scratch>, start: u64, ids: &[i64]) -> BucketFile<NodeRef> {
+        let mut refs = NodeRefs::create(scratch, &Budget::new(0), start).expect("refs");
+        refs.push(ids).expect("push");
+        assert_eq!(refs.next(), start + ids.len() as u64);
+        refs.finish().expect("finish")
     }
 
     #[test]
-    fn a_marked_id_is_found_at_its_rank_across_words_blocks_and_chunks() {
-        let ids = [
-            0,
-            1,
-            63,
-            64,
-            511,
-            512,
-            65_535,
-            65_536,
-            1 << 33,
-            (1 << 36) - 1,
+    fn refs_get_their_nodes_back_in_the_order_they_were_written() {
+        let dir = TempDir::new("node-join");
+        let input = dir.join("nodes.osm.pbf");
+        let far = 1 << 33;
+        let ids = [1, 2, 64, (1 << 22) - 1, 1 << 22, 3 << 22, far];
+        let nodes = ids.map(|id| {
+            let tags: &[(&str, &str)] = match id {
+                1 => &[("addr:housenumber", "1")],
+                2 | 64 => &[("entrance", "main")],
+                far_id if far_id == far => &[("addr:housenumber", "9"), ("shop", "tea")],
+                _ => &[],
+            };
+            node(id, (id % 97) as f64 / 10.0, -((id % 89) as f64), tags)
+        });
+        write_pbf(&input, &[nodes.into()]);
+        let scratch = Scratch::create(dir.join("scratch")).expect("scratch");
+        let memory = Budget::new(0);
+        let missing = [3, 9 << 22, (1 << 36) - 1];
+        let ways = [far, 1, missing[0], 1 << 22, missing[1], 64, 1, 3 << 22];
+        let members = [missing[2], (1 << 22) - 1, 64];
+        let written = [
+            refs(&scratch, 0, &ways),
+            refs(&scratch, ways.len() as u64, &members),
         ];
-        let set = ranked(&ids);
-        set.mark(&[64, 0]).expect("repeat");
-        assert_eq!(set.len(), ids.len() as u64);
-        assert!(set.mark(&[-1]).is_err());
-        assert!(set.mark(&[1 << 36]).is_err());
-        let set = RankedNodes::in_memory(set);
-        for (rank, id) in ids.iter().enumerate() {
-            assert_eq!(set.slot(*id), Some(rank), "{id}");
-        }
-        for id in [2, 62, 65, 513, 65_537, 1 << 32] {
-            assert_eq!(set.slot(id), None, "{id}");
-        }
-    }
-
-    #[test]
-    fn clearing_unmarks_exactly_the_range() {
-        let ids = (0..200_000).step_by(7).collect::<Vec<i64>>();
-        let set = ranked(&ids);
-        set.clear(14, 130_000);
-        for id in &ids {
-            let kept = *id < 14 || *id >= 130_000;
-            assert_eq!(set.contains(*id), kept, "{id}");
-        }
-    }
-
-    #[test]
-    fn compact_node_ranks_survive_both_checkpoint_representations() {
-        let dir = TempDir::new("compact-locations");
-        let scratch = Scratch::create(dir.join("scratch")).expect("scratch");
-        let memory = Budget::unlimited();
-        let chunk = i64::try_from(CHUNK_IDS).expect("chunk width");
-        let last = i64::try_from(ID_LIMIT - 1).expect("last node ID");
-        let mut ids = (0..chunk / 8).collect::<Vec<_>>();
-        ids.extend([chunk, chunk + 63, chunk + 64, 3 * chunk - 1, last]);
-        let missing = [chunk + 65, 9 * chunk + 511];
-        let set = NodeSet::new(&memory);
-        set.mark(&ids).expect("mark");
-        set.mark(&missing).expect("mark missing references");
-        for id in missing {
-            let id = u64::try_from(id).expect("positive node ID");
-            set.clear(id, id + 1);
-        }
-        let before = set.bytes();
-        let legacy = set.save(&scratch).expect("dense checkpoint");
-        let assert_ranks = |nodes: &RankedNodes| {
-            for (rank, &id) in ids.iter().enumerate() {
-                assert_eq!(nodes.slot(id), Some(rank), "{id}");
+        let progress = Progress::new(Arc::new(TerminalObserver::new()), Arc::default());
+        let mut blobs = Vec::new();
+        for_each_block(
+            &input,
+            &progress,
+            BuildStage::Scan,
+            None,
+            |offset, _| Ok(offset),
+            |offset| {
+                blobs.push(offset);
+                Ok(())
+            },
+        )
+        .expect("scan");
+        let (mut locations, stats) = load(
+            &input,
+            &blobs,
+            &written,
+            &[1, 64, far],
+            &scratch,
+            &memory,
+            &progress,
+        )
+        .expect("load");
+        assert_eq!((stats.needed, stats.stored, stats.entrances), (9, 6, 1));
+        let state = locations.save(&scratch).expect("save");
+        let restored = Locations::restore(&scratch, &memory, &state).expect("restore");
+        for locations in [&locations, &restored] {
+            let mut reader = locations.from(0);
+            for wanted in [&ways[..], &members] {
+                for id in wanted {
+                    let found = reader.read().expect("read");
+                    let expected = (!missing.contains(id)).then(|| Location {
+                        lat_e7: (id % 97) as i32 * 1_000_000,
+                        lon_e7: -(id % 89) as i32 * 10_000_000,
+                    });
+                    assert_eq!(found, expected, "{id}");
+                }
             }
-            for id in missing.into_iter().chain([-1, chunk - 1, last + 1]) {
-                assert_eq!(nodes.slot(id), None, "{id}");
-            }
-        };
-
-        let compact = RankedNodes::mapped(set).expect("compact nodes");
-        assert!(compact.bytes() < before);
-        assert_eq!(compact.bytes(), memory.used() as u64);
-        assert_ranks(&compact);
-        let compact_saved = compact.save(&scratch).expect("compact checkpoint");
-        drop(compact);
-        assert_eq!(memory.used(), 0);
-
-        for saved in [&legacy, &compact_saved] {
-            let restored = RankedNodes::restore(&memory, saved, ids.len()).expect("restore ranks");
-            assert_eq!(restored.bytes(), memory.used() as u64);
-            assert_ranks(&restored);
-            assert!(matches!(
-                RankedNodes::restore(&memory, saved, ids.len() + 1),
-                Err(Error::Decode(
-                    "node set does not match its coordinate slots"
-                ))
-            ));
+            assert_eq!(locations.entrance(64), Some("main"));
+            assert_eq!(locations.entrance(2), None, "no way uses it");
+            let number = |id| {
+                let tags = locations.tags(id).expect("tags")?;
+                assert_eq!(tags.len(), 1, "address tags only");
+                tags.get("addr:housenumber").cloned()
+            };
+            assert_eq!(
+                [1, 64, far].map(number),
+                [Some("1".into()), None, Some("9".into())]
+            );
         }
-        let dense = NodeSet::load(&memory, &compact_saved).expect("read saved bitmap");
-        assert_ranks(&RankedNodes::in_memory(dense));
-    }
-
-    #[test]
-    fn a_coordinate_checkpoint_rejects_duplicate_node_chunks() {
-        let dir = TempDir::new("duplicate-node-chunk");
-        let scratch = Scratch::create(dir.join("scratch")).expect("scratch");
-        let mut spool = Spool::create(&scratch, "node-set").expect("spool");
-        let mut chunk = ChunkBits {
-            index: 0,
-            words: vec![0; WORDS],
-        };
-        chunk.words[0] = 1;
-        spool.write(&chunk).expect("first chunk");
-        spool.write(&chunk).expect("duplicate chunk");
-        let saved = spool.finish().expect("checkpoint");
-        let memory = Budget::unlimited();
-        assert!(matches!(
-            RankedNodes::restore(&memory, &saved, 1),
-            Err(Error::Decode("node set chunks are out of order"))
-        ));
+        drop((locations, restored));
         assert_eq!(memory.used(), 0);
     }
 
     #[test]
-    fn mapped_slots_read_back_what_was_written() {
-        let dir = TempDir::new("locations");
+    fn a_node_id_no_build_can_hold_is_refused() {
+        let dir = TempDir::new("node-ids");
         let scratch = Scratch::create(dir.join("scratch")).expect("scratch");
-        let mut slots = Slots::new(3, true, &Budget::new(0), &scratch).expect("slots");
-        assert!(matches!(slots, Slots::Mapped(_)));
-        for value in [-900_000_000, 0, 1_800_000_000] {
-            slots
-                .push(Location {
-                    lat_e7: value / 2,
-                    lon_e7: value,
-                })
-                .expect("push");
-        }
-        assert!(
-            slots
-                .push(Location {
-                    lat_e7: 0,
-                    lon_e7: 0
-                })
-                .is_err()
-        );
-        assert_eq!(
-            slots.get(2),
-            Location {
-                lat_e7: 900_000_000,
-                lon_e7: 1_800_000_000
-            }
-        );
-        assert_eq!(slots.get(0).lon_e7, -900_000_000);
-        let Slots::Mapped(mapped) = &slots else {
-            unreachable!("mapped above");
-        };
-        let path = mapped.path.clone();
-        assert!(path.exists());
-        drop(slots);
-        assert!(!path.exists());
+        let mut refs = NodeRefs::create(&scratch, &Budget::new(0), 0).expect("refs");
+        assert!(refs.push(&[-1]).is_err());
+        assert!(refs.push(&[1 << 36]).is_err());
     }
 
     #[test]
     fn degrees_match_what_osmpbf_reads_off_a_node() {
-        use super::super::test_pbf::{node, write_pbf};
         let dir = TempDir::new("degrees");
         let path = dir.join("node.osm.pbf");
         write_pbf(&path, &[vec![node(1, -36.848_459_7, 174.763_331_5, &[])]]);
