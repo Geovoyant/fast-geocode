@@ -47,9 +47,10 @@ use app::App;
 use home::Home;
 use job::{BuildInput, BuildJob, BuildOptions, BuildRequest};
 use regions::Region;
+use tikv_jemallocator::Jemalloc;
 
 #[global_allocator]
-static ALLOCATOR: CountingAlloc<mimalloc::MiMalloc> = CountingAlloc::new(mimalloc::MiMalloc);
+static ALLOCATOR: CountingAlloc<Jemalloc> = CountingAlloc::new(Jemalloc);
 
 #[derive(Parser)]
 #[command(

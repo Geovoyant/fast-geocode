@@ -24,6 +24,16 @@ use crate::{
 const TUPLES_PER_TASK: u32 = 4096;
 const BLOCKS_PER_TASK: u64 = 16;
 const NAMED_SHARE: f64 = 0.2;
+const MADE_FROM: [&str; 8] = [
+    pack::MANIFEST_SECTION,
+    "records/",
+    "context/",
+    pack::COUNTRY_CODES_SECTION,
+    pack::SUBDIVISION_CODES_SECTION,
+    pack::PLATE_CODES_SECTION,
+    pack::LANGUAGE_NAMES_SECTION,
+    pack::EXTENTS_SECTION,
+];
 const NAMED_ROW: RowIndex = RowIndex::MAX;
 
 const MAGIC: &[u8; 8] = b"OGPLACES";
@@ -572,9 +582,14 @@ pub fn build(pack: &pack::Reader) -> Result<Builder> {
     Ok(builder)
 }
 
+pub fn fingerprint(pack: &pack::Reader) -> u64 {
+    pack.container()
+        .fingerprint_of(|section| MADE_FROM.iter().any(|prefix| section.starts_with(prefix)))
+}
+
 pub fn load(pack: &pack::Reader) -> Result<Reader> {
     let path = sidecar_path(pack.path());
-    let fingerprint = pack.container().fingerprint();
+    let fingerprint = fingerprint(pack);
     if let Ok(table) = Reader::open(&path, fingerprint) {
         return Ok(table);
     }
@@ -1234,9 +1249,15 @@ mod tests {
             assert!(path.exists(), "written beside the Pack");
 
             Builder::default().write(&path, 1).expect("stale");
-            assert!(Reader::open(&path, pack.container().fingerprint()).is_err());
+            assert!(Reader::open(&path, fingerprint(&pack)).is_err());
             let searcher = crate::search::TextSearcher::open(&dir).expect("searcher");
             assert_eq!(searcher.place_table().len(), 1, "rebuilt for this Pack");
+
+            let mut later = crate::container::Writer::append(pack.path()).expect("append");
+            later.add("structured/later", 1, b"later").expect("add");
+            later.finish().expect("finish");
+            let pack = pack::Reader::open(&dir).expect("pack");
+            assert!(Reader::open(&path, fingerprint(&pack)).is_ok());
         }
 
         #[test]
@@ -1282,7 +1303,7 @@ mod tests {
             assert_eq!(nesting(), PlaceNesting::Unchecked);
             assert!(!path.exists(), "no table is written beside the Pack");
 
-            let fingerprint = pack.container().fingerprint();
+            let fingerprint = fingerprint(&pack);
             let write = |fingerprint| {
                 build(&pack)
                     .expect("build")

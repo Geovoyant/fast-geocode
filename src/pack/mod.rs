@@ -811,7 +811,6 @@ impl Writer {
         } = &mut self;
         let stopped =
             || Error::Inconsistent("a commit worker stopped before its batch ended".into());
-        let parallel_text = rayon::current_thread_index().is_none();
         std::thread::scope(|scope| -> Result<()> {
             let (to_named, named_batches) = std::sync::mpsc::sync_channel::<NamedBatch>(1);
             let (to_index, text_batches) =
@@ -850,7 +849,7 @@ impl Writer {
             });
             let indexed = scope.spawn(move || {
                 for documents in text_batches {
-                    let result = text.add_batch(documents, parallel_text);
+                    let result = text.add_batch(documents);
                     let failed = result.is_err();
                     if report_indexed.send(result).is_err() || failed {
                         break;
@@ -1959,7 +1958,7 @@ impl crate::parse::lattice::LatticeTagger {
         let tagger = Self::from_container(pack.container())?;
         let table = places::Reader::open_if_current(
             &places::sidecar_path(pack.path()),
-            pack.container().fingerprint(),
+            places::fingerprint(&pack),
         )?;
         Ok(match table {
             Some(table) => tagger.with_places(std::sync::Arc::new(table)),
@@ -2354,7 +2353,7 @@ mod tests {
             &PostcodeAreas::default(),
             None,
         );
-        text.add_batch(vec![document], false).expect("add document");
+        text.add_batch(vec![document]).expect("add document");
         (scratch, budget, text)
     }
 

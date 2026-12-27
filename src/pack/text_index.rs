@@ -3,11 +3,10 @@ use std::{
     collections::{BTreeSet, HashMap},
     fmt, fs, io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use crate::error::{Error, IoPathExt, Result};
-use rayon::prelude::*;
 use rstar::{RTree, primitives::GeomWithData};
 use tantivy::{
     Index, IndexWriter, ReloadPolicy, TantivyDocument,
@@ -135,7 +134,7 @@ impl WriterState {
 }
 
 pub struct Writer {
-    writers: Option<(Vec<IndexWriter>, Reservation)>,
+    writers: Option<(Vec<IndexWriter<Queued>>, Reservation)>,
     budget: Arc<Budget>,
     memory_bytes: usize,
     parts: Vec<Index>,
@@ -145,14 +144,15 @@ pub struct Writer {
     chunk_documents: u64,
     document_count: u64,
     committed: u64,
-    group: Option<(Box<Document>, Numbers)>,
+    group: Option<Prepared>,
     merged: bool,
 }
 
 #[derive(Debug)]
-pub enum Prepared {
-    Document(TantivyDocument),
-    Address(Box<Document>, Numbers),
+pub struct Prepared {
+    document: Box<Document>,
+    numbers: Numbers,
+    address: bool,
 }
 
 pub const PARCEL_LAYER: &str = "parcel";
@@ -161,16 +161,47 @@ const PARCEL_NUMBER_FIELD: &str = "parcel_number";
 
 impl Prepared {
     pub fn mark_parcel(&mut self) {
-        if let Prepared::Address(document, _) = self {
-            document.layers.push(PARCEL_LAYER.to_string());
+        if self.address {
+            self.document.layers.push(PARCEL_LAYER.to_string());
         }
     }
 
-    fn into_document(self, fields: &Fields) -> TantivyDocument {
-        match self {
-            Self::Document(document) => document,
-            Self::Address(document, numbers) => fields.to_tantivy_document(&document, numbers),
-        }
+    fn joins(&self, group: &Self) -> bool {
+        self.address
+            && group.document.record_id + group.document.record_count == self.document.record_id
+            && group.document.record_count < MAX_GROUP_RECORDS
+            && group.document.same_group(&self.document)
+    }
+
+    fn join(&mut self, address: Self) {
+        let group = &mut self.document;
+        group.record_count += 1;
+        group.extent = match (group.extent, address.document.extent) {
+            (Some(group), Some(address)) => Some(group.union(address)),
+            (group, address) => group.or(address),
+        };
+        self.numbers.join(address.numbers);
+    }
+}
+
+#[derive(Debug)]
+struct Queued {
+    prepared: Prepared,
+    fields: Fields,
+    rendered: OnceLock<TantivyDocument>,
+}
+
+impl tantivy::Document for Queued {
+    type Value<'a> = <TantivyDocument as tantivy::Document>::Value<'a>;
+    type FieldsValuesIter<'a> = <TantivyDocument as tantivy::Document>::FieldsValuesIter<'a>;
+
+    fn iter_fields_and_values(&self) -> Self::FieldsValuesIter<'_> {
+        let Prepared {
+            document, numbers, ..
+        } = &self.prepared;
+        self.rendered
+            .get_or_init(|| self.fields.to_tantivy_document(document, numbers))
+            .iter_fields_and_values()
     }
 }
 
@@ -410,7 +441,7 @@ impl Writer {
         })
     }
 
-    fn writers(&mut self) -> Result<&mut Vec<IndexWriter>> {
+    fn writers(&mut self) -> Result<&mut Vec<IndexWriter<Queued>>> {
         if self.writers.is_none() {
             let mut memory = Reservation::empty(&self.budget);
             memory.force_grow(self.memory_bytes);
@@ -429,61 +460,40 @@ impl Writer {
         Ok(&mut self.writers.as_mut().expect("writers created").0)
     }
 
-    pub(crate) fn add_batch(&mut self, documents: Vec<Prepared>, parallel: bool) -> Result<()> {
-        let mut group = self.group.take();
-        let mut ready = Vec::with_capacity(documents.len() + usize::from(group.is_some()));
+    pub(crate) fn add_batch(&mut self, documents: Vec<Prepared>) -> Result<()> {
         for document in documents {
-            match document {
-                Prepared::Document(document) => {
-                    if let Some((closed, numbers)) = group.take() {
-                        ready.push(Prepared::Address(closed, numbers));
-                    }
-                    ready.push(Prepared::Document(document));
-                }
-                Prepared::Address(document, numbers) => {
-                    if let Some((open, group_numbers)) = &mut group
-                        && open.record_id + open.record_count == document.record_id
-                        && open.record_count < MAX_GROUP_RECORDS
-                        && open.same_group(&document)
-                    {
-                        open.record_count += 1;
-                        open.extent = match (open.extent, document.extent) {
-                            (Some(group), Some(address)) => Some(group.union(address)),
-                            (group, address) => group.or(address),
-                        };
-                        group_numbers.join(numbers);
-                    } else if let Some((closed, numbers)) = group.replace((document, numbers)) {
-                        ready.push(Prepared::Address(closed, numbers));
-                    }
-                }
+            if let Some(group) = &mut self.group
+                && document.joins(group)
+            {
+                group.join(document);
+                continue;
+            }
+            self.close_group()?;
+            if document.address {
+                self.group = Some(document);
+            } else {
+                self.add_document(document)?;
             }
         }
-        let fields = &self.fields;
-        let render = |document: Prepared| document.into_document(fields);
-        let converted: Vec<_> = if parallel && ready.len() > 1 {
-            ready.into_par_iter().map(render).collect()
-        } else {
-            ready.into_iter().map(render).collect()
-        };
-        for document in converted {
-            self.add_document(document)?;
-        }
-        self.group = group;
         Ok(())
     }
 
-    fn add_document(&mut self, document: TantivyDocument) -> Result<()> {
+    fn add_document(&mut self, prepared: Prepared) -> Result<()> {
         let parts = self.parts.len() as u64;
         let part = (self.document_count / self.chunk_documents % parts) as usize;
-        self.writers()?[part].add_document(document)?;
+        let queued = Queued {
+            prepared,
+            fields: self.fields,
+            rendered: OnceLock::new(),
+        };
+        self.writers()?[part].add_document(queued)?;
         self.document_count += 1;
         Ok(())
     }
 
     fn close_group(&mut self) -> Result<()> {
-        if let Some((group, numbers)) = self.group.take() {
-            let document = Prepared::Address(group, numbers).into_document(&self.fields);
-            self.add_document(document)?;
+        if let Some(group) = self.group.take() {
+            self.add_document(group)?;
         }
         Ok(())
     }
@@ -704,9 +714,10 @@ impl Fields {
             country_code,
         );
         let numbers = Numbers::of(&document);
-        match record {
-            Record::Address(_) => Prepared::Address(Box::new(document), numbers),
-            _ => Prepared::Document(self.to_tantivy_document(&document, numbers)),
+        Prepared {
+            document: Box::new(document),
+            numbers,
+            address: matches!(record, Record::Address(_)),
         }
     }
 
@@ -738,7 +749,7 @@ impl Fields {
         }
     }
 
-    fn to_tantivy_document(self, projected: &Document, numbers: Numbers) -> TantivyDocument {
+    fn to_tantivy_document(self, projected: &Document, numbers: &Numbers) -> TantivyDocument {
         let place = projected
             .layers
             .iter()
@@ -750,7 +761,7 @@ impl Fields {
     fn write_document(
         self,
         projected: &Document,
-        numbers: Numbers,
+        numbers: &Numbers,
         place: bool,
     ) -> TantivyDocument {
         let mut document = TantivyDocument::default();
@@ -770,15 +781,15 @@ impl Fields {
                 street,
                 unique_words(&projected.streets.join(" ")).as_deref(),
             );
-            for term in numbers.terms {
-                document.add_text(number, &term);
+            for term in &numbers.terms {
+                document.add_text(number, term);
             }
             if let Some(extent) = projected.extent {
                 self.add_extent(&mut document, extent);
             }
             return document;
         }
-        let units = unique_parts(numbers.units);
+        let units = unique_parts(numbers.units.clone());
         let content_text = std::iter::once(projected.content_text.as_str())
             .chain(units.iter().map(String::as_str))
             .filter(|part| !part.is_empty())
@@ -796,7 +807,7 @@ impl Fields {
             self.street_text,
             unique_words(&projected.streets.join(" ")).as_deref(),
         );
-        let terms = numbers.terms.into_iter().collect::<BTreeSet<_>>();
+        let terms = numbers.terms.iter().collect::<BTreeSet<_>>();
         for term in &terms {
             document.add_text(self.address_number, term);
         }

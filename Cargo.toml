@@ -156,10 +156,6 @@ libc = "0.2"
 # Checks a downloaded extract against the MD5 sum Geofabrik publishes.
 md-5 = { version = "0.11.0", optional = true }
 memmap2 = "0.9"
-# The global allocator, with a heap per thread. Version 2, the
-# long-deployed line: the crate's default, version 3, crashed a Germany build
-# with a null read in its arena bitmap (`mi_bitmap_try_find_and_claim`).
-mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
 num-bigint = "0.4"
 num-rational = "0.4"
 num-traits = "0.2"
@@ -193,6 +189,9 @@ tantivy = "0.25.0"
 # query word may be a typo of. Tantivy's own fuzzy query has no prefix length.
 tantivy-fst = "0.5"
 thiserror = "2"
+# The global allocator. A build frees on other threads than it allocates on, and
+# this one hands that memory back.
+tikv-jemallocator = "0.6.1"
 tokio = { version = "1.45", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 # Stop token shared by the server and its jobs. Already in the tree through
 # tower-http.

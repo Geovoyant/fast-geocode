@@ -5246,6 +5246,12 @@ mod tests {
         assert_eq!(report.imports[0].accepted, 4);
         assert_eq!(report.imports[0].duplicates, 1);
         assert_eq!(report.imports[0].disputes, 0);
+        let built = crate::pack::Reader::open(&pack).expect("Pack");
+        crate::pack::places::Reader::open(
+            &crate::pack::places::sidecar_path(built.path()),
+            crate::pack::places::fingerprint(&built),
+        )
+        .expect("the finished Pack's place table");
         let searcher = TextSearcher::open(&pack).expect("searcher");
         for (area, id) in [("字広畑", "parcels:row:1"), ("字田中", "parcels:row:2")] {
             let hits = searcher

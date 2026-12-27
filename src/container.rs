@@ -301,8 +301,12 @@ impl Container {
     }
 
     pub fn fingerprint(&self) -> u64 {
+        self.fingerprint_of(|_| true)
+    }
+
+    pub(crate) fn fingerprint_of(&self, covers: impl Fn(&str) -> bool) -> u64 {
         let mut hasher = Xxh3::new();
-        for (name, info) in self.sections.iter() {
+        for (name, info) in self.sections.iter().filter(|(name, _)| covers(name)) {
             hasher.update(name.as_bytes());
             hasher.update(&[0]);
             hasher.update(&info.version.to_le_bytes());
