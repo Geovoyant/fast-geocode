@@ -359,7 +359,6 @@ impl Drop for Run {
 
 #[derive(Debug)]
 pub(super) struct RunWriter {
-    label: String,
     run: Run,
     file: Option<File>,
 }
@@ -367,7 +366,6 @@ pub(super) struct RunWriter {
 impl RunWriter {
     pub(super) fn new(scratch: &Arc<Scratch>, owner: &Arc<Owner>) -> Self {
         Self {
-            label: owner.label().to_string(),
             run: Run {
                 scratch: Arc::clone(scratch),
                 owner: Arc::clone(owner),
@@ -381,10 +379,6 @@ impl RunWriter {
             },
             file: None,
         }
-    }
-
-    pub(super) fn set_depth(&mut self, depth: u64) {
-        self.run.depth = depth;
     }
 
     pub(super) fn write(&mut self, mut frame: Frame) -> std::result::Result<(), Failure> {
@@ -408,7 +402,7 @@ impl RunWriter {
             .is_none_or(|chunk| chunk.bytes > 0 && chunk.bytes + bytes > CHUNK_BYTES);
         if rotate || self.file.is_none() {
             self.file = None;
-            let path = scratch.new_file(&self.label);
+            let path = scratch.new_file(self.run.owner.label());
             let file = scratch.create_file(&path);
             self.run.chunks.push_back(Chunk {
                 path,
@@ -495,7 +489,7 @@ impl<T: Spill> Stream<T> {
     }
 
     pub(super) fn set_depth(&mut self, depth: u64) {
-        self.writer.set_depth(depth);
+        self.writer.run.depth = depth;
     }
 
     pub(super) fn push(&mut self, item: &T) -> std::result::Result<(), Failure> {

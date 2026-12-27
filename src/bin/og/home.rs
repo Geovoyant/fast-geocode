@@ -5,11 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use fast_geocode::{
-    builder::BuilderReport,
-    pack::{AUDIT_DIR, BUILD_REPORT_FILE, Reader},
-    record::Layer,
-};
+use fast_geocode::{bench::read_build_report, pack::Reader, record::Layer};
 use serde::{Deserialize, Serialize};
 
 use crate::regions::{self, Region};
@@ -160,12 +156,7 @@ impl PackInfo {
     pub(crate) fn read(dir: &Path) -> Result<Self> {
         let reader = Reader::open(dir)?;
         let manifest = reader.manifest();
-        let report = reader
-            .path()
-            .parent()
-            .map(|generation| generation.join(AUDIT_DIR).join(BUILD_REPORT_FILE))
-            .and_then(|path| fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<BuilderReport>(&bytes).ok());
+        let report = read_build_report(reader.path()).ok().flatten();
         let regions: Vec<&'static Region> = report
             .as_ref()
             .map(|report| {
@@ -227,11 +218,8 @@ pub(crate) struct BuildRecord {
     pub memory_budget_bytes: u64,
     pub threads: usize,
     pub finished_at: i64,
-    #[serde(default)]
     pub pack_format: u32,
-    #[serde(default)]
     pub openaddresses: bool,
-    #[serde(default)]
     pub overture: bool,
 }
 
@@ -253,8 +241,7 @@ pub(crate) fn estimate(
         .iter()
         .filter(|record| record.input_bytes > 0 && input_bytes > 0)
         .filter(|record| {
-            (fast_geocode::pack::MIN_PACK_SCHEMA_VERSION..=fast_geocode::pack::PACK_SCHEMA_VERSION)
-                .contains(&record.pack_format)
+            record.pack_format == fast_geocode::pack::PACK_SCHEMA_VERSION
                 && record.openaddresses == openaddresses
                 && !record.overture
         })

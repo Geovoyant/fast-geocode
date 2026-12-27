@@ -431,7 +431,7 @@
         "type": "string"
       },
       "ForwardBatch": {
-        "description": "A forward batch's answer: one result per item, in input order.\n\nMirrors the body `http::batch` renders, as [`Problem`] mirrors its own;\nthe contract tests hold the two together.",
+        "description": "A forward batch's answer: one result per item, in input order.",
         "properties": {
           "results": {
             "items": {
@@ -594,15 +594,30 @@
             "minLength": 1,
             "type": "string"
           },
+          "bbox": {
+            "description": "`min_lon,min_lat,max_lon,max_lat`.",
+            "example": "-79.64,43.58,-79.12,43.86",
+            "type": "string"
+          },
           "country": {
             "description": "ISO 3166-1 alpha-2 codes, comma-separated.",
             "example": "CA",
+            "type": "string"
+          },
+          "focus": {
+            "description": "Point to prefer results near, as `lon,lat`.",
+            "example": "-79.38,43.65",
             "type": "string"
           },
           "id": {
             "description": "Echoed in this item's result, to match it up.",
             "example": "row-1",
             "maxLength": 128,
+            "type": "string"
+          },
+          "lang": {
+            "description": "Languages to name results and their areas in, as comma-separated\nlanguage codes.",
+            "example": "fr,de",
             "type": "string"
           },
           "layer": {
@@ -897,6 +912,11 @@
             "example": "osm:node:1383955044",
             "type": "string"
           },
+          "lang": {
+            "description": "Languages to name results and their areas in, as comma-separated\nlanguage codes.",
+            "example": "fr,de",
+            "type": "string"
+          },
           "limit": {
             "description": "Maximum number of results. `0`, the default, lets the server choose.",
             "maximum": 50,
@@ -1145,6 +1165,11 @@
             "maxLength": 128,
             "type": "string"
           },
+          "lang": {
+            "description": "Languages to name results and their areas in, as comma-separated\nlanguage codes.",
+            "example": "fr,de",
+            "type": "string"
+          },
           "lat": {
             "example": 43.6532,
             "format": "double",
@@ -1154,6 +1179,12 @@
           },
           "layer": {
             "$ref": "#/components/schemas/Layer"
+          },
+          "limit": {
+            "description": "How many results of `layer` to return, nearest first. Above 1 it needs\n`layer`.",
+            "maximum": 50,
+            "minimum": 0,
+            "type": "integer"
           },
           "lon": {
             "example": -79.3832,
@@ -1888,6 +1919,33 @@
             "example": "CA",
             "in": "query",
             "name": "country",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Point to prefer results near, as `lon,lat`. Applies to every item; an item's own field overrides it.",
+            "in": "query",
+            "name": "focus",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Return only results inside this box, as `min_lon,min_lat,max_lon,max_lat`. Applies to every item; an item's own field overrides it.",
+            "in": "query",
+            "name": "bbox",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Languages to name results and their areas in, as comma-separated language codes. Applies to every item; an item's own field overrides it.",
+            "in": "query",
+            "name": "lang",
             "required": false,
             "schema": {
               "type": "string"
@@ -3224,6 +3282,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Languages to name results and their areas in, as comma-separated language codes. Applies to every item; an item's own field overrides it.",
+            "in": "query",
+            "name": "lang",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -3848,6 +3915,38 @@
               "maximum": 1000,
               "minimum": 0,
               "type": "number"
+            }
+          },
+          {
+            "description": "How many results of `layer` to return. Applies to every item; an item's own field overrides it.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 50,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "How far to look for the nearest address, street or place, in metres. Applies to every item; an item's own field overrides it.",
+            "in": "query",
+            "name": "radius",
+            "required": false,
+            "schema": {
+              "format": "double",
+              "maximum": 1000,
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          {
+            "description": "Languages to name results and their areas in, as comma-separated language codes. Applies to every item; an item's own field overrides it.",
+            "in": "query",
+            "name": "lang",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],

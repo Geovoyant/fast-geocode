@@ -45,7 +45,3 @@ pub struct Tagged {
     pub token: String,
     pub label: Label,
 }
-
-pub trait Tagger {
-    fn tag(&self, query: &str) -> Vec<Tagged>;
-}

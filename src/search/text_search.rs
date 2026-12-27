@@ -953,27 +953,10 @@ mod tests {
             .expect("searcher")
             .without_structured();
         let text = "8 Main Street, Springfield, Alda";
-        let Readings {
-            plans,
-            scores,
-            pieces,
-            nestings,
-            ..
-        } = readings(&searcher.queries(), text, &[], Parses::All).expect("readings");
-        let readings = plans
-            .into_iter()
-            .zip(scores)
-            .zip(pieces)
-            .zip(nestings)
-            .map(|(((plan, score), pieces), nesting)| Reading {
-                text: plan.text(),
-                plan,
-                score,
-                pieces,
-                nesting,
-            })
-            .take(1)
-            .collect::<Vec<_>>();
+        let mut readings = readings(&searcher.queries(), text, &[], Parses::All)
+            .expect("readings")
+            .into_readings();
+        readings.truncate(1);
         let stated = searcher
             .judging()
             .placer()
@@ -1033,27 +1016,10 @@ mod tests {
     fn a_document_outside_the_stated_place_is_never_scored() {
         let searcher = scoped_text();
         let text = "7 Oak Lane, Ashby, Alda";
-        let Readings {
-            plans,
-            scores,
-            pieces,
-            nestings,
-            ..
-        } = readings(&searcher.queries(), text, &[], Parses::All).expect("readings");
-        let readings = plans
-            .into_iter()
-            .zip(scores)
-            .zip(pieces)
-            .zip(nestings)
-            .map(|(((plan, score), pieces), nesting)| Reading {
-                text: plan.text(),
-                plan,
-                score,
-                pieces,
-                nesting,
-            })
-            .take(1)
-            .collect::<Vec<_>>();
+        let mut readings = readings(&searcher.queries(), text, &[], Parses::All)
+            .expect("readings")
+            .into_readings();
+        readings.truncate(1);
         let judging = searcher.judging();
         let stated = judging
             .placer()

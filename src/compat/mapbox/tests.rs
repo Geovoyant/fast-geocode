@@ -105,6 +105,7 @@ fn write_toronto(writer: &mut PackFixture) {
         .into_iter()
         .collect(),
     );
+    writer.set_context_names([(country, vec!["Canada".to_string()])].into());
     writer.set_subdivision_codes([(region, "CA-ON".to_string())].into_iter().collect());
     let names = |pairs: &[(&str, &str)]| {
         pairs
@@ -236,6 +237,18 @@ fn write_toronto(writer: &mut PackFixture) {
 }
 
 fn write_outskirts(writer: &mut PackFixture) {
+    writer
+        .add(
+            &PostcodeRecord {
+                postcode: "M9Z 9Z9".to_string(),
+                country: None,
+                geometry: point_geometry(-78.8, 43.1),
+                source: DerivedSourceProvenance::osm_address_records(1),
+            }
+            .into(),
+            None,
+        )
+        .expect("postcode");
     writer
         .add(
             &poi(40, "Ontario", "amenity:restaurant", [-78.8, 43.0]).into(),
@@ -1212,6 +1225,7 @@ async fn search_box_forward_keeps_location_qualifiers_behind_the_place() {
     let router = router(&pack);
     let base = "/compat/mapbox/search/searchbox/v1/forward";
     for (query, name, kind) in [
+        ("Queen Cafe", "Queen Cafe", "poi"),
         ("Queen Cafe in Toronto", "Queen Cafe", "poi"),
         ("cafe near Toronto", "Queen Cafe", "poi"),
         ("Toronto", "Toronto", "place"),
@@ -1225,18 +1239,6 @@ async fn search_box_forward_keeps_location_qualifiers_behind_the_place() {
         assert_eq!(first["name"], name, "{query}: {body}");
         assert_eq!(first["feature_type"], kind, "{query}: {body}");
     }
-}
-
-#[tokio::test]
-async fn search_box_forward_answers_places() {
-    let pack = write_pack();
-    let router = router(&pack);
-    let body = ok(
-        &router,
-        "/compat/mapbox/search/searchbox/v1/forward?q=Queen%20Cafe",
-    )
-    .await;
-    assert_eq!(body["features"][0]["properties"]["name"], "Queen Cafe");
 }
 
 fn write_block_address(writer: &mut PackFixture) {
@@ -1463,12 +1465,6 @@ async fn search_box_takes_a_limit_of_at_most_10() {
         body,
         json!({"message": "limit must be a number between 1 and 10"})
     );
-}
-
-#[test]
-fn mapbox_reads_a_blank_optional_parameter_as_unsent() {
-    let params = super::Params(vec![("country".to_string(), " ".to_string())]);
-    assert_eq!(params.get("country"), None);
 }
 
 #[tokio::test]
@@ -1773,22 +1769,13 @@ async fn filters_are_honoured_or_refused() {
     .await;
     assert_eq!(body["suggestions"], json!([]));
 
-    for (uri, expected, message) in [
-        (
-            format!("{search_box}/suggest?q=Queen&session_token=t&route=abc"),
-            StatusCode::BAD_REQUEST,
-            "route is not supported by this server",
-        ),
-        (
-            format!("{geocoding}/forward?q=Queen&limit=11"),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "limit must be a number between 1 and 10",
-        ),
-    ] {
-        let (status, body) = get(&router, &uri).await;
-        assert_eq!(status, expected, "{uri}");
-        assert_eq!(body["message"], message, "{uri}");
-    }
+    let (status, body) = get(
+        &router,
+        &format!("{search_box}/suggest?q=Queen&session_token=t&route=abc"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["message"], "route is not supported by this server");
 }
 
 #[tokio::test]

@@ -233,7 +233,7 @@ On the saved planet sample, the 85,000 basis with the smaller typed-query mix pr
 
 ### Rows with no country are skipped when the Pack has countries
 
-Where. `train` in `src/builder/training.rs`.
+Where. `train_with` in `src/builder/training.rs`.
 
 Records that lie in no country stand for a country only in a Pack that has none, such as a city extract cut inside its country's boundary.
 In a Pack that has countries they are only the strip an extract takes past a border, so their drawn rows are skipped.
@@ -248,7 +248,7 @@ The skip is the in_countries check, which continues past the None country.
 
 ### Every Pack trains on the typed queries of its own countries
 
-Where. `rows` and `Corpus` in `src/builder/training/typed.rs`, `train` in `src/builder/training.rs`, the release asset `typed-queries-2026-11.tsv.zst`.
+Where. `rows` and `Corpus` in `src/builder/training/typed.rs`, `train_with` in `src/builder/training.rs`, the release asset `typed-queries-2026-11.tsv.zst`.
 
 Besides the rows the writer renders from the Pack's records, every build trains on queries written the way people type them, with the label of each word.
 A line is taken when it was written in one of the countries the Pack's sample draws from, matched by the country's code or by the name of its country record.
@@ -275,7 +275,7 @@ Rejected.
 Evidence.
 
 Dev fold of the parser evaluation, word accuracy, planet Pack built from `planet-261026` with OpenAddresses, against the weights it shipped with.
-Weights trained by `train` on that Pack's sample are byte for byte the weights of the evaluation's own training run, A1 93.35 (+6.53), A2 95.21 (+4.98), A3 90.89 (+6.53), A4 87.65 (+8.82).
+Weights trained by `train_with` on that Pack's sample are byte for byte the weights of the evaluation's own training run, A1 93.35 (+6.53), A2 95.21 (+4.98), A3 90.89 (+6.53), A4 87.65 (+8.82).
 Regional Packs built with this code, scored on the dev fold of their countries against the planet Pack with the same weights.
 Japan, `japan-261120` with the OpenAddresses Japan data sets, A1 +9.2, A2 +1.3, A3 +3.3, A4 +6.5.
 Monaco with OpenAddresses, A1 +0.0, A2 +0.0, A3 +3.8, A4 +6.5.
@@ -391,7 +391,7 @@ Without the bands, keeping apart readings in plain score order lowered the contr
 
 ### A query ending in a country is also read without it
 
-Where. `LatticeTagger::parse_explained` and `LatticeTagger::trailing_country` in `src/parse/lattice.rs`.
+Where. `LatticeTagger::parse_explained_in` and `LatticeTagger::trailing_country` in `src/parse/lattice.rs`.
 
 A query that ends in a country the Pack knows by that name or code ("… K9H 2H7 CA", "… United States") is also read as the words before it, with the country labelled after them.
 The best readings of both are kept, so the words before the country keep the labels they have without it.
@@ -935,7 +935,7 @@ Rejected.
 
 ### Typed fragments favour what is near the caller
 
-Where. `mix_suggestions` and `TextSearcher::suggest` in `src/search/mod.rs`.
+Where. `mix` and `TextSearcher::suggest` in `src/search/mod.rs`.
 
 Autocomplete orders by the query because scores over different fields do not compare.
 A leading house number puts addresses first.
@@ -1470,7 +1470,7 @@ Resume charges the restored sets before refining the build plan.
 
 ### OpenAddresses sources follow the areas a build names
 
-Where. `select` and `area_of` in `src/builder/addresses/openaddresses.rs`, `Tree::coverage` in `src/regions.rs`, `cover` in `src/builder/osm/areas/cover.rs`, `import_addresses` in `src/builder/osm.rs`, `--covers` in `src/main.rs`, and `extract_key` and `oa_sets` in `catalog/catalog.py`.
+Where. `select` in `src/builder/addresses/openaddresses.rs`, `Coverage::take` in `src/builder/addresses/mod.rs`, `Tree::coverage` in `src/regions.rs`, `cover` in `src/builder/osm/areas/cover.rs`, `import_addresses` in `src/builder/osm.rs`, `--covers` in `src/main.rs`, and `extract_key` and `oa_sets` in `catalog/catalog.py`.
 
 The region catalog is the ground truth for which OpenAddresses sources a region holds, so a build takes its sources from the areas it names and never guesses them from its input data.
 `og build --region` names the region it downloads.
@@ -1934,7 +1934,7 @@ The code builds one tree per rank of towns of that kind and every bigger kind.
 
 ### Which OpenAddresses sources a country or region takes
 
-Where. `select`, `area_of`, `dataset_of` and `licensed` in `src/builder/addresses/openaddresses.rs`.
+Where. `select`, `dataset_of` and `licensed` in `src/builder/addresses/openaddresses.rs`, and `Coverage::take` in `src/builder/addresses/mod.rs`.
 
 A country covered whole takes every source under its path, countrywide and the others alike, because they come from different publishers and need not cover the same addresses, and the build drops a row repeating an address another source has.
 A region takes the sources under its path (CA-ON takes the ones under ca/on/) and the country-wide sources of its country, whose rows it keeps only inside the region and the extract bounds.
@@ -2188,7 +2188,7 @@ The Linux release size check permits growth of up to 1%. The Overture build with
 
 ### OSM POI duplicates merge on exact keys
 
-Where. `resolve`, `one_place` and `conflict` in `src/builder/osm/poi.rs`.
+Where. `resolve` and `one_place` in `src/builder/osm/poi.rs`.
 
 Entity resolution for OSM POIs is blocked by name and uses exact keys only. Overture matches follow the rules in the preceding decision.
 Two records are one place when nothing conflicts and one rule holds.
@@ -2419,7 +2419,7 @@ On the Denmark OSM extract of 2026-11-28, built with `RAYON_NUM_THREADS=16`, `.i
 
 ### A Pack is read in whole when it fits, and read without readahead when it does not
 
-Where. `Container::advise_random_reads`, `Container::prefault_sections` and `advise` in `src/container.rs`.
+Where. `Container::advise_random_reads`, `Container::prefault_sections` and `prefault_ranges` in `src/container.rs`.
 
 A reader that looks things up all over the Pack, such as the server or parser training, tells the OS how it will touch the mapping.
 A Pack that fits in half the available memory is read in at once in large reads, so no lookup waits on a fault of its own.

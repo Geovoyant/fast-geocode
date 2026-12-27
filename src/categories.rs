@@ -21,7 +21,7 @@ struct Catalog {
 #[serde(untagged)]
 enum GroupWord {
     Whole(String),
-    Prefix(String, usize),
+    Prefix((String, IgnoredAny)),
 }
 
 struct Table {
@@ -30,15 +30,8 @@ struct Table {
     named: HashMap<String, Box<[usize]>>,
     strong_sorted: Box<[String]>,
     name_words: HashMap<String, Box<[usize]>>,
-    prefixed: Vec<Prefixed>,
     languages: HashMap<String, BTreeSet<String>>,
     titles: HashMap<String, BTreeMap<String, String>>,
-}
-
-struct Prefixed {
-    word: String,
-    min_chars: usize,
-    categories: Box<[usize]>,
 }
 
 pub fn load() {
@@ -109,27 +102,13 @@ fn build(catalog: &Catalog) -> Table {
             }
         }
     }
-    let mut prefixed = Vec::new();
     for ((_, words), members) in catalog.groups.iter().zip(&members) {
-        for word in words {
-            let (word, min_chars) = match word {
-                GroupWord::Whole(word) => (word, None),
-                GroupWord::Prefix(word, min_chars) => (word, Some(*min_chars)),
-            };
-            let Some(key) = search_key(word) else {
-                continue;
-            };
-            strong.entry(key.clone()).or_default().extend(members);
-            if let Some(min_chars) = min_chars {
-                prefixed.push(Prefixed {
-                    word: key,
-                    min_chars,
-                    categories: members.iter().copied().collect(),
-                });
+        for GroupWord::Whole(word) | GroupWord::Prefix((word, _)) in words {
+            if let Some(key) = search_key(word) {
+                strong.entry(key).or_default().extend(members);
             }
         }
     }
-    prefixed.sort_by(|a, b| a.word.cmp(&b.word));
     let frozen = |table: HashMap<String, BTreeSet<usize>>| {
         table
             .into_iter()
@@ -160,7 +139,6 @@ fn build(catalog: &Catalog) -> Table {
         strong: frozen(strong),
         named: frozen(named),
         name_words: frozen(name_words),
-        prefixed,
         languages,
         titles,
     }
@@ -189,11 +167,18 @@ pub fn title(category: &str, language: &str) -> Option<&'static str> {
 }
 
 pub fn presets_for_word(word: &str) -> Vec<&'static str> {
-    search_key(word).map_or_else(Vec::new, |key| for_key(&key, false))
-}
-
-pub fn presets_for_prefix(prefix: &str) -> Vec<&'static str> {
-    search_key(prefix).map_or_else(Vec::new, |key| for_key(&key, true))
+    let table = table();
+    let Some(key) = search_key(word) else {
+        return Vec::new();
+    };
+    let strong = names(table, table.strong.get(&key).into_iter().flatten().copied());
+    if !strong.is_empty() {
+        return strong;
+    }
+    names(
+        table,
+        table.name_words.get(&key).into_iter().flatten().copied(),
+    )
 }
 
 pub fn of_query(query: &str) -> Option<Vec<&'static str>> {
@@ -359,30 +344,6 @@ pub fn holds(categories: &[&str], category: &str) -> bool {
     })
 }
 
-fn for_key(key: &str, prefix: bool) -> Vec<&'static str> {
-    let table = table();
-    let full = table.strong.get(key).into_iter().flatten().copied();
-    let reached = prefix.then(|| {
-        let typed = key.chars().count();
-        let start = table
-            .prefixed
-            .partition_point(|entry| entry.word.as_str() < key);
-        table.prefixed[start..]
-            .iter()
-            .take_while(|entry| entry.word.starts_with(key))
-            .filter(move |entry| typed >= entry.min_chars)
-            .flat_map(|entry| entry.categories.iter().copied())
-    });
-    let strong = names(table, full.chain(reached.into_iter().flatten()));
-    if !strong.is_empty() {
-        return strong;
-    }
-    names(
-        table,
-        table.name_words.get(key).into_iter().flatten().copied(),
-    )
-}
-
 fn names(table: &'static Table, indexes: impl Iterator<Item = usize>) -> Vec<&'static str> {
     indexes
         .collect::<BTreeSet<_>>()
@@ -432,22 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn prefix_reaching_a_minimum_length_names_the_group() {
-        assert_eq!(presets_for_prefix("phar"), vec!["amenity pharmacy"]);
-        assert_eq!(presets_for_prefix("pha"), vec!["amenity pharmacy"]);
-        assert_eq!(presets_for_word("phar"), Vec::<&str>::new());
-        assert!(presets_for_prefix("groc").contains(&"shop supermarket"));
-        assert_eq!(presets_for_prefix("gro"), Vec::<&str>::new());
-    }
-
-    #[test]
-    fn word_without_a_minimum_length_matches_only_in_full() {
-        assert_eq!(presets_for_prefix("restauran"), Vec::<&str>::new());
-        assert!(presets_for_prefix("restaurant").contains(&"amenity restaurant"));
-        assert!(presets_for_prefix("Restaurant").contains(&"amenity restaurant"));
-    }
-
-    #[test]
     fn name_words_outrank_wider_terms() {
         let coffee = presets_for_word("coffee");
         assert!(coffee.contains(&"amenity cafe"), "{coffee:?}");
@@ -465,11 +410,13 @@ mod tests {
         assert_eq!(presets_for_word("drugstore"), vec!["shop chemist"]);
         assert_eq!(presets_for_word("chemist"), vec!["shop chemist"]);
         assert!(presets_for_word("apothecary").is_empty());
+        assert!(presets_for_word("phar").is_empty());
     }
 
     #[test]
     fn query_takes_whole_names_and_group_words_only() {
         assert_eq!(of_query("Pharmacy"), Some(vec!["amenity pharmacy"]));
+        assert_eq!(of_query("parking"), Some(vec!["amenity parking"]));
         assert_eq!(of_query("phar"), None);
         assert_eq!(of_query("for"), None);
         assert_eq!(
@@ -488,14 +435,6 @@ mod tests {
         assert!(holds(&["shop"], "shop:chemist"));
         assert!(!holds(&["shop"], "amenity:shop"));
         assert!(!holds(&[], "shop:chemist"));
-    }
-
-    #[test]
-    fn a_whole_word_beats_the_start_of_another() {
-        let park = of_query("park").expect("park");
-        assert!(park.contains(&"leisure park"));
-        assert!(!park.contains(&"amenity parking"));
-        assert_eq!(of_query("parking"), Some(vec!["amenity parking"]));
     }
 
     #[test]

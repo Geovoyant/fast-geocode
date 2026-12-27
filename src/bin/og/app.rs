@@ -82,7 +82,7 @@ pub(crate) enum Live {
     #[default]
     Checking,
     Checked {
-        remote: Result<net::Remote, String>,
+        remote_bytes: Result<Option<u64>, String>,
         data_at: Option<i64>,
     },
 }
@@ -347,9 +347,14 @@ impl App {
     pub(crate) fn download_bytes(&self) -> u64 {
         match &*self.live.lock().expect("live lock") {
             Live::Checked {
-                remote: Ok(remote), ..
-            } => remote.bytes,
-            Live::Checking | Live::Checked { remote: Err(_), .. } => None,
+                remote_bytes: Ok(bytes),
+                ..
+            } => *bytes,
+            Live::Checking
+            | Live::Checked {
+                remote_bytes: Err(_),
+                ..
+            } => None,
         }
         .unwrap_or(self.region.osm.bytes)
     }
@@ -388,6 +393,7 @@ impl App {
                 None,
                 None,
                 true,
+                None,
             )
             .map_err(|error| format!("{error:#}")),
         );
@@ -634,12 +640,12 @@ impl App {
         self.live = Arc::clone(&live);
         let region = self.region;
         thread::spawn(move || {
-            let remote = net::head(&region.osm.url);
+            let remote_bytes = net::remote_bytes(&region.osm.url);
             let data_at = region
                 .geofabrik_state_url()
                 .map(|url| net::state_timestamp(&url));
             *live.lock().expect("live lock") = Live::Checked {
-                remote: remote.map_err(|error| format!("{error:#}")),
+                remote_bytes: remote_bytes.map_err(|error| format!("{error:#}")),
                 data_at: data_at.and_then(Result::ok),
             };
         });
@@ -678,8 +684,8 @@ impl App {
             self.free_disk = resources::free_disk(&self.pack_dir());
             self.sampled = Instant::now();
         }
-        self.stopping_builds.retain(|job| !job.is_finished());
-        self.stopping_runs.retain(|run| !run.is_finished());
+        self.stopping_builds.retain(|job| !job.worker.is_finished());
+        self.stopping_runs.retain(|run| !run.worker.is_finished());
         self.tick_build();
         self.tick_batch();
         if self.batch_dirty {
@@ -713,7 +719,7 @@ impl App {
                 *printed += 1;
             }
         }
-        let outcome = job.take();
+        let outcome = job.worker.take();
         self.push_flow(lines);
         let Some(outcome) = outcome else {
             return;
@@ -742,7 +748,7 @@ impl App {
         let Some(run) = &mut session.run else {
             return;
         };
-        let Some(outcome) = run.take() else {
+        let Some(outcome) = run.worker.take() else {
             return;
         };
         match outcome {
@@ -826,7 +832,7 @@ impl App {
     pub(crate) fn on_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if let Some(job) = self.build.job() {
-                job.cancel();
+                job.worker.cancel();
             }
             self.farewell.push("Cancelled.".to_string());
             self.quit = true;
@@ -1074,7 +1080,7 @@ impl App {
                 if let BuildView::Running { job, .. } =
                     std::mem::replace(&mut self.build, BuildView::Idle)
                 {
-                    job.cancel();
+                    job.worker.cancel();
                     self.stopping_builds.push(job);
                 }
                 self.erase_flow();
@@ -1410,7 +1416,7 @@ impl App {
             if let Some(session) = &mut self.batch
                 && let Some(run) = session.run.take()
             {
-                run.cancel();
+                run.worker.cancel();
                 self.stopping_runs.push(run);
             }
             self.batch_error = None;
@@ -1427,11 +1433,10 @@ impl App {
                 self.batch_button = wrap_forward(self.batch_button, buttons);
             }
             KeyCode::Enter => {
+                self.erase_flow();
                 if self.batch_button == 0 {
-                    self.erase_flow();
                     self.open_query(Mode::Search);
                 } else {
-                    self.erase_flow();
                     self.screen = Screen::Home;
                 }
             }
@@ -1484,19 +1489,12 @@ impl App {
     fn copy_json(&mut self) {
         let text = self.json_text();
         let lines = text.lines().count();
-        if self.clipboard.is_none() {
-            match arboard::Clipboard::new() {
-                Ok(board) => self.clipboard = Some(board),
-                Err(error) => {
-                    self.flash(format!("Could not copy: {error}"));
-                    return;
-                }
-            }
-        }
-        let Some(board) = &mut self.clipboard else {
-            return;
-        };
-        match board.set_text(text) {
+        let copied = self
+            .clipboard
+            .take()
+            .map_or_else(arboard::Clipboard::new, Ok)
+            .and_then(|board| self.clipboard.insert(board).set_text(text));
+        match copied {
             Ok(()) => self.flash(format!("Copied {lines} lines of GeoJSON.")),
             Err(error) => self.flash(format!("Could not copy: {error}")),
         }

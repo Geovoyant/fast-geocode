@@ -224,7 +224,7 @@ impl From<&ReverseFeature> for Feature {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Item {
     pub(super) title: String,
@@ -535,7 +535,6 @@ pub(super) fn item(feature: &Feature) -> Item {
         house_number_type,
         locality_type,
         administrative_area_type,
-        href: None,
         address: address(properties),
         position: Some(Position { lat, lng: lon }),
         access: properties
@@ -563,12 +562,8 @@ pub(super) fn item(feature: &Feature) -> Item {
             .map(category::of_place)
             .unwrap_or_default(),
         food_types: ItemCategory::listed(food_types::of_cuisine(&properties.cuisine)),
-        contacts: Vec::new(),
-        opening_hours: Vec::new(),
-        highlights: None,
         scoring: scoring(properties),
-        parsing: None,
-        time_zone: None,
+        ..Item::default()
     }
 }
 
@@ -787,26 +782,12 @@ impl Item {
             title,
             id,
             result_type,
-            house_number_type: None,
-            locality_type: None,
-            administrative_area_type: None,
             href: Some(href),
-            address: ItemAddress::default(),
-            position: None,
-            access: Vec::new(),
-            distance: None,
-            map_view: None,
-            categories: Vec::new(),
-            food_types: Vec::new(),
-            contacts: Vec::new(),
-            opening_hours: Vec::new(),
             highlights: Some(Highlights {
                 title: marks,
                 address: None,
             }),
-            scoring: None,
-            parsing: None,
-            time_zone: None,
+            ..Self::default()
         }
     }
 
@@ -921,16 +902,10 @@ impl Item {
     pub(super) fn is_of(&self, kind: &str) -> bool {
         let result_type = self.result_type;
         match kind {
-            "address" => matches!(
-                result_type,
-                "houseNumber" | "street" | "postalCodePoint" | "intersection" | "addressBlock"
-            ),
+            "address" => matches!(result_type, "houseNumber" | "street" | "postalCodePoint"),
             "area" => matches!(result_type, "locality" | "administrativeArea"),
             "city" => result_type == "locality" && self.locality_type == Some("city"),
-            "postalCode" => {
-                result_type == "postalCodePoint"
-                    || (result_type == "locality" && self.locality_type == Some("postalCode"))
-            }
+            "postalCode" => result_type == "postalCodePoint",
             other => result_type == other,
         }
     }

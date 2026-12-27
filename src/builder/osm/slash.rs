@@ -276,37 +276,13 @@ mod tests {
             write_address_ranges,
         },
         extsort::{ExternalSorter, RangeMemory, RangedSort, Scratch},
+        http::test_records::{address, house},
         memory::Budget,
-        record::{
-            AddressComponents, AddressRecord, LocationPrecision, ObjectType, SourceProvenance,
-        },
         test_support::TempDir,
     };
 
     fn pending(id: i64, number: &str, street: &str, lat: f64) -> PendingAddress {
-        let record = AddressRecord {
-            building: None,
-            access: Vec::new(),
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address: AddressComponents {
-                block_number_len: None,
-                number: number.to_string(),
-                street: Some(street.to_string()),
-                place: None,
-                unit: None,
-                locality: None,
-                areas: Vec::new(),
-                region: None,
-                postcode: None,
-                country: None,
-            },
-            geometry: geojson::Geometry::new(geojson::GeometryValue::Point {
-                coordinates: vec![176.25, lat].into(),
-            }),
-            location_precision: LocationPrecision::Point,
-            source: SourceProvenance::osm(ObjectType::Node, id),
-        };
+        let record = house(id, [176.25, lat], address(number, street));
         PendingAddress::new(&record, id as u64, 0).expect("pending")
     }
 
@@ -419,7 +395,7 @@ mod tests {
         let files = state.files(&resumed_scratch).collect::<Vec<_>>();
         let path = resumed_scratch.path().to_owned();
         resumed_scratch
-            .commit(&files, b"{}")
+            .commit_with_directory(&files, None, b"{}")
             .expect("commit addresses");
         drop(sorter);
         drop(resumed_scratch);

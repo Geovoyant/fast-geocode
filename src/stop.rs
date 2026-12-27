@@ -43,15 +43,13 @@ thread_local! {
 }
 
 pub(crate) fn within<T>(stop: Stop, work: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Stop>);
+    struct Restore(Stop);
     impl Drop for Restore {
         fn drop(&mut self) {
-            if let Some(stop) = self.0.take() {
-                CURRENT.set(stop);
-            }
+            CURRENT.set(std::mem::take(&mut self.0));
         }
     }
-    let _restore = Restore(Some(CURRENT.replace(stop)));
+    let _restore = Restore(CURRENT.replace(stop));
     work()
 }
 

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,6 @@ pub struct GeocodeBenchmarkOptions {
     pub pack: PathBuf,
     pub fixture: PathBuf,
     pub limit: usize,
-    pub output: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -27,12 +26,6 @@ struct GeocodeFixture {
 
 #[derive(Debug, Clone, Deserialize)]
 struct FixtureMeta {
-    #[serde(default)]
-    state: Option<String>,
-    #[serde(default)]
-    gnaf_release: Option<String>,
-    #[serde(default)]
-    datum: Option<String>,
     #[serde(default = "default_buckets")]
     buckets_m: BTreeMap<String, f64>,
 }
@@ -40,9 +33,6 @@ struct FixtureMeta {
 impl Default for FixtureMeta {
     fn default() -> Self {
         Self {
-            state: None,
-            gnaf_release: None,
-            datum: None,
             buckets_m: default_buckets(),
         }
     }
@@ -67,25 +57,14 @@ struct GeocodeCase {
     form: Option<String>,
     #[serde(default)]
     cohort: Option<String>,
-    #[serde(default = "covered_by_default")]
-    covered: bool,
     expect_lat: f64,
     expect_lon: f64,
-    #[serde(default)]
-    gnaf_pid: Option<String>,
-}
-
-fn covered_by_default() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GeocodeBenchmarkReport {
     pub pack: String,
     pub fixture: String,
-    pub state: Option<String>,
-    pub gnaf_release: Option<String>,
-    pub datum: Option<String>,
     pub buckets_m: BTreeMap<String, f64>,
     pub cases: usize,
     pub groups: BTreeMap<String, GroupReport>,
@@ -108,7 +87,6 @@ pub struct GroupReport {
 pub struct WorstCase {
     pub name: Option<String>,
     pub query: String,
-    pub gnaf_pid: Option<String>,
     pub distance_m: Option<f64>,
 }
 
@@ -144,14 +122,12 @@ pub fn benchmark_geocode(options: &GeocodeBenchmarkOptions) -> Result<GeocodeBen
             .fold(None::<f64>, |acc, d| Some(acc.map_or(d, |a| a.min(d))));
 
         let first_point = hits.iter().find_map(|hit| hit.record.point);
-        let coverage = if case.covered { "covered" } else { "uncovered" };
         let cohort = case.cohort.as_deref().unwrap_or("primary");
         let form = case.form.as_deref().unwrap_or("full");
 
         for key in [
-            format!("{cohort}/{form}/{coverage}"),
             format!("{cohort}/{form}/all"),
-            format!("all/{form}/{coverage}"),
+            format!("all/{form}/all"),
             "all/all/all".to_string(),
         ] {
             let slot = groups.entry(key).or_default();
@@ -178,37 +154,21 @@ pub fn benchmark_geocode(options: &GeocodeBenchmarkOptions) -> Result<GeocodeBen
             slot.worst.push(WorstCase {
                 name: case.name.clone(),
                 query: case.query.clone(),
-                gnaf_pid: case.gnaf_pid.clone(),
                 distance_m: first.map(|d| (d * 100.0).round() / 100.0),
             });
         }
     }
 
-    let report = GeocodeBenchmarkReport {
+    Ok(GeocodeBenchmarkReport {
         pack: options.pack.display().to_string(),
         fixture: options.fixture.display().to_string(),
-        state: fixture.meta.state.clone(),
-        gnaf_release: fixture.meta.gnaf_release.clone(),
-        datum: fixture.meta.datum.clone(),
         buckets_m: fixture.meta.buckets_m.clone(),
         cases: fixture.cases.len(),
         groups: groups
             .into_iter()
             .map(|(key, acc)| (key, acc.finish()))
             .collect(),
-    };
-
-    if let Some(path) = options.output.as_deref() {
-        write_report(path, &report)?;
-    }
-    Ok(report)
-}
-
-fn write_report(path: &Path, report: &GeocodeBenchmarkReport) -> Result<()> {
-    let text = serde_json::to_string_pretty(report)?;
-    std::fs::write(path, text)
-        .with_context(|| format!("failed to write report {}", path.display()))?;
-    Ok(())
+    })
 }
 
 #[derive(Default)]

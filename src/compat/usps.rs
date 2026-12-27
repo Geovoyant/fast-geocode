@@ -1,13 +1,5 @@
 use crate::{search::road::direction_of, util::text::collapse_whitespace};
 
-pub(crate) fn zip_plus_four(postcode: &str) -> Option<(&str, &str)> {
-    let (zip, plus_four) = postcode.split_once('-')?;
-    let digits = |part: &str, length: usize| {
-        part.len() == length && part.bytes().all(|byte| byte.is_ascii_digit())
-    };
-    (digits(zip, 5) && digits(plus_four, 4)).then_some((zip, plus_four))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Style {
     Postal,

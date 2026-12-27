@@ -2,7 +2,7 @@ use geojson::{Geometry, GeometryValue, Position};
 
 use crate::error::{Error, Result};
 
-const COORDINATE_SCALE: f64 = 10_000_000.0;
+pub(crate) const COORDINATE_SCALE: f64 = 10_000_000.0;
 
 pub(crate) const METRES_PER_DEGREE: f64 = 111_320.0;
 
@@ -83,12 +83,13 @@ pub(crate) fn box_around(points: impl IntoIterator<Item = [i32; 2]>) -> Option<E
             east: lon,
             north: lat,
         })
-        .reduce(|held, at| Extent {
-            west: held.west.min(at.west),
-            south: held.south.min(at.south),
-            east: held.east.max(at.east),
-            north: held.north.max(at.north),
-        })
+        .reduce(Extent::union)
+}
+
+pub(crate) fn unit_vector([lon, lat]: [f64; 2]) -> [f64; 3] {
+    let (sin_lon, cos_lon) = lon.to_radians().sin_cos();
+    let (sin_lat, cos_lat) = lat.to_radians().sin_cos();
+    [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat]
 }
 
 pub(crate) fn narrowest_box(parts: impl IntoIterator<Item = Extent>) -> Option<Extent> {
@@ -202,6 +203,15 @@ impl Extent {
 
     pub const fn sides(self) -> [i32; 4] {
         [self.west, self.south, self.east, self.north]
+    }
+
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            west: self.west.min(other.west),
+            south: self.south.min(other.south),
+            east: self.east.max(other.east),
+            north: self.north.max(other.north),
+        }
     }
 }
 

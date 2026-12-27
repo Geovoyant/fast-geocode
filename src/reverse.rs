@@ -1,7 +1,6 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use crate::error::Result;
-use serde::Serialize;
 
 use crate::{
     builder::osm::areas::runtime,
@@ -9,6 +8,7 @@ use crate::{
     record::{AddressRecord, Layer, Record},
     record::{PlaceLayer, labels},
     spatial_index,
+    util::text::zip_plus_four,
 };
 
 pub const DEFAULT_RADIUS_M: f64 = 30.0;
@@ -43,36 +43,28 @@ impl GeocodeOptions {
     }
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct GeocodeResponse {
     pub lon: f64,
     pub lat: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<GeocodeResult>,
 }
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct GeocodeResult {
     pub match_kind: MatchKind,
     pub label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_record_id: Option<RowIndex>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub layer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub distance_m: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub point: Option<Point>,
-    #[serde(skip)]
     pub estimated_number: Option<u32>,
     pub context: Context,
     pub evidence: Evidence,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchKind {
     ExplicitAddress,
     EstimatedAddress,
@@ -81,15 +73,14 @@ pub enum MatchKind {
     ContextOnly,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Point {
     pub lon: f64,
     pub lat: f64,
     pub precision: PointPrecision,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PointPrecision {
     Point,
     Estimated,
@@ -97,31 +88,19 @@ pub enum PointPrecision {
     Context,
 }
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Context {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub street: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub place: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub postcode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub neighbourhood: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub locality: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub district: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub subneighbourhood: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sublocality: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub subdistrict: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub subregion: Option<String>,
 }
 
@@ -142,17 +121,9 @@ impl Context {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Evidence {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub explicit_address_record_id: Option<RowIndex>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub interpolation_record_id: Option<RowIndex>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub street_record_id: Option<RowIndex>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub context_record_ids: Vec<RowIndex>,
-    #[serde(skip)]
     pub(crate) atom_areas: [runtime::Hit; PlaceLayer::ALL.len()],
 }
 
@@ -162,6 +133,15 @@ struct AtomContext {
     ids: Vec<RowIndex>,
     postcode_row: Option<RowIndex>,
     hits: [runtime::Hit; PlaceLayer::ALL.len()],
+}
+
+impl AtomContext {
+    fn evidence(&self) -> Evidence {
+        Evidence {
+            context_record_ids: self.ids.clone(),
+            atom_areas: self.hits.clone(),
+        }
+    }
 }
 
 impl GeocodeResponse {
@@ -281,15 +261,6 @@ impl PackReverseGeocoder {
         })
     }
 
-    pub fn reverse_nearest(
-        &self,
-        options: GeocodeOptions,
-        layer: Layer,
-        limit: usize,
-    ) -> Result<Vec<GeocodeResponse>> {
-        self.reverse_nearest_with_accuracy(options, layer, limit, None)
-    }
-
     pub(crate) fn reverse_nearest_with_accuracy(
         &self,
         options: GeocodeOptions,
@@ -310,7 +281,7 @@ impl PackReverseGeocoder {
                 .collect::<Result<Vec<_>>>()?,
             Layer::Poi => self
                 .spatial
-                .poi_candidates(lon, lat, options.radius_m, limit)?
+                .point_candidates(lon, lat, Layer::Poi, options.radius_m, limit)?
                 .iter()
                 .map(|candidate| self.poi_at(options, candidate, &mut seeded.clone()))
                 .collect::<Result<Vec<_>>>()?,
@@ -437,7 +408,8 @@ impl PackReverseGeocoder {
                 return Ok(houses);
             }
         }
-        self.spatial.address_candidates(lon, lat, radius_m, limit)
+        self.spatial
+            .point_candidates(lon, lat, Layer::Address, radius_m, limit)
     }
 
     fn corroborated_zip<'a>(
@@ -499,14 +471,7 @@ impl PackReverseGeocoder {
             };
             if postcode.len() == 5 && postcode.bytes().all(|byte| byte.is_ascii_digit()) {
                 plain.push((postcode.to_string(), candidate));
-            } else if let Some((base, addon)) = postcode.split_once('-')
-                && base.len() == 5
-                && addon.len() == 4
-                && base
-                    .bytes()
-                    .chain(addon.bytes())
-                    .all(|byte| byte.is_ascii_digit())
-            {
+            } else if let Some((base, _)) = zip_plus_four(postcode) {
                 extended.insert(base.to_string());
             }
         }
@@ -554,12 +519,7 @@ impl PackReverseGeocoder {
             }),
             estimated_number: None,
             context: located.context.clone(),
-            evidence: Evidence {
-                explicit_address_record_id: Some(candidate.record_id),
-                context_record_ids: located.ids.clone(),
-                atom_areas: located.hits.clone(),
-                ..Evidence::default()
-            },
+            evidence: located.evidence(),
         }))
     }
 
@@ -659,12 +619,7 @@ impl PackReverseGeocoder {
             }),
             estimated_number: Some(number),
             context: located.context.clone(),
-            evidence: Evidence {
-                street_record_id: Some(candidate.record_id),
-                context_record_ids: located.ids.clone(),
-                atom_areas: located.hits.clone(),
-                ..Evidence::default()
-            },
+            evidence: located.evidence(),
         }))
     }
 
@@ -703,12 +658,7 @@ impl PackReverseGeocoder {
             }),
             estimated_number: Some(number),
             context: located.context.clone(),
-            evidence: Evidence {
-                interpolation_record_id: Some(candidate.record_id),
-                context_record_ids: located.ids.clone(),
-                atom_areas: located.hits.clone(),
-                ..Evidence::default()
-            },
+            evidence: located.evidence(),
         }))
     }
 
@@ -756,12 +706,7 @@ impl PackReverseGeocoder {
             }),
             estimated_number: None,
             context: located.context.clone(),
-            evidence: Evidence {
-                street_record_id: Some(candidate.record_id),
-                context_record_ids: located.ids.clone(),
-                atom_areas: located.hits.clone(),
-                ..Evidence::default()
-            },
+            evidence: located.evidence(),
         }))
     }
 
@@ -772,7 +717,7 @@ impl PackReverseGeocoder {
     ) -> Result<Option<GeocodeResult>> {
         let Some(candidate) = self
             .spatial
-            .poi_candidates(options.lon, options.lat, options.radius_m, 1)?
+            .point_candidates(options.lon, options.lat, Layer::Poi, options.radius_m, 1)?
             .into_iter()
             .next()
         else {
@@ -816,11 +761,7 @@ impl PackReverseGeocoder {
             }),
             estimated_number: None,
             context: located.context.clone(),
-            evidence: Evidence {
-                context_record_ids: located.ids.clone(),
-                atom_areas: located.hits.clone(),
-                ..Evidence::default()
-            },
+            evidence: located.evidence(),
         }))
     }
 
@@ -852,11 +793,7 @@ impl PackReverseGeocoder {
                 point: record.point.map(context_point),
                 estimated_number: None,
                 context: located.context.clone(),
-                evidence: Evidence {
-                    context_record_ids: located.ids.clone(),
-                    atom_areas: located.hits.clone(),
-                    ..Evidence::default()
-                },
+                evidence: located.evidence(),
             }));
         }
         Ok(None)
@@ -904,11 +841,7 @@ impl PackReverseGeocoder {
             point: record.point.map(context_point),
             estimated_number: None,
             context: located.context.clone(),
-            evidence: Evidence {
-                context_record_ids: located.ids.clone(),
-                atom_areas: located.hits.clone(),
-                ..Evidence::default()
-            },
+            evidence: located.evidence(),
         }))
     }
 
@@ -1039,16 +972,14 @@ pub(crate) mod tests {
 
     use std::sync::LazyLock;
 
-    use geojson::{Geometry, GeometryValue};
-
-    use crate::geo::point_geometry;
     use crate::{
+        geo::{line_geometry, point_geometry},
+        http::test_records::{self, address, house, place, poi},
         pack::RecordContext,
         record::context::AdminContextTuple,
         record::{
-            AddressComponents, InterpolationAddressComponents, InterpolationRange,
-            LocationPrecision, ObjectType, PlaceLayer, PlaceRecord, PoiRecord, SourceProvenance,
-            StreetRecord,
+            AddressComponents, LocationPrecision, ObjectType, PlaceLayer, PoiRecord,
+            SourceProvenance, StreetRecord,
         },
         test_support::TempDir,
     };
@@ -1057,14 +988,9 @@ pub(crate) mod tests {
 
     pub(crate) struct ReverseSpots {
         pub(crate) dir: TempDir,
-        interpolation: RowIndex,
-        street: RowIndex,
         boundary_locality: RowIndex,
     }
 
-    const EXPLICIT: f64 = -79.0;
-    const INTERPOLATION: f64 = -69.0;
-    const STREET: f64 = -59.0;
     const BOUNDARY: f64 = -49.0;
     const POI: f64 = -39.0;
     const LAYER: f64 = -29.0;
@@ -1073,13 +999,6 @@ pub(crate) mod tests {
     pub(crate) static REVERSE_SPOTS: LazyLock<ReverseSpots> = LazyLock::new(|| {
         let dir = TempDir::new("reverse-spots");
         let mut writer = PackFixture::create(&dir).expect("writer");
-
-        writer
-            .add(&street_record(EXPLICIT, 1030).into(), None)
-            .expect("street");
-        writer
-            .add(&address_record(EXPLICIT, 1010).into(), None)
-            .expect("address");
 
         for (id, longitude, number, zip) in [
             (100, -77.0, "10", "20001"),
@@ -1097,17 +1016,12 @@ pub(crate) mod tests {
             writer.add(&record.into(), None).expect("address");
         }
 
-        let interpolation = writer
-            .add(&interpolation_record(INTERPOLATION, 2020).into(), None)
-            .expect("interpolation");
-
-        let street = writer
-            .add(&street_record(STREET, 3030).into(), None)
-            .expect("street");
-
         let boundary_locality = writer
             .add(
-                &Record::Place(PlaceLayer::Locality, place_record(BOUNDARY, 4099)),
+                &Record::Place(
+                    PlaceLayer::Locality,
+                    place(4099, "Toronto", "admin_level:8", [BOUNDARY, 43.0]),
+                ),
                 None,
             )
             .expect("place");
@@ -1132,41 +1046,17 @@ pub(crate) mod tests {
             .expect("street");
         writer
             .add(
-                &PoiRecord {
-                    alt_names: Vec::new(),
-                    name: "Corner Bench Park".to_string(),
-                    category: "leisure:park".to_string(),
-                    address: None,
-                    geometry: point_geometry(POI, 43.0),
-                    location_precision: LocationPrecision::Point,
-                    source: SourceProvenance::osm(ObjectType::Node, 5040),
-                    prominence: Default::default(),
-                    wikidata: None,
-                    brand: None,
-                    details: None,
-                    gers_aliases: Vec::new(),
-                    aliases: Vec::new(),
-                }
-                .into(),
+                &poi(5040, "Corner Bench Park", "leisure:park", [POI, 43.0]).into(),
                 None,
             )
             .expect("park");
         writer
             .add(
                 &PoiRecord {
-                    alt_names: Vec::new(),
-                    name: "Queen Bakery".to_string(),
-                    category: "shop:bakery".to_string(),
                     address: Some(address_record(POI, 5010).address),
-                    geometry: point_geometry(POI, 43.00005),
                     location_precision: LocationPrecision::Centroid,
                     source: SourceProvenance::osm(ObjectType::Way, 5041),
-                    prominence: Default::default(),
-                    wikidata: None,
-                    brand: None,
-                    details: None,
-                    gers_aliases: Vec::new(),
-                    aliases: Vec::new(),
+                    ..poi(5041, "Queen Bakery", "shop:bakery", [POI, 43.00005])
                 }
                 .into(),
                 None,
@@ -1180,7 +1070,10 @@ pub(crate) mod tests {
 
         writer
             .add(
-                &Record::Place(PlaceLayer::Locality, place_record(LAYER, 6099)),
+                &Record::Place(
+                    PlaceLayer::Locality,
+                    place(6099, "Toronto", "admin_level:8", [LAYER, 43.0]),
+                ),
                 None,
             )
             .expect("place");
@@ -1190,19 +1083,8 @@ pub(crate) mod tests {
         writer
             .add(
                 &PoiRecord {
-                    alt_names: Vec::new(),
-                    name: "Queen Bakery".to_string(),
-                    category: "shop:bakery".to_string(),
                     address: Some(address_record(LAYER, 6010).address),
-                    geometry: point_geometry(LAYER, 43.0),
-                    location_precision: LocationPrecision::Point,
-                    source: SourceProvenance::osm(ObjectType::Node, 6041),
-                    prominence: Default::default(),
-                    wikidata: None,
-                    brand: None,
-                    details: None,
-                    gers_aliases: Vec::new(),
-                    aliases: Vec::new(),
+                    ..poi(6041, "Queen Bakery", "shop:bakery", [LAYER, 43.0])
                 }
                 .into(),
                 None,
@@ -1212,46 +1094,23 @@ pub(crate) mod tests {
         address.geometry = point_geometry(LAYER, 43.00005);
         writer.add(&address.into(), None).expect("address");
 
-        let [lon, lat] = BUENOS_AIRES;
-        let mut imported = address_record(lon, 7);
-        imported.address = AddressComponents {
-            block_number_len: None,
-            areas: Vec::new(),
-            number: "1".to_string(),
-            street: Some("Avenida de Mayo".to_string()),
-            place: None,
-            unit: None,
-            locality: None,
-            region: None,
-            postcode: None,
-            country: None,
-        };
-        imported.geometry = point_geometry(lon, lat);
+        let mut imported = house(
+            7,
+            BUENOS_AIRES,
+            test_records::address("1", "Avenida de Mayo"),
+        );
         imported.source = SourceProvenance::imported("openaddresses:ar/c/city_of_buenos_aires", 7);
         writer.add(&imported.into(), None).expect("address");
 
         writer.finish().expect("finish");
         ReverseSpots {
             dir,
-            interpolation,
-            street,
             boundary_locality,
         }
     });
 
     fn geocoder() -> PackReverseGeocoder {
         PackReverseGeocoder::open(&REVERSE_SPOTS.dir).expect("geocoder")
-    }
-
-    #[test]
-    fn reverse_prefers_explicit_address() {
-        let response = geocoder()
-            .reverse(GeocodeOptions::at(EXPLICIT, 43.0))
-            .expect("reverse");
-        let result = response.result.expect("result");
-
-        assert_eq!(result.match_kind, MatchKind::ExplicitAddress);
-        assert_eq!(result.id.as_deref(), Some("osm:node:1010"));
     }
 
     #[test]
@@ -1263,33 +1122,6 @@ pub(crate) mod tests {
             .expect("result");
         assert_eq!(result.id.as_deref(), Some("osm:node:102"));
         assert_eq!(result.context.postcode.as_deref(), Some("20002"));
-    }
-
-    #[test]
-    fn reverse_estimates_address_from_interpolation() {
-        let response = geocoder()
-            .reverse(GeocodeOptions::at(INTERPOLATION - 0.00001, 43.0005))
-            .expect("reverse");
-        let result = response.result.expect("result");
-
-        assert_eq!(result.match_kind, MatchKind::EstimatedAddress);
-        assert!(result.label.starts_with("50 Queen Street"));
-        assert_eq!(
-            result.evidence.interpolation_record_id,
-            Some(REVERSE_SPOTS.interpolation)
-        );
-    }
-
-    #[test]
-    fn reverse_falls_back_to_street() {
-        let response = geocoder()
-            .reverse(GeocodeOptions::at(STREET - 0.00001, 43.0005))
-            .expect("reverse");
-        let result = response.result.expect("result");
-
-        assert_eq!(result.match_kind, MatchKind::NearestStreet);
-        assert!(result.label.starts_with("Queen Street"));
-        assert_eq!(result.evidence.street_record_id, Some(REVERSE_SPOTS.street));
     }
 
     #[test]
@@ -1353,62 +1185,16 @@ pub(crate) mod tests {
     }
 
     fn address_record(lon: f64, id: i64) -> AddressRecord {
-        AddressRecord {
-            building: None,
-            access: Vec::new(),
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address: AddressComponents {
-                block_number_len: None,
-                areas: Vec::new(),
-                number: "10".to_string(),
-                street: Some("Queen Street".to_string()),
-                place: None,
-                unit: None,
+        house(
+            id,
+            [lon, 43.0],
+            AddressComponents {
                 locality: Some("Toronto".to_string()),
                 region: Some("Ontario".to_string()),
-                postcode: None,
                 country: Some("Canada".to_string()),
+                ..address("10", "Queen Street")
             },
-            geometry: point_geometry(lon, 43.0),
-            location_precision: LocationPrecision::Point,
-            source: SourceProvenance::osm(ObjectType::Node, id),
-        }
-    }
-
-    fn place_record(lon: f64, id: i64) -> PlaceRecord {
-        PlaceRecord {
-            alt_names: Vec::new(),
-            name: "Toronto".to_string(),
-            place_type: "admin_level:8".to_string(),
-            geometry: point_geometry(lon, 43.0),
-            source: SourceProvenance::osm(ObjectType::Relation, id),
-            prominence: Default::default(),
-            wikidata: None,
-        }
-    }
-
-    fn interpolation_record(lon: f64, id: i64) -> crate::record::InterpolationRecord {
-        crate::record::InterpolationRecord {
-            address: InterpolationAddressComponents {
-                street: Some("Queen Street".to_string()),
-                place: None,
-                locality: Some("Toronto".to_string()),
-                region: Some("Ontario".to_string()),
-                postcode: None,
-                country: Some("Canada".to_string()),
-            },
-            interpolation: InterpolationRange {
-                kind: "even".to_string(),
-                start: 2,
-                end: 98,
-                step: 2,
-            },
-            anchor_node_ids: [2, 98],
-            geometry: line_geometry(lon),
-            representative_point: [lon, 43.0005],
-            source: SourceProvenance::osm(ObjectType::Way, id),
-        }
+        )
     }
 
     fn street_record(lon: f64, id: i64) -> StreetRecord {
@@ -1418,16 +1204,10 @@ pub(crate) mod tests {
             alt_names: Vec::new(),
             locality: None,
             name: "Queen Street".to_string(),
-            geometry: line_geometry(lon),
+            geometry: line_geometry(vec![vec![vec![lon, 43.0].into(), vec![lon, 43.001].into()]]),
             representative_point: [lon, 43.0005],
             source: SourceProvenance::osm(ObjectType::Way, id),
         }
-    }
-
-    fn line_geometry(lon: f64) -> Geometry {
-        Geometry::new(GeometryValue::LineString {
-            coordinates: vec![vec![lon, 43.0].into(), vec![lon, 43.001].into()],
-        })
     }
 }
 

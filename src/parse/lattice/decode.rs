@@ -360,20 +360,19 @@ pub(super) fn decode(
         for &span_index in &lattice.by_end[end] {
             let span = &lattice.spans[span_index];
             let starts = previous_states(span.start);
+            let edges = weights.edges(span, country);
             for label in Label::ALL {
                 if allows.is_some_and(|allows| !allows(span, label)) {
                     continue;
                 }
                 let next = label as usize;
-                let edge = weights.edge(span, label, country);
-                let mut hash_extension = HashExtension::new(next, span.end - span.start);
                 for previous in starts.clone() {
                     let transition = transitions.get(previous, next);
                     for rank in 0..cells[span.start][previous].len() {
                         let entry = &cells[span.start][previous][rank];
                         let candidate = Entry {
-                            score: entry.score + transition + edge,
-                            hash: hash_extension.apply(entry.hash),
+                            score: entry.score + transition + edges[next],
+                            hash: extend_hash(entry.hash, next, span.end - span.start),
                             back: Some(Back {
                                 span: span_index,
                                 previous,
@@ -435,25 +434,10 @@ struct Back {
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-struct HashExtension {
-    label: u64,
-    tokens: usize,
-}
-
-impl HashExtension {
-    fn new(label: usize, tokens: usize) -> Self {
-        Self {
-            label: label as u64 + 1,
-            tokens,
-        }
-    }
-
-    fn apply(&mut self, mut hash: u64) -> u64 {
-        for _ in 0..self.tokens {
-            hash = (hash ^ self.label).wrapping_mul(HASH_PRIME);
-        }
-        hash
-    }
+fn extend_hash(hash: u64, label: usize, tokens: usize) -> u64 {
+    (0..tokens).fold(hash, |hash, _| {
+        (hash ^ (label as u64 + 1)).wrapping_mul(HASH_PRIME)
+    })
 }
 
 fn insert(cell: &mut Vec<Entry>, candidate: Entry, k: usize) {

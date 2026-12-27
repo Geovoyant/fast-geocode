@@ -11,7 +11,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     error::{Error, Result},
     search::structured::{cell, cell_box},
-    util::codec::{get_i64, get_u8, get_u64, put_i64, put_u64},
+    util::codec::{get_i64, get_u8, get_u32, get_u64, put_i64, put_u64},
 };
 
 use super::{
@@ -376,7 +376,7 @@ impl<A> AtomBlock<A> {
         areas: Vec<A>,
         coordinates: CoordinateUse,
     ) -> Result<Self> {
-        let key = [number(&mut input)?, number(&mut input)?];
+        let key = [get_u32(&mut input)?, get_u32(&mut input)?];
         let chains = decode_list(&mut input, |input| {
             let chain = decode_list(input, |input| index(input, areas.len()))?;
             if chain.windows(2).any(|pair| pair[0] >= pair[1]) {
@@ -386,7 +386,7 @@ impl<A> AtomBlock<A> {
         })?;
         let atoms = decode_list(&mut input, |input| {
             Ok(Atom {
-                id: number(input)?,
+                id: get_u32(input)?,
                 chain: index(input, chains.len())?,
             })
         })?;
@@ -408,9 +408,9 @@ impl<A> AtomBlock<A> {
         })?;
         let mut next_edge = 0;
         let cells = decode_list(&mut input, |input| {
-            let first = number(input)?;
+            let first = get_u32(input)?;
             let last = first
-                .checked_add(number(input)?)
+                .checked_add(get_u32(input)?)
                 .ok_or(Error::Decode("atom cell span overflows"))?;
             if first >> 16 != last >> 16 || block_of(first) != key || block_of(last) != key {
                 return Err(Error::Decode("an atom cell span lies outside its block"));
@@ -1113,10 +1113,9 @@ impl Cell {
                         touching.extend([edge.left, edge.right]);
                         continue;
                     }
-                    let low = edge.touch[1];
                     let high = edge.north_ceil;
                     let direction = dy.signum();
-                    if !(low..high.min(bounds[3])).contains(&lat)
+                    if !(south..high.min(bounds[3])).contains(&lat)
                         || (at_lat - at_lon) * direction <= 0
                     {
                         continue;
@@ -1205,7 +1204,7 @@ impl Cell {
                 }
                 let edges = decode_list(input, |input| {
                     let id = next_edge
-                        .checked_sub(number(input)?)
+                        .checked_sub(get_u32(input)?)
                         .ok_or(Error::Decode("invalid atom edge reference"))?;
                     let edge = geometry
                         .get(id as usize)
@@ -1251,7 +1250,7 @@ fn decode_list<T>(
 }
 
 fn index(input: &mut &[u8], len: usize) -> Result<u32> {
-    let id = number(input)?;
+    let id = get_u32(input)?;
     if id as usize >= len {
         return Err(Error::Decode("atom table index out of range"));
     }
@@ -1265,10 +1264,6 @@ fn frame_base(existing: usize, incoming: usize, message: &'static str) -> Result
         .checked_add(incoming)
         .ok_or(Error::Decode(message))?;
     Ok(existing)
-}
-
-pub(super) fn number(input: &mut &[u8]) -> Result<u32> {
-    u32::try_from(get_u64(input)?).map_err(|_| Error::Decode("atom number is out of range"))
 }
 
 fn degrees_e7(input: &mut &[u8]) -> Result<i32> {

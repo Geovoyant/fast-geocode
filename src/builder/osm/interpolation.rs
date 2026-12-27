@@ -83,15 +83,6 @@ pub(crate) fn emit_interpolation(
             return;
         }
     };
-    let issue = match anchors.len() {
-        0 => Some(CandidateIssue::InterpolationMissingAnchors),
-        1 => Some(CandidateIssue::InterpolationInsufficientNumericAnchors),
-        _ => None,
-    };
-    if let Some(issue) = issue {
-        reject_interpolation(issue, way_id, tags, out);
-        return;
-    }
 
     for pair in anchors.windows(2) {
         match interpolation_record_from_segment(way_id, tags, &rule, &pair[0], &pair[1], &points) {
@@ -122,17 +113,11 @@ fn interpolation_record_from_segment(
     validate_range(low_anchor.number, high_anchor.number, rule)?;
 
     let address = segment_address(way_tags, &low_anchor.tags, &high_anchor.tags)?;
-    if address.street.is_none() && address.place.is_none() {
-        return Err(CandidateIssue::InterpolationMissingStreetOrPlace);
-    }
 
-    let segment_points = segment_points_between(points, first_anchor.index, second_anchor.index)
-        .ok_or(CandidateIssue::InterpolationUnresolvedGeometry)?;
-    let segment_points = if reverse_geometry {
-        segment_points.into_iter().rev().collect::<Vec<_>>()
-    } else {
-        segment_points
-    };
+    let mut segment_points = points[first_anchor.index..=second_anchor.index].to_vec();
+    if reverse_geometry {
+        segment_points.reverse();
+    }
     let built = line_string_geometry(&segment_points)
         .ok_or(CandidateIssue::InterpolationUnresolvedGeometry)?;
 
@@ -175,11 +160,12 @@ fn numeric_anchors(
         });
     }
 
-    if anchors.is_empty() && found_housenumber {
-        return Err(CandidateIssue::InterpolationNonNumericAnchor);
+    match anchors.len() {
+        0 if found_housenumber => Err(CandidateIssue::InterpolationNonNumericAnchor),
+        0 => Err(CandidateIssue::InterpolationMissingAnchors),
+        1 => Err(CandidateIssue::InterpolationInsufficientNumericAnchors),
+        _ => Ok(anchors),
     }
-
-    Ok(anchors)
 }
 
 fn interpolation_rule(
@@ -223,10 +209,6 @@ fn validate_range(
     end: u32,
     rule: &InterpolationRule,
 ) -> std::result::Result<(), CandidateIssue> {
-    if start >= end {
-        return Err(CandidateIssue::InterpolationInvalidNumberRange);
-    }
-
     match rule.parity {
         Some(NumberParity::Odd) if start % 2 != 1 || end % 2 != 1 => {
             return Err(CandidateIssue::InterpolationInvalidParity);
@@ -304,35 +286,14 @@ fn optional_context(
     start_tags: &BTreeMap<String, String>,
     end_tags: &BTreeMap<String, String>,
 ) -> Option<String> {
-    let values = [way_tags, start_tags, end_tags]
+    let mut values = [way_tags, start_tags, end_tags]
         .into_iter()
-        .filter_map(|tags| tags.cleaned(key))
-        .collect::<Vec<_>>();
-    if values.is_empty() {
-        return None;
-    }
-    let first = normalize_for_compare(&values[0]);
-    if values
-        .iter()
-        .all(|value| normalize_for_compare(value) == first)
-    {
-        Some(values[0].clone())
-    } else {
-        None
-    }
-}
-
-fn segment_points_between(
-    points: &[(f64, f64)],
-    start_index: usize,
-    end_index: usize,
-) -> Option<Vec<(f64, f64)>> {
-    let start = start_index.min(end_index);
-    let end = start_index.max(end_index);
-    if end >= points.len() || end <= start {
-        return None;
-    }
-    Some(points[start..=end].to_vec())
+        .filter_map(|tags| tags.cleaned(key));
+    let first = values.next()?;
+    let compared = normalize_for_compare(&first);
+    values
+        .all(|value| normalize_for_compare(&value) == compared)
+        .then_some(first)
 }
 
 fn reject_interpolation(

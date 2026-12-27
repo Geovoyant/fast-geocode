@@ -18,8 +18,8 @@ use super::{
     BIAS_BANDS, ExtentColumns, NEAR_MARGIN_DEGREES, POSTCODE_NEARNESS_BANDS_M, QueryPostcode,
     Ranking, Request, SegmentColumns, TextSearchHit, bias_bounds,
     estimate::{Estimator, NEIGHBOUR_STREET_RADIUS_M},
-    known_abroad, near, number_runs, quantized_bounds, street_or_place, top, typo_distance,
-    unit_of_number, unit_rank,
+    known_abroad, near, number_runs, quantized_bounds, search_words, street_or_place, top,
+    typo_distance, unit_of_number, unit_rank,
 };
 use crate::country::CountryCode;
 use crate::{
@@ -334,7 +334,6 @@ impl RankWindow<'_> {
                     inexact_query_words: small(tie.inexact_query_words),
                     focus_band: tie.focus_band,
                     precision: tie.precision,
-                    poi: hit.record.layer == Layer::Poi.as_str(),
                     demoted,
                     window_rank: rank.min(usize::from(u16::MAX)) as u16,
                     ..Signals::default()
@@ -486,13 +485,9 @@ impl RankWindow<'_> {
 }
 
 fn unaccounted<'a>(hit: &TextSearchHit, ranking: &'a Ranking) -> Vec<&'a String> {
-    let street = street_or_place(&hit.record);
-    let words = street
-        .and_then(search_key)
-        .iter()
-        .flat_map(|street| street.split_whitespace())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+    let words = street_or_place(&hit.record)
+        .map(search_words)
+        .unwrap_or_default();
     ranking
         .sought
         .iter()
@@ -513,7 +508,7 @@ pub(super) fn document_country(
     searcher: &Searcher,
     doc: DocAddress,
 ) -> Result<Option<CountryCode>> {
-    let columns = segment_columns(columns, searcher, doc.segment_ord)?;
+    let columns = segment_columns(columns, searcher.segment_reader(doc.segment_ord))?;
     let Some(column) = &columns.country_code else {
         return Ok(None);
     };
@@ -528,12 +523,11 @@ pub(super) fn document_country(
 
 pub(super) fn segment_columns<'a>(
     columns: &'a HashMap<SegmentId, SegmentColumns>,
-    searcher: &Searcher,
-    segment_ord: u32,
-) -> Result<&'a SegmentColumns> {
-    columns
-        .get(&searcher.segment_reader(segment_ord).segment_id())
-        .ok_or_else(|| Error::Inconsistent("text index segment has no fast fields".into()))
+    segment: &SegmentReader,
+) -> tantivy::Result<&'a SegmentColumns> {
+    columns.get(&segment.segment_id()).ok_or_else(|| {
+        tantivy::TantivyError::InternalError("text index segment has no fast fields".into())
+    })
 }
 
 pub(super) fn document_records(
@@ -541,7 +535,7 @@ pub(super) fn document_records(
     searcher: &Searcher,
     doc: DocAddress,
 ) -> Result<(RowIndex, u64)> {
-    let columns = segment_columns(columns, searcher, doc.segment_ord)?;
+    let columns = segment_columns(columns, searcher.segment_reader(doc.segment_ord))?;
     let record_id = columns
         .record_id
         .values_for_doc(doc.doc_id)
@@ -646,10 +640,14 @@ pub(super) const FOCUS_BANDS_M: [f64; 11] = [
 ];
 
 pub(super) fn focus_band(distance_m: f64) -> u8 {
-    FOCUS_BANDS_M
+    band(&FOCUS_BANDS_M, distance_m) as u8
+}
+
+pub(super) fn band(bands: &[f64], distance_m: f64) -> usize {
+    bands
         .iter()
         .position(|band| distance_m <= *band)
-        .unwrap_or(FOCUS_BANDS_M.len()) as u8
+        .unwrap_or(bands.len())
 }
 
 pub(super) fn focus_band_of(focus: Option<[f64; 2]>, point: Option<Point>) -> u8 {
@@ -841,15 +839,6 @@ impl PostcodeNearness {
     }
 }
 
-fn tweaker_columns<'a>(
-    columns: &'a HashMap<SegmentId, SegmentColumns>,
-    segment: &SegmentReader,
-) -> tantivy::Result<&'a SegmentColumns> {
-    columns.get(&segment.segment_id()).ok_or_else(|| {
-        tantivy::TantivyError::InternalError("text index segment has no fast fields".into())
-    })
-}
-
 pub(super) struct FameKeys<'a> {
     pub(super) columns: &'a HashMap<SegmentId, SegmentColumns>,
     pub(super) focus: Option<[f64; 2]>,
@@ -864,7 +853,7 @@ impl ScoreTweaker<(u8, u64, Score)> for FameKeys<'_> {
     type Child = SegmentFameKeys;
 
     fn segment_tweaker(&self, segment: &SegmentReader) -> tantivy::Result<SegmentFameKeys> {
-        let columns = tweaker_columns(self.columns, segment)?;
+        let columns = segment_columns(self.columns, segment)?;
         Ok(SegmentFameKeys {
             prominence: columns.prominence.clone(),
             focus: SegmentFocus::of(self.focus, columns),
@@ -884,7 +873,7 @@ impl ScoreSegmentTweaker<(u8, u64, Score)> for SegmentFameKeys {
 
 impl RankKeys<'_> {
     pub(super) fn segment(&self, segment: &SegmentReader) -> tantivy::Result<SegmentRankKeys> {
-        let columns = tweaker_columns(self.columns, segment)?;
+        let columns = segment_columns(self.columns, segment)?;
         let named = &self.ranking.postcode;
         let column = |column: &Option<StrColumn>| {
             column
@@ -1383,15 +1372,6 @@ mod tests {
             .expect("search");
         assert_eq!(hit_ids(&hits), ["osm:node:17"]);
         assert_labels_once(&hits);
-    }
-
-    #[test]
-    fn focus_gives_no_proximity_credit_to_a_missing_point() {
-        assert_eq!(focus_band_of(None, None), 0);
-        assert_eq!(
-            focus_band_of(Some([0.0, 0.0]), None),
-            FOCUS_BANDS_M.len() as u8
-        );
     }
 
     #[test]

@@ -23,7 +23,9 @@ fn parse<F>(template: &str, field: &impl Fn(&str) -> F) -> Vec<Node<F>> {
     let mut rest = template;
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix("{{#first}}") {
-            let (inner, tail) = after.split_once("{{/first}}").unwrap_or((after, ""));
+            let (inner, tail) = after
+                .split_once("{{/first}}")
+                .expect("the embedded templates close every choice");
             nodes.push(Node::First(
                 inner
                     .split("||")
@@ -32,7 +34,9 @@ fn parse<F>(template: &str, field: &impl Fn(&str) -> F) -> Vec<Node<F>> {
             ));
             rest = tail;
         } else if let Some(after) = rest.strip_prefix("{{{") {
-            let (name, tail) = after.split_once("}}}").unwrap_or((after, ""));
+            let (name, tail) = after
+                .split_once("}}}")
+                .expect("the embedded templates close every field");
             nodes.push(Node::Field(field(name.trim())));
             rest = tail;
         } else {
@@ -112,6 +116,7 @@ mod tests {
     #[test]
     fn a_choice_writes_its_first_alternative_with_a_value() {
         let template = "{{{road}}}, {{{house_number}}}\\n{{#first}} {{{village}}} {{{postal_city}}} || {{{town}}}, x || {{{city}}} {{/first}} - {{{postcode}}}";
+        assert_eq!(written("", &[]), "");
         assert_eq!(
             written(template, &["postal_city", "town"]),
             "<road>, <house_number>\n<village> <postal_city> - <postcode>"
@@ -128,16 +133,6 @@ mod tests {
             written(template, &["road"]),
             "<road>, <house_number>\n? - <postcode>"
         );
-    }
-
-    #[test]
-    fn a_tag_left_open_ends_the_template_without_a_panic() {
-        assert_eq!(written("{{{road}}} {{{house", &[]), "<road> <house>");
-        assert_eq!(
-            written("a {{#first}} {{{city}}} || {{{town", &["town"]),
-            "a <town>"
-        );
-        assert_eq!(written("", &[]), "");
     }
 
     #[test]

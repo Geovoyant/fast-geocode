@@ -25,10 +25,7 @@ impl Weekday {
     }
 
     pub(crate) fn sunday_number(self) -> u8 {
-        match self {
-            Self::Sunday => 0,
-            day => u8::try_from(day.monday_index() + 1).unwrap_or_default(),
-        }
+        (self as u8 + 1) % 7
     }
 
     pub(crate) fn next(self) -> Self {

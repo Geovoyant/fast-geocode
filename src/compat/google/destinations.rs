@@ -12,12 +12,12 @@ use super::{
     invalid,
     language::Language,
     model::{Entrance, LocalizedText, PlaceView},
-    places::by_place_id,
+    places::{LANDMARK_RADIUS_M, MAX_LANDMARKS, by_place_id},
     respond, run,
 };
 use crate::{
     api::Common,
-    compat::{Args, VendorError, fieldmask::FieldMask, native},
+    compat::{Args, VendorError, fieldmask::FieldMask, given, native},
     http::server::AppState,
     record::Layer,
 };
@@ -92,9 +92,6 @@ struct Landmark {
     straight_line_distance_meters: f64,
 }
 
-const SURROUNDINGS_RADIUS_M: f64 = 300.0;
-const MAX_LANDMARKS: usize = 5;
-
 impl Destination {
     fn of(common: &Common, coordinates: [f64; 2], language: &Language) -> Self {
         let primary = PlaceView::of(common, coordinates, language);
@@ -120,7 +117,7 @@ impl Destination {
         let around = native::landmarks(
             state,
             self.point,
-            SURROUNDINGS_RADIUS_M,
+            LANDMARK_RADIUS_M,
             crate::http::bounds::MAX_SEARCH_LIMIT,
             language.code().map(str::to_string),
             &self.og_id,
@@ -229,10 +226,10 @@ async fn by_address(
             .map(|line| line.trim())
             .filter(|line| !line.is_empty())
             .collect(),
-        locality: blank_as_none(parts.locality.as_deref()),
-        region: blank_as_none(parts.administrative_area.as_deref()),
-        postcode: blank_as_none(parts.postal_code.as_deref()),
-        country: blank_as_none(parts.region_code.as_deref()),
+        locality: given(parts.locality.as_deref()),
+        region: given(parts.administrative_area.as_deref()),
+        postcode: given(parts.postal_code.as_deref()),
+        country: given(parts.region_code.as_deref()),
     };
     let args = query.args(|| Ok(None))?.maybe("lang", language.code());
     let found = native::geocode(state, args).await.map_err(from_problem)?;
@@ -288,8 +285,4 @@ async fn by_location(
         })
         .into_iter()
         .collect())
-}
-
-fn blank_as_none(text: Option<&str>) -> Option<&str> {
-    text.map(str::trim).filter(|text| !text.is_empty())
 }

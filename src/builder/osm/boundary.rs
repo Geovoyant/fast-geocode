@@ -5,9 +5,8 @@ use std::{
 };
 
 use geo::{
-    Area, BoundingRect, Centroid, Contains, Coord, CoordinatePosition, InteriorPoint, Intersects,
-    LineString, MultiPolygon, Polygon, PreparedGeometry, Rect, Relate,
-    coordinate_position::CoordPos,
+    Area, BoundingRect, Contains, Coord, CoordinatePosition, InteriorPoint, Intersects, LineString,
+    MultiPolygon, Polygon, PreparedGeometry, Rect, Relate, coordinate_position::CoordPos,
 };
 use rayon::prelude::*;
 use rstar::{AABB, RTree, RTreeObject};
@@ -37,7 +36,10 @@ use crate::{
 use super::{
     admin_levels::{self, RegionRole, admin_levels},
     areas::AtomIndex,
-    containment::{SHAPES_LABEL, ShapeRef, ShapeWriter, Shapes, encode_shape, narrowest_extent},
+    containment::{
+        SHAPES_LABEL, ShapeRef, ShapeWriter, Shapes, encode_shape, narrowest_extent,
+        repaired_interior_point,
+    },
     place::place_layer,
     poi::{PoiCandidate, outline},
     street::is_settlement,
@@ -157,7 +159,6 @@ impl RTreeObject for TownDot {
 pub(crate) struct SourceContext<'a> {
     pub country: Option<&'a str>,
     pub region: Option<&'a str>,
-    pub district: Option<&'a str>,
     pub locality: Option<&'a str>,
     pub neighbourhood: Option<&'a str>,
     pub place: Option<&'a str>,
@@ -171,7 +172,6 @@ impl<'a> SourceContext<'a> {
             locality: address.locality.as_deref(),
             neighbourhood: address.areas.last().map(String::as_str),
             place: address.place.as_deref(),
-            ..Self::default()
         }
     }
 }
@@ -323,10 +323,7 @@ impl BoundaryBuilder {
                             MultiPolygon(polygons)
                         }
                     };
-                    let (mut boundary, block) = built(parts, &tags, &geometry, true)?;
-                    let point = super::containment::repaired_interior_point(&block)?;
-                    boundary.representative_point = point;
-                    boundary.interior_point = Some(point);
+                    let (boundary, block) = built(parts, &tags, &geometry, true)?;
                     Some(Draft {
                         candidate: BoundaryCandidate {
                             source_object_type: kind,
@@ -499,20 +496,14 @@ impl BoundaryCandidate {
     pub(super) fn heap_bytes(&self) -> usize {
         let boundary = &self.boundary;
         let text = |value: &Option<String>| value.as_ref().map_or(0, String::capacity);
+        let texts = |values: &Vec<String>| {
+            values.capacity() * std::mem::size_of::<String>()
+                + values.iter().map(String::capacity).sum::<usize>()
+        };
         std::mem::size_of::<Self>()
             + boundary.name.capacity()
-            + boundary.alt_names.capacity() * std::mem::size_of::<String>()
-            + boundary
-                .alt_names
-                .iter()
-                .map(String::capacity)
-                .sum::<usize>()
-            + boundary.point_names.capacity() * std::mem::size_of::<String>()
-            + boundary
-                .point_names
-                .iter()
-                .map(String::capacity)
-                .sum::<usize>()
+            + texts(&boundary.alt_names)
+            + texts(&boundary.point_names)
             + text(&boundary.place_type)
             + text(&boundary.designation)
             + text(&boundary.inferred_country_code)
@@ -1108,14 +1099,9 @@ impl BoundaryIndex {
         named: impl IntoIterator<Item = (RowIndex, Settlement)>,
         dots: Vec<TownDot>,
     ) {
-        let at = self
-            .boundaries
-            .iter()
-            .enumerate()
-            .map(|(index, boundary)| (boundary.record_id, index))
-            .collect::<HashMap<_, _>>();
         for (record_id, settlement) in named {
-            if let Some(boundary) = at.get(&record_id).map(|index| &mut self.boundaries[*index]) {
+            if let Some(&index) = self.by_record.get(&record_id) {
+                let boundary = &mut self.boundaries[index];
                 boundary.town = Some(
                     boundary
                         .town
@@ -1365,19 +1351,9 @@ impl BoundaryIndex {
 
     fn lies_inside(&self, inner: &AcceptedBoundary, outer: &AcceptedBoundary) -> bool {
         let covers = |area: &AcceptedBoundary, point: Option<[f64; 2]>| {
-            let source = (
-                object_type_code(area.source_object_type),
-                area.source_object_id,
-            );
             self.atoms.at(point?, |mut rows| {
                 Iterator::any(&mut rows, |index| {
-                    index.is_some_and(|index| {
-                        let held = &self.boundaries[index];
-                        (
-                            object_type_code(held.source_object_type),
-                            held.source_object_id,
-                        ) == source
-                    })
+                    index.is_some_and(|index| self.boundaries[index].record_id == area.record_id)
                 })
             })
         };
@@ -1771,7 +1747,9 @@ pub(crate) fn place_relations(
                     Entrance::of_tag(Some(kind), vertex.lon, vertex.lat)
                 })
                 .collect();
-            let Some((geometry, _)) = rings_geometry(lines) else {
+            let Some(geometry) =
+                multipolygon_from_rings(stitch_rings(lines.outer), stitch_rings(lines.inner))
+            else {
                 return Ok(None);
             };
             let Some(point) = geometry.interior_point() else {
@@ -1820,18 +1798,6 @@ fn member_lines(
     }))
 }
 
-fn rings_geometry(lines: MemberLines) -> Option<(MultiPolygon<f64>, bool)> {
-    let (outer_rings, outer_closed) = stitch_rings(lines.outer);
-    if outer_rings.is_empty() {
-        return None;
-    }
-    let (inner_rings, _) = stitch_rings(lines.inner);
-    Some((
-        multipolygon_from_rings(outer_rings, inner_rings)?,
-        outer_closed,
-    ))
-}
-
 fn built(
     parts: AreaParts,
     tags: &BTreeMap<String, String>,
@@ -1847,11 +1813,11 @@ fn built(
         place_layer,
         designation,
     } = parts;
-    let representative_point = representative_point(geometry)?;
     let bounds = geometry.bounding_rect()?;
     let mut block = Vec::new();
     encode_shape(geometry, &mut block)?;
     let extent = narrowest_extent(&block)?;
+    let point = repaired_interior_point(&block)?;
     Some((
         BuiltBoundary {
             layer,
@@ -1873,10 +1839,8 @@ fn built(
             bounds,
             extent,
             area: geometry.unsigned_area(),
-            representative_point,
-            interior_point: geometry
-                .interior_point()
-                .map(|point| [point.x(), point.y()]),
+            representative_point: point,
+            interior_point: Some(point),
             rings_closed,
             settled: false,
             town: None,
@@ -1934,10 +1898,9 @@ fn ring_line_string(ring: &[Vertex]) -> LineString<f64> {
     )
 }
 
-fn stitch_rings(mut segments: Vec<Vec<Vertex>>) -> (Vec<Vec<Vertex>>, bool) {
+fn stitch_rings(mut segments: Vec<Vec<Vertex>>) -> Vec<Vec<Vertex>> {
     segments.retain(|segment| segment.len() >= 2);
     let mut rings = Vec::new();
-    let mut closed = true;
 
     while let Some(mut ring) = segments.pop() {
         loop {
@@ -1947,7 +1910,6 @@ fn stitch_rings(mut segments: Vec<Vec<Vertex>>) -> (Vec<Vec<Vertex>>, bool) {
             }
 
             let Some(index) = segments.iter().position(|segment| can_join(&ring, segment)) else {
-                closed = false;
                 break;
             };
             let segment = segments.swap_remove(index);
@@ -1955,7 +1917,7 @@ fn stitch_rings(mut segments: Vec<Vec<Vertex>>) -> (Vec<Vec<Vertex>>, bool) {
         }
     }
 
-    (rings, closed)
+    rings
 }
 
 fn asset_geometry(
@@ -2217,12 +2179,8 @@ fn country_code_from_tags(tags: &BTreeMap<String, String>, layer: PlaceLayer) ->
     if layer == PlaceLayer::Region {
         let iso = tags.cleaned("ISO3166-2")?;
         let (country, _) = iso.split_once('-')?;
-        if country.len() == 2
-            && country
-                .chars()
-                .all(|character| character.is_ascii_alphabetic())
-        {
-            return Some(country.to_ascii_uppercase());
+        if country.len() == 2 {
+            return CountryCode::parse(country).map(|code| code.to_string());
         }
     }
 
@@ -2261,38 +2219,30 @@ fn provisional_admin_layer(admin_level: u8) -> Option<PlaceLayer> {
     Some(conventional_admin_layer(admin_level).unwrap_or(PlaceLayer::SubNeighbourhood))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Want {
-    layer: Option<PlaceLayer>,
-    stated: bool,
-}
-
-fn anchor_level(levels: &BTreeMap<u8, Want>) -> Option<u8> {
+fn anchor_level(levels: &BTreeMap<u8, Option<PlaceLayer>>) -> Option<u8> {
     levels
         .iter()
-        .find(|(_, want)| want.layer == Some(PlaceLayer::Locality))
+        .find(|(_, want)| **want == Some(PlaceLayer::Locality))
         .or_else(|| {
             levels
                 .iter()
-                .find(|(_, want)| want.layer.is_none_or(|layer| layer > PlaceLayer::District))
+                .find(|(_, want)| want.is_none_or(|layer| layer > PlaceLayer::District))
         })
         .map(|(level, _)| *level)
 }
 
-fn folded_levels(levels: &BTreeMap<u8, Want>, locality_at: usize) -> BTreeSet<u8> {
+fn folded_levels(levels: &BTreeMap<u8, Option<PlaceLayer>>, locality_at: usize) -> BTreeSet<u8> {
     let Some(anchor) = anchor_level(levels) else {
         return BTreeSet::new();
     };
     let above = levels.range(..anchor).count();
     levels
         .range(..anchor)
-        .filter(|(_, want)| want.layer.is_none())
+        .filter(|(_, want)| want.is_none())
         .take(above.saturating_sub(locality_at))
         .map(|(level, _)| *level)
         .collect()
 }
-
-const ADMIN_LAYER_ORDER: [PlaceLayer; 9] = PlaceLayer::ADMIN;
 
 const MIN_PLACE_TAGGED_BOUNDARIES: usize = 10;
 const PLACE_TAG_AGREEMENT: f64 = 0.8;
@@ -2332,23 +2282,21 @@ pub(super) fn assign_layers_by_containment(
         .collect::<Vec<_>>();
     let tagged = tagged_level_layers(candidates, &country_ids);
 
-    let mut wanted: BTreeMap<CountryId, BTreeMap<u8, Want>> = BTreeMap::new();
+    let mut wanted: BTreeMap<CountryId, BTreeMap<u8, Option<PlaceLayer>>> = BTreeMap::new();
     for (index, candidate) in candidates.iter().enumerate() {
         let Some(level) = candidate.boundary.admin_level else {
             continue;
         };
         let country = country_ids[index];
-        let stated = verdicts[index].or_else(|| tagged.get(&(country, level)).copied());
-        let want = Want {
-            layer: stated.or_else(|| conventional_admin_layer(level)),
-            stated: stated.is_some(),
-        };
+        let want = verdicts[index]
+            .or_else(|| tagged.get(&(country, level)).copied())
+            .or_else(|| conventional_admin_layer(level));
         let slot = wanted
             .entry(country)
             .or_default()
             .entry(level)
             .or_insert(want);
-        if let (Some(have), Some(layer)) = (slot.layer, want.layer)
+        if let (Some(have), Some(layer)) = (*slot, want)
             && layer < have
         {
             *slot = want;
@@ -2369,14 +2317,14 @@ pub(super) fn assign_layers_by_containment(
         let mut next = 0usize;
         let mut held = TierSet::default();
         for (index, (&level, want)) in levels.iter().enumerate() {
-            if let Some(layer) = want.layer.filter(|&layer| held.contains(layer)) {
+            if let Some(layer) = want.filter(|&layer| held.contains(layer)) {
                 let deeper = layer as usize + 1;
-                let free = ADMIN_LAYER_ORDER.get(deeper).copied().filter(|&candidate| {
+                let free = PlaceLayer::ADMIN.get(deeper).copied().filter(|&candidate| {
                     !held.contains(candidate)
                         && !levels
                             .values()
                             .skip(index + 1)
-                            .any(|want| want.layer == Some(candidate))
+                            .any(|want| *want == Some(candidate))
                 });
                 let layer = free.unwrap_or(layer);
                 assigned.insert((*country, level), layer);
@@ -2384,13 +2332,13 @@ pub(super) fn assign_layers_by_containment(
                 next = next.max(layer as usize + 1);
                 continue;
             }
-            let innermost = ADMIN_LAYER_ORDER.len() - 1;
+            let innermost = PlaceLayer::ADMIN.len() - 1;
             let cap = innermost.saturating_sub(levels.len() - index - 1);
             let at = if Some(index) == anchor_index {
                 next.max(LOCALITY_AT.min(cap))
             } else {
-                let at = match want.layer {
-                    Some(layer) => ADMIN_LAYER_ORDER
+                let at = match *want {
+                    Some(layer) => PlaceLayer::ADMIN
                         .iter()
                         .position(|tier| *tier == layer)
                         .unwrap_or(next)
@@ -2400,8 +2348,8 @@ pub(super) fn assign_layers_by_containment(
                 let contested = levels
                     .values()
                     .skip(index + 1)
-                    .filter_map(|want| want.layer)
-                    .filter_map(|layer| ADMIN_LAYER_ORDER.iter().position(|tier| *tier == layer))
+                    .flatten()
+                    .filter_map(|layer| PlaceLayer::ADMIN.iter().position(|tier| tier == layer))
                     .filter(|wanted| *wanted <= at)
                     .count();
                 let at = next.max(at - contested.min(at));
@@ -2414,7 +2362,7 @@ pub(super) fn assign_layers_by_containment(
                 if at > cap { cap.max(next) } else { at }
             }
             .min(innermost);
-            let layer = ADMIN_LAYER_ORDER[at];
+            let layer = PlaceLayer::ADMIN[at];
             assigned.insert((*country, level), layer);
             held.insert(layer);
             next = at + 1;
@@ -2428,7 +2376,8 @@ pub(super) fn assign_layers_by_containment(
                 assigned.insert((*country, level), layer);
             }
         }
-        if let Some(name) = country.and_then(|id| country_names[usize::from(id)].as_deref()) {
+        if let Some(id) = *country {
+            let name = &country_names[usize::from(id)];
             keep_state_region(name, *country, levels, &mut assigned);
         }
     }
@@ -2447,12 +2396,12 @@ pub(super) fn assign_layers_by_containment(
 fn keep_state_region(
     country: &str,
     country_id: CountryId,
-    levels: &BTreeMap<u8, Want>,
+    levels: &BTreeMap<u8, Option<PlaceLayer>>,
     assigned: &mut BTreeMap<(CountryId, u8), PlaceLayer>,
 ) {
     let table = admin_levels();
     let Some((&state, _)) = levels.iter().find(|&(&level, want)| {
-        want.layer == Some(PlaceLayer::Region)
+        *want == Some(PlaceLayer::Region)
             && table.region_role(country, level) == Some(RegionRole::State)
     }) else {
         return;
@@ -2475,15 +2424,11 @@ fn keep_state_region(
 fn table_layers(
     candidates: &[BoundaryCandidate],
     shapes: &Shapes,
-    country_names: &[Option<String>],
+    country_names: &[String],
     country_ids: &[CountryId],
 ) -> (Vec<Option<Option<PlaceLayer>>>, Vec<String>) {
     let table = admin_levels();
-    let present = country_names
-        .iter()
-        .flatten()
-        .cloned()
-        .collect::<BTreeSet<_>>();
+    let present = country_names.iter().cloned().collect::<BTreeSet<_>>();
     let by_object = candidates
         .iter()
         .enumerate()
@@ -2498,7 +2443,7 @@ fn table_layers(
         .iter()
         .zip(country_ids)
         .map(|(candidate, country)| {
-            let country = country.and_then(|id| country_names[usize::from(id)].as_deref());
+            let country = country.map(|id| country_names[usize::from(id)].as_str());
             let boundary = admin_levels::Boundary {
                 object: (candidate.source_object_type, candidate.source_object_id),
                 country,
@@ -2649,10 +2594,10 @@ impl Countries {
         Some(at)
     }
 
-    fn lowercased(&self) -> Vec<Option<String>> {
+    fn lowercased(&self) -> Vec<String> {
         self.codes
             .iter()
-            .map(|code| Some(code.to_ascii_lowercase()))
+            .map(|code| code.to_ascii_lowercase())
             .collect()
     }
 }
@@ -2677,10 +2622,6 @@ fn place_tag_disagrees_with_level(boundary: &BuiltBoundary, tagged: PlaceLayer) 
 }
 
 const COUNTRY_ADMIN_LEVEL: u8 = 2;
-
-fn representative_point(geometry: &MultiPolygon<f64>) -> Option<[f64; 2]> {
-    geometry.centroid().map(|point| [point.x(), point.y()])
-}
 
 fn compare_boundary(
     layer: PlaceLayer,
@@ -2726,7 +2667,7 @@ fn source_value_for_layer<'a>(
     match layer {
         PlaceLayer::Country => source_context.country,
         PlaceLayer::Region | PlaceLayer::SubRegion => source_context.region,
-        PlaceLayer::District | PlaceLayer::SubDistrict => source_context.district,
+        PlaceLayer::District | PlaceLayer::SubDistrict => None,
         PlaceLayer::Locality | PlaceLayer::SubLocality => source_context.locality,
         PlaceLayer::Neighbourhood | PlaceLayer::SubNeighbourhood => source_context.neighbourhood,
         PlaceLayer::Place => source_context.place,
@@ -2955,6 +2896,7 @@ impl Spill for SetItem {
     }
 
     fn decode(input: &mut &[u8]) -> Result<Self> {
+        use super::spill::get_strings;
         use crate::util::codec::{
             get_extent, get_i64, get_opt_string, get_string, get_u8, get_u64,
         };
@@ -2977,9 +2919,7 @@ impl Spill for SetItem {
                 let admin_level = get_u8(input)?.checked_sub(1);
                 let place_type = get_opt_string(input)?;
                 let name = get_string(input)?;
-                let alt_names = (0..get_u64(input)?)
-                    .map(|_| get_string(input))
-                    .collect::<Result<Vec<_>>>()?;
+                let alt_names = get_strings(input)?;
                 let language_names = (0..get_u64(input)?)
                     .map(|_| Ok((get_string(input)?, get_string(input)?)))
                     .collect::<Result<Vec<_>>>()?;
@@ -3010,9 +2950,7 @@ impl Spill for SetItem {
                     *value = super::checkpoint::get_f64(input)?;
                 }
                 let [min_x, min_y, max_x, max_y, area, lon, lat] = values;
-                let point_names = (0..get_u64(input)?)
-                    .map(|_| get_string(input))
-                    .collect::<Result<Vec<_>>>()?;
+                let point_names = get_strings(input)?;
                 let flag = |input: &mut &[u8], what| match get_u8(input)? {
                     0 => Ok(false),
                     1 => Ok(true),
@@ -3086,7 +3024,7 @@ impl Spill for SetItem {
     }
 }
 
-fn object_type_code(object_type: ObjectType) -> u8 {
+pub(super) fn object_type_code(object_type: ObjectType) -> u8 {
     match object_type {
         ObjectType::Node => 0,
         ObjectType::Way => 1,
@@ -3095,7 +3033,7 @@ fn object_type_code(object_type: ObjectType) -> u8 {
     }
 }
 
-fn object_type_of(code: u8) -> Result<ObjectType> {
+pub(super) fn object_type_of(code: u8) -> Result<ObjectType> {
     Ok(match code {
         0 => ObjectType::Node,
         1 => ObjectType::Way,
@@ -3193,17 +3131,12 @@ mod tests {
 
     #[test]
     fn one_tier_many_boundaries_picks_the_smallest_and_flags_it() {
-        let big = square_boundary(1, "Big", PlaceLayer::Locality, -2.0, -2.0, 2.0, 2.0);
-        let small = square_boundary(2, "Small", PlaceLayer::Locality, -1.0, -1.0, 1.0, 1.0);
-        let mid = square_boundary(3, "Mid", PlaceLayer::Locality, -1.5, -1.5, 1.5, 1.5);
-
-        for order in [vec![big, small, mid], {
-            let big = square_boundary(1, "Big", PlaceLayer::Locality, -2.0, -2.0, 2.0, 2.0);
-            let small = square_boundary(2, "Small", PlaceLayer::Locality, -1.0, -1.0, 1.0, 1.0);
-            let mid = square_boundary(3, "Mid", PlaceLayer::Locality, -1.5, -1.5, 1.5, 1.5);
-            vec![mid, small, big]
-        }] {
-            let index = test_index(order, [0.0, 0.0]);
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let boundaries = order.map(|at| {
+                let (id, name, side) = [(1, "Big", 2.0), (2, "Small", 1.0), (3, "Mid", 1.5)][at];
+                square_boundary(id, name, PlaceLayer::Locality, -side, -side, side, side)
+            });
+            let index = test_index(boundaries.into(), [0.0, 0.0]);
             let assignment = index.context_for_point(0.0, 0.0, &SourceContext::default());
             assert_eq!(
                 assignment.admin_context.locality_record_id(),
@@ -3352,14 +3285,7 @@ mod tests {
     }
 
     fn test_boundary(layer: PlaceLayer) -> BuiltBoundary {
-        let ring = LineString::from(vec![
-            (-1.0, -1.0),
-            (1.0, -1.0),
-            (1.0, 1.0),
-            (-1.0, 1.0),
-            (-1.0, -1.0),
-        ]);
-        let geometry = MultiPolygon::new(vec![Polygon::new(ring, Vec::new())]);
+        let bounds = Rect::new((-1.0, -1.0), (1.0, 1.0));
         BuiltBoundary {
             layer,
             admin_level: Some(4),
@@ -3374,12 +3300,12 @@ mod tests {
             area_tags: AreaTags::default(),
             plate_code: None,
             default_language: None,
-            representative_point: representative_point(&geometry).expect("point"),
+            representative_point: [0.0, 0.0],
             interior_point: None,
             shape: ShapeRef::default(),
-            bounds: geometry.bounding_rect().expect("bounds"),
+            bounds,
             extent: Extent::from_sides([-10_000_000, -10_000_000, 10_000_000, 10_000_000]),
-            area: geometry.unsigned_area(),
+            area: bounds.unsigned_area(),
             prominence: Default::default(),
             wikidata: None,
             rings_closed: true,
@@ -3502,16 +3428,15 @@ mod tests {
         assert_eq!(tuple.get(PlaceLayer::Locality), Some(47811));
         assert_eq!(tuple.get(PlaceLayer::SubLocality), Some(271_110));
         assert_eq!(tuple.get(PlaceLayer::Neighbourhood), None);
-    }
 
-    #[test]
-    fn one_admin_level_takes_one_layer_even_with_a_table_override() {
-        let (set, record_ids) = dutch_shared_tier_boundaries();
-        let index = set.into_index(&record_ids, &HashMap::new());
         let tuple = index
             .context_for_point(0.01, 0.0, &SourceContext::default())
             .admin_context;
-        assert_eq!(tuple.get(PlaceLayer::SubLocality), Some(9_010_001));
+        assert_eq!(
+            tuple.get(PlaceLayer::SubLocality),
+            Some(9_010_001),
+            "one admin level takes one layer even with a table override"
+        );
         assert_eq!(tuple.get(PlaceLayer::Neighbourhood), None);
     }
 
@@ -3637,47 +3562,26 @@ mod tests {
     }
 
     #[test]
-    fn every_country_in_the_table_fills_locality() {
-        let mut empty = Vec::new();
-        for (country, levels) in admin_levels().levels_by_country() {
-            if levels.len() < 2 || !admin_levels().names_a_locality(&country) {
-                continue;
+    fn every_country_in_the_table_fills_locality_with_or_without_a_country_boundary() {
+        for outermost in [0, COUNTRY_ADMIN_LEVEL + 1] {
+            let mut empty = Vec::new();
+            for (country, mut levels) in admin_levels().levels_by_country() {
+                levels.retain(|level| *level >= outermost);
+                if levels.len() < 2 || !admin_levels().names_a_locality(&country) {
+                    continue;
+                }
+                let layers = layers_for_levels_in(Some(&country), &levels);
+                if !layers.values().any(|layer| *layer == PlaceLayer::Locality) {
+                    empty.push(format!("{country} {levels:?} -> {layers:?}"));
+                }
             }
-            let layers = layers_for_levels_in(Some(&country), &levels);
-            if !layers.values().any(|layer| *layer == PlaceLayer::Locality) {
-                empty.push(format!("{country} {levels:?} -> {layers:?}"));
-            }
+            assert!(
+                empty.is_empty(),
+                "{} countries fill no locality from admin level {outermost} inwards:\n  {}",
+                empty.len(),
+                empty.join("\n  ")
+            );
         }
-        assert!(
-            empty.is_empty(),
-            "{} of the table's countries fill no locality:\n  {}",
-            empty.len(),
-            empty.join("\n  ")
-        );
-    }
-
-    #[test]
-    fn every_country_fills_locality_without_a_country_boundary() {
-        let mut empty = Vec::new();
-        for (country, levels) in admin_levels().levels_by_country() {
-            let levels = levels
-                .into_iter()
-                .filter(|level| *level > COUNTRY_ADMIN_LEVEL)
-                .collect::<Vec<_>>();
-            if levels.len() < 2 || !admin_levels().names_a_locality(&country) {
-                continue;
-            }
-            let layers = layers_for_levels_in(Some(&country), &levels);
-            if !layers.values().any(|layer| *layer == PlaceLayer::Locality) {
-                empty.push(format!("{country} {levels:?} -> {layers:?}"));
-            }
-        }
-        assert!(
-            empty.is_empty(),
-            "{} countries fill no locality without a country boundary:\n  {}",
-            empty.len(),
-            empty.join("\n  ")
-        );
     }
 
     #[test]
@@ -3732,7 +3636,7 @@ mod tests {
             (PlaceLayer::Region, PlaceLayer::Region)
         );
         assert_eq!(layers[&8], PlaceLayer::Locality);
-        let innermost = *ADMIN_LAYER_ORDER.last().expect("tiers");
+        let innermost = *PlaceLayer::ADMIN.last().expect("tiers");
         assert_eq!(
             (layers[&10], layers[&11]),
             (PlaceLayer::Neighbourhood, innermost)
@@ -3755,7 +3659,7 @@ mod tests {
             let mut occupied = TierSet::default();
             for (&level, &layer) in &layers {
                 if occupied.contains(layer)
-                    && let Some(next) = ADMIN_LAYER_ORDER
+                    && let Some(next) = PlaceLayer::ADMIN
                         .windows(2)
                         .find(|tiers| tiers[0] == layer)
                         .map(|tiers| tiers[1])
@@ -3785,12 +3689,7 @@ mod tests {
     }
 
     fn layers_for_levels(levels: &[u8]) -> BTreeMap<u8, PlaceLayer> {
-        layers_for_tagged_levels(
-            &levels
-                .iter()
-                .map(|level| (*level, None, 1))
-                .collect::<Vec<_>>(),
-        )
+        layers_for_levels_in(None, levels)
     }
 
     fn layers_for_levels_in(country: Option<&str>, levels: &[u8]) -> BTreeMap<u8, PlaceLayer> {
@@ -3822,37 +3721,20 @@ mod tests {
             .collect::<Vec<_>>();
         for (index, &(level, place_layer)) in levels.iter().enumerate() {
             let span = 10.0 / (index + 1) as f64;
-            let ring = LineString::from(vec![
-                (-span, -span),
-                (span, -span),
-                (span, span),
-                (-span, span),
-                (-span, -span),
-            ]);
-            let geometry = MultiPolygon::new(vec![Polygon::new(ring, Vec::new())]);
-            let (shape, bounds, area) = with_shape(&mut shapes, &geometry);
+            let square = Rect::new((-span, -span), (span, span));
+            let (shape, bounds, area) =
+                with_shape(&mut shapes, &MultiPolygon::new(vec![square.to_polygon()]));
             candidates.push(BoundaryCandidate {
                 source_object_type: ObjectType::Relation,
                 source_object_id: index as i64 + 1,
                 label: None,
                 boundary: BuiltBoundary {
-                    layer: provisional_admin_layer(level).expect("layer"),
                     admin_level: Some(level),
-                    place_type: None,
                     name: format!("level {level}"),
-                    alt_names: Vec::new(),
-                    language_names: Vec::new(),
                     place_layer,
-                    designation: None,
                     inferred_country_code: country
                         .map(str::to_ascii_uppercase)
                         .or_else(|| (level <= 2).then(|| "AU".to_string())),
-                    subdivision_code: None,
-                    area_tags: AreaTags::default(),
-                    plate_code: None,
-                    default_language: None,
-                    representative_point: representative_point(&geometry).expect("point"),
-                    interior_point: None,
                     shape,
                     bounds,
                     extent: Extent::from_sides(
@@ -3865,12 +3747,7 @@ mod tests {
                         .map(|side| (side * 1e7) as i32),
                     ),
                     area,
-                    prominence: Default::default(),
-                    wikidata: None,
-                    rings_closed: true,
-                    settled: false,
-                    town: None,
-                    point_names: Vec::new(),
+                    ..test_boundary(provisional_admin_layer(level).expect("layer"))
                 },
             });
         }
@@ -4023,17 +3900,7 @@ mod tests {
         max_x: f64,
         max_y: f64,
     ) -> AcceptedBoundary {
-        let polygon = Polygon::new(
-            LineString::from(vec![
-                (min_x, min_y),
-                (max_x, min_y),
-                (max_x, max_y),
-                (min_x, max_y),
-                (min_x, min_y),
-            ]),
-            Vec::new(),
-        );
-        let geometry = MultiPolygon::new(vec![polygon]);
+        let bounds = Rect::new((min_x, min_y), (max_x, max_y));
         AcceptedBoundary {
             record_id,
             layer,
@@ -4043,10 +3910,10 @@ mod tests {
             inferred_country_record_id: None,
             source_object_type: ObjectType::Relation,
             source_object_id: record_id as i64,
-            area: geometry.unsigned_area(),
+            area: bounds.unsigned_area(),
             interior_point: None,
             town: None,
-            bounds: geometry.bounding_rect().expect("bounds"),
+            bounds,
         }
     }
 

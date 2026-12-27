@@ -14,13 +14,11 @@ const CHUNK_ITEMS: usize = 64;
 const MAP_BATCH_CHUNKS_PER_WORKER: usize = 4;
 
 pub(crate) trait Entry: Spill {
-    fn encode_following(&self, previous: Option<&Self>, out: &mut Vec<u8>) {
-        let _ = previous;
+    fn encode_following(&self, _previous: Option<&Self>, out: &mut Vec<u8>) {
         self.encode(out);
     }
 
-    fn decode_following(previous: Option<&Self>, input: &mut &[u8]) -> Result<Self> {
-        let _ = previous;
+    fn decode_following(_previous: Option<&Self>, input: &mut &[u8]) -> Result<Self> {
         Self::decode(input)
     }
 }

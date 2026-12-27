@@ -14,8 +14,8 @@ use serde_json::Value;
 use tokio::task;
 
 use super::{
-    Api, Context, Coordinates, Found, Geometry, LayerFields, Params, Translated, Types,
-    address_line, admitted, attribution, error, not_found,
+    Api, Context, Coordinates, Found, Geometry, LayerFields, Params, Translated, Types, admitted,
+    attribution, error, not_found,
 };
 use crate::{
     api::{
@@ -23,10 +23,10 @@ use crate::{
         ReverseCollection,
     },
     batch::map_in_order,
-    compat::{Args, decode_id, encode_area_id, encode_id, native::Caller},
+    compat::{Args, address_line, decode_id, encode_area_id, encode_id, native::Caller},
+    country::CountryCode,
     http::server::{self, AppState},
     http::{batch as og_batch, problem::Problem},
-    iso,
     stop::CancelOnDrop,
 };
 
@@ -653,7 +653,7 @@ fn forward_plan(params: &Params) -> Result<Plan, crate::compat::VendorError> {
         return Err(not_found());
     }
     let country = params.get("country");
-    let code = country.and_then(country_code);
+    let code = country.and_then(CountryCode::of_iso);
     let country_name = country.filter(|_| code.is_none());
     let line = params
         .get("address_line1")
@@ -686,7 +686,7 @@ fn forward_plan(params: &Params) -> Result<Plan, crate::compat::VendorError> {
     };
     let args = asked
         .set("limit", fetched.to_string())
-        .maybe("country", code)
+        .maybe("country", code.map(|code| code.to_string()))
         .maybe("focus", focus)
         .maybe("bbox", bbox)
         .maybe("lang", lang);
@@ -694,21 +694,8 @@ fn forward_plan(params: &Params) -> Result<Plan, crate::compat::VendorError> {
         lookup: Lookup::Geocode { args, limit },
         types,
         languages,
-        locality: params
-            .get("locality")
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned),
+        locality: params.get("locality").map(str::to_owned),
     })
-}
-
-fn country_code(value: &str) -> Option<String> {
-    let letters = value.bytes().all(|byte| byte.is_ascii_alphabetic());
-    match value.len() {
-        2 if letters => Some(value.to_ascii_uppercase()),
-        3 if letters => iso::alpha2_of(value).map(str::to_string),
-        _ => None,
-    }
 }
 
 fn reverse_plan(params: &Params) -> Result<Plan, crate::compat::VendorError> {

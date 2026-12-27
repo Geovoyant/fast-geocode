@@ -12,8 +12,8 @@ use std::{
 use crate::{
     alloc,
     builder::report::{Bound, BoundShares, InputRead, ResumeReport, StageReport},
-    error::{BuildCancelled, Result},
-    extsort::{IoTimes, Scratch, Traffic},
+    error::{Error, Result},
+    extsort::{IoTimes, Scratch, Traffic, nanos},
     memory::Budget,
     resources,
 };
@@ -132,10 +132,7 @@ impl BuildStage {
     }
 
     pub fn number(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|stage| *stage == self)
-            .map_or(0, |index| index + 1)
+        self as usize + 1
     }
 }
 
@@ -155,9 +152,7 @@ pub trait BuildObserver: Send + Sync {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveStage {
     pub stage: BuildStage,
-    pub elapsed: Duration,
     pub threads: usize,
-    pub units_per_sec: f64,
     pub input_bytes_per_sec: f64,
     pub scratch_bytes_per_sec: f64,
     pub live_scratch_bytes: u64,
@@ -263,7 +258,7 @@ impl Progress {
 
     pub(crate) fn check(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
-            return Err(BuildCancelled.into());
+            return Err(Error::Cancelled);
         }
         Ok(())
     }
@@ -278,10 +273,7 @@ pub(crate) struct InputCounter {
 impl InputCounter {
     pub(crate) fn add(&self, bytes: u64, time: Duration) {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
-        self.nanos.fetch_add(
-            u64::try_from(time.as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        self.nanos.fetch_add(nanos(time), Ordering::Relaxed);
     }
 
     fn read(&self) -> InputRead {
@@ -441,9 +433,7 @@ impl Meter {
         };
         let live = LiveStage {
             stage: start.stage,
-            elapsed: wall,
             threads: self.threads,
-            units_per_sec: units as f64 / secs,
             input_bytes_per_sec: input_bytes as f64 / secs,
             scratch_bytes_per_sec: report.scratch_written_bytes as f64 / secs,
             live_scratch_bytes: self.scratch.live_bytes(),

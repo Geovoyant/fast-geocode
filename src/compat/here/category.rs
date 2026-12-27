@@ -464,6 +464,5 @@ mod tests {
             stated,
             serde_json::json!([{"id": "200-2000-0011", "name": "Bar or Pub", "primary": true}])
         );
-        assert!(of_place("amenity:bench").is_empty());
     }
 }

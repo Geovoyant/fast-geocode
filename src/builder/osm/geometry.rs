@@ -12,12 +12,10 @@ pub(crate) fn centroid(points: &[(f64, f64)]) -> Option<(f64, f64)> {
         return None;
     }
 
-    let point = closed_way_polygon_geometry(points)
-        .or_else(|| line_string_geometry(points))
-        .map_or_else(
-            || average_point(points),
-            |built| lat_lon_from_position(built.representative_point),
-        );
+    let point = closed_way_polygon(points)
+        .and_then(|polygon| polygon.centroid())
+        .or_else(|| line_string(points)?.centroid())
+        .map_or_else(|| average_point(points), |point| (point.y(), point.x()));
     Some(point)
 }
 
@@ -28,16 +26,6 @@ pub(crate) fn line_string_geometry(points: &[(f64, f64)]) -> Option<NonPointGeom
     Some(NonPointGeometry {
         geometry,
         representative_point: line_string.centroid().map(position_from_point)?,
-    })
-}
-
-pub(crate) fn closed_way_polygon_geometry(points: &[(f64, f64)]) -> Option<NonPointGeometry> {
-    let polygon = closed_way_polygon(points)?;
-    let mut geometry = Geometry::new(GeometryValue::from(&polygon));
-    geometry.bbox = polygon.bounding_rect().map(bbox_from_rect);
-    Some(NonPointGeometry {
-        geometry,
-        representative_point: polygon.centroid().map(position_from_point)?,
     })
 }
 
@@ -80,10 +68,6 @@ fn position_from_point(point: Point<f64>) -> [f64; 2] {
     [point.x(), point.y()]
 }
 
-fn lat_lon_from_position(position: [f64; 2]) -> (f64, f64) {
-    (position[1], position[0])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,29 +94,18 @@ mod tests {
     }
 
     #[test]
-    fn builds_closed_way_polygon_geometry() {
-        let points = [(0.0, 0.0), (0.0, 2.0), (2.0, 2.0), (2.0, 0.0), (0.0, 0.0)];
+    fn a_closed_way_is_placed_at_the_centre_of_its_polygon() {
+        let points = [(0.0, 0.0), (0.0, 3.0), (3.0, 0.0), (0.0, 0.0)];
 
-        let built = closed_way_polygon_geometry(&points).expect("polygon geometry");
+        let (lat, lon) = centroid(&points).expect("centroid");
 
-        assert_eq!(built.geometry.bbox, Some(vec![0.0, 0.0, 2.0, 2.0]));
-        assert!((built.representative_point[0] - 1.0).abs() < 0.000001);
-        assert!((built.representative_point[1] - 1.0).abs() < 0.000001);
-        match built.geometry.value {
-            GeometryValue::Polygon { coordinates } => {
-                assert_eq!(coordinates.len(), 1);
-                assert_eq!(coordinates[0].len(), 5);
-            }
-            other => panic!("expected Polygon, got {}", other.type_name()),
-        }
+        assert!((lat - 1.0).abs() < 0.000001);
+        assert!((lon - 1.0).abs() < 0.000001);
     }
 
     #[test]
     fn rejects_open_or_degenerate_polygons() {
-        assert!(closed_way_polygon_geometry(&[(0.0, 0.0), (0.0, 2.0), (2.0, 2.0)]).is_none());
-        assert!(
-            closed_way_polygon_geometry(&[(0.0, 0.0), (1.0, 1.0), (2.0, 2.0), (0.0, 0.0)])
-                .is_none()
-        );
+        assert!(closed_way_polygon(&[(0.0, 0.0), (0.0, 2.0), (2.0, 2.0)]).is_none());
+        assert!(closed_way_polygon(&[(0.0, 0.0), (1.0, 1.0), (2.0, 2.0), (0.0, 0.0)]).is_none());
     }
 }

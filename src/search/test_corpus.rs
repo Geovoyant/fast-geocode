@@ -4,12 +4,13 @@ use std::{collections::BTreeMap, sync::LazyLock};
 use super::rank_window::{MAX_RANK_WINDOW, TIE_WINDOW};
 use super::*;
 use crate::geo::point_geometry;
+use crate::http::test_records;
 use crate::{
     feature_properties::Address,
     pack::Source,
     record::{
-        AddressComponents, AddressRecord, DerivedSourceProvenance, LocationPrecision, ObjectType,
-        PostcodeRecord, Prominence, SourceProvenance, StreetRecord,
+        AddressComponents, AddressRecord, DerivedSourceProvenance, InterpolationRecord, ObjectType,
+        PlaceRecord, PostcodeRecord, Prominence, SourceProvenance, StreetRecord,
     },
     test_support::TempDir,
     text_index::PostcodeAreas,
@@ -31,20 +32,16 @@ fn write_ranking(writer: &mut PackFixture) {
     prince.geometry = point_geometry(-75.6, 45.4);
     let mut way = address_record("osm:node:9", "342", "Albert Street", None, None);
     way.source.object_type = ObjectType::Way;
-    let apart = |mut record: AddressRecord, lon: f64| {
-        record.geometry = point_geometry(lon, 44.0);
-        record
-    };
     for record in [
         prince,
-        apart(way, -75.0),
-        apart(
+        located(way, [-75.0, 44.0]),
+        located(
             address_record("osm:node:7", "342", "Albert Street", None, None),
-            -75.1,
+            [-75.1, 44.0],
         ),
-        apart(
+        located(
             address_record("osm:node:5", "342", "Albert Street", None, None),
-            -75.2,
+            [-75.2, 44.0],
         ),
     ] {
         writer.add(&record.into(), None).expect("write");
@@ -53,20 +50,18 @@ fn write_ranking(writer: &mut PackFixture) {
     let mut disputed = address_record("osm:node:15", "77", "Dunmore Avenue", None, None);
     disputed.disputed = true;
     for record in [
-        apart(disputed, -75.3),
-        apart(
+        located(disputed, [-75.3, 44.0]),
+        located(
             address_record("osm:node:17", "77", "Dunmore Avenue", None, None),
-            -75.4,
+            [-75.4, 44.0],
         ),
     ] {
         writer.add(&record.into(), None).expect("write");
     }
 
     for index in 1..=40 {
-        let mut street = street_record(&format!("osm:way:{}", 100 + index), "Tamarack Road");
-        let lon = -100.0 + f64::from(index);
-        street.geometry = point_geometry(lon, 45.0);
-        street.representative_point = [lon, 45.0];
+        let at = [-100.0 + f64::from(index), 45.0];
+        let street = street_at(&format!("osm:way:{}", 100 + index), "Tamarack Road", at);
         writer.add(&street.into(), None).expect("street");
     }
     let prince = address_record("osm:node:21", "342", "Prince Regent Street", None, None);
@@ -216,7 +211,7 @@ fn write_numbers(writer: &mut PackFixture) -> RowIndex {
     }
 
     let mut street = street_record("osm:way:630", "Wellesley Street");
-    street.geometry = queen_street_line();
+    street.geometry = line(-79.0, [43.0, 43.001]);
     writer.add(&street.into(), None).expect("street");
     writer
         .add(
@@ -618,7 +613,7 @@ fn write_postcodes(writer: &mut PackFixture) {
         )
         .expect("range");
     let mut elm = street_record("osm:way:930", "Elm Street");
-    elm.geometry = queen_street_line();
+    elm.geometry = line(-79.0, [43.0, 43.001]);
     elm.representative_point = [-79.0, 43.0005];
     writer.add(&elm.into(), None).expect("street");
     let number = address_record("osm:node:904", "7", "Elm Street", None, None);
@@ -631,8 +626,6 @@ pub(super) static PLACES: LazyLock<TempDir> =
     LazyLock::new(|| corpus("search-places", write_places));
 
 fn write_places(writer: &mut PackFixture) {
-    use crate::record::{PlaceLayer, PlaceRecord, PoiRecord, Record};
-
     let township = writer
         .add(
             &Record::Place(
@@ -681,7 +674,7 @@ fn write_places(writer: &mut PackFixture) {
         .expect("parkette");
 
     let mut street = street_record("osm:way:201", "Walmer Road");
-    street.geometry = queen_street_line();
+    street.geometry = line(-79.0, [43.0, 43.001]);
     writer.add(&street.into(), None).expect("street");
     writer
         .add(
@@ -1043,7 +1036,7 @@ fn write_autocomplete(writer: &mut PackFixture) {
     fn town(object_id: i64, name: &str, [lon, lat]: [f64; 2], prominence: Prominence) -> Record {
         Record::Place(
             PlaceLayer::Locality,
-            crate::record::PlaceRecord {
+            PlaceRecord {
                 prominence,
                 ..place_record(
                     name,
@@ -1178,7 +1171,7 @@ fn write_autocomplete(writer: &mut PackFixture) {
         .add(
             &Record::Place(
                 PlaceLayer::Region,
-                crate::record::PlaceRecord {
+                PlaceRecord {
                     prominence: Prominence {
                         importance: 0,
                         linked: true,
@@ -1299,6 +1292,12 @@ pub(super) fn top_ids_limited(searcher: &TextSearcher, query: &str, limit: usize
     search_near(searcher, query, limit, None, None)
 }
 
+pub(super) fn ask(searcher: &TextSearcher, query: &str) -> Vec<TextSearchHit> {
+    searcher
+        .search(&TextSearchOptions::new(query, 5))
+        .expect("search")
+}
+
 pub(super) fn search_near(
     searcher: &TextSearcher,
     query: &str,
@@ -1409,6 +1408,27 @@ pub(super) fn reading_plan(searcher: &TextSearcher, reading: &str) -> QueryPlan 
         .expect("number forms")
 }
 
+pub(super) fn reading(searcher: &TextSearcher, text: &str) -> Reading {
+    Reading {
+        plan: reading_plan(searcher, text),
+        pieces: tagged(text),
+        text: text.to_string(),
+        score: 0.0,
+        nesting: PlaceNesting::Unchecked,
+    }
+}
+
+pub(super) fn single_reading(searcher: &TextSearcher, text: &str) -> Readings {
+    Readings {
+        plans: vec![reading_plan(searcher, text)],
+        scores: vec![0.0],
+        pieces: vec![tagged(text)],
+        nestings: vec![PlaceNesting::Nested],
+        explanation: None,
+        text_count: 1,
+    }
+}
+
 pub(super) fn street_summary() -> Summary {
     Summary {
         id: "osm:way:1".to_string(),
@@ -1454,30 +1474,16 @@ pub(crate) fn address_record(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(1);
     AddressRecord {
-        building: None,
-        access: Vec::new(),
-        disputed: false,
-        street_postcodes: Vec::new(),
-        address: AddressComponents {
-            block_number_len: None,
-            areas: Vec::new(),
-            number: number.to_string(),
-            street: Some(street.to_string()),
-            place: None,
-            unit: None,
-            locality: locality.map(str::to_string),
-            region: None,
-            postcode: postcode.map(str::to_string),
-            country: None,
-        },
-        geometry: point_geometry(-79.0, 43.0),
-        location_precision: LocationPrecision::Point,
-        source: SourceProvenance {
-            dataset: "osm".to_string(),
-            object_type: ObjectType::Node,
+        source: SourceProvenance::osm_with_tags(ObjectType::Node, object_id, BTreeMap::new()),
+        ..test_records::house(
             object_id,
-            tags: Some(BTreeMap::new()),
-        },
+            [-79.0, 43.0],
+            AddressComponents {
+                locality: locality.map(str::to_string),
+                postcode: postcode.map(str::to_string),
+                ..test_records::address(number, street)
+            },
+        )
     }
 }
 
@@ -1519,45 +1525,18 @@ pub(super) fn located(mut record: AddressRecord, [lon, lat]: [f64; 2]) -> Addres
     record
 }
 
-pub(super) fn poi(object_id: i64, name: &str, category: &str, [lon, lat]: [f64; 2]) -> PoiRecord {
-    PoiRecord {
-        alt_names: Vec::new(),
-        name: name.to_string(),
-        category: category.to_string(),
-        address: None,
-        geometry: point_geometry(lon, lat),
-        location_precision: LocationPrecision::Point,
-        source: SourceProvenance::osm(ObjectType::Node, object_id),
-        prominence: Default::default(),
-        wikidata: None,
-        brand: None,
-        details: None,
-        gers_aliases: Vec::new(),
-        aliases: Vec::new(),
-    }
-}
+pub(crate) use crate::http::test_records::poi;
 
 pub(super) fn place_record(
     name: &str,
     place_type: &str,
-    [lon, lat]: [f64; 2],
+    at: [f64; 2],
     source: SourceProvenance,
-) -> crate::record::PlaceRecord {
-    crate::record::PlaceRecord {
-        alt_names: Vec::new(),
-        name: name.to_string(),
-        place_type: place_type.to_string(),
-        geometry: point_geometry(lon, lat),
+) -> PlaceRecord {
+    PlaceRecord {
         source,
-        prominence: Default::default(),
-        wikidata: None,
+        ..test_records::place(0, name, place_type, at)
     }
-}
-
-fn queen_street_line() -> geojson::Geometry {
-    geojson::Geometry::new(geojson::GeometryValue::LineString {
-        coordinates: vec![vec![-79.0, 43.0].into(), vec![-79.0, 43.001].into()],
-    })
 }
 
 pub(super) fn interpolation(
@@ -1565,8 +1544,8 @@ pub(super) fn interpolation(
     kind: &str,
     [start, end]: [u32; 2],
     way_id: i64,
-) -> crate::record::InterpolationRecord {
-    crate::record::InterpolationRecord {
+) -> InterpolationRecord {
+    InterpolationRecord {
         address: crate::record::InterpolationAddressComponents {
             street: Some(street.to_string()),
             place: None,
@@ -1582,7 +1561,7 @@ pub(super) fn interpolation(
             step: 2,
         },
         anchor_node_ids: [start.into(), end.into()],
-        geometry: queen_street_line(),
+        geometry: line(-79.0, [43.0, 43.001]),
         representative_point: [-79.0, 43.0005],
         source: SourceProvenance::osm(ObjectType::Way, way_id),
     }
@@ -1701,8 +1680,6 @@ pub(super) fn extend_context_names<'a>(
 }
 
 pub(super) fn write_variants(writer: &mut PackFixture, names: &mut HashMap<RowIndex, Vec<String>>) {
-    use crate::record::{PlaceLayer, Record};
-
     let at = [-100.0, 20.0];
     let mut locality = |name: &str, object_id: i64| {
         writer
@@ -1780,16 +1757,7 @@ pub(super) fn write_basics(writer: &mut PackFixture) {
             .expect("street");
     }
     writer
-        .add(
-            &PostcodeRecord {
-                postcode: "V6B".to_string(),
-                country: None,
-                geometry: point_geometry(-123.1, 49.28),
-                source: DerivedSourceProvenance::osm_address_records(2),
-            }
-            .into(),
-            None,
-        )
+        .add(&postcode_record("V6B", None, [-123.1, 49.28]), None)
         .expect("write postcode");
 }
 
@@ -1814,8 +1782,6 @@ pub(super) fn write_named_localities(
     writer: &mut PackFixture,
     names: &mut HashMap<RowIndex, Vec<String>>,
 ) {
-    use crate::record::{InterpolationRecord, PlaceLayer, Record};
-
     let at = [-110.0, 20.0];
     let mut locality = |name: &str, object_id: i64| {
         writer
@@ -1900,8 +1866,6 @@ pub(super) fn write_community(
     writer: &mut PackFixture,
     names: &mut HashMap<RowIndex, Vec<String>>,
 ) {
-    use crate::record::{PlaceLayer, Record};
-
     let huron_east = writer
         .add(
             &Record::Place(
@@ -1954,8 +1918,6 @@ pub(super) fn write_partial_town(writer: &mut PackFixture) {
 }
 
 pub(super) fn write_county(writer: &mut PackFixture, names: &mut HashMap<RowIndex, Vec<String>>) {
-    use crate::record::{PlaceLayer, Record};
-
     let mut area = |layer: PlaceLayer, name: &str, object_id: i64| {
         let id = writer
             .add(
@@ -1996,8 +1958,6 @@ pub(super) fn write_county(writer: &mut PackFixture, names: &mut HashMap<RowInde
 }
 
 pub(super) fn write_any_area(writer: &mut PackFixture, names: &mut HashMap<RowIndex, Vec<String>>) {
-    use crate::record::PlaceLayer;
-
     let mut area = |layer: PlaceLayer, name: &str, object_id: i64| {
         boundary(writer, layer, name, object_id, [175.28, -37.78], None)
     };

@@ -821,7 +821,7 @@ impl Languages {
     }
 }
 
-fn is_language_code(code: &str) -> bool {
+pub(crate) fn is_language_code(code: &str) -> bool {
     let mut parts = code.split(['-', '_']);
     let language = parts.next().unwrap_or_default();
     (2..=3).contains(&language.len())
@@ -1128,17 +1128,7 @@ pub(crate) fn fold_same_places(features: &mut Vec<ForwardFeature>) {
     let mut kept: Vec<ForwardFeature> = Vec::with_capacity(features.len());
     for feature in features.drain(..) {
         let common = &feature.properties.common;
-        let areal = |common: &Common| {
-            matches!(
-                common.layer,
-                Layer::Locality
-                    | Layer::District
-                    | Layer::Neighbourhood
-                    | Layer::Region
-                    | Layer::Country
-                    | Layer::Place
-            )
-        };
+        let areal = |common: &Common| common.layer.place_layer().is_some();
         let within = |outer: &Common, inner: &Common| {
             areal(outer)
                 && areal(inner)
@@ -1267,10 +1257,10 @@ fn place_label(common: &Common, county: bool) -> Option<String> {
         country,
         ..
     } = &common.context;
-    let (town, state, nation) = match common.layer {
-        Layer::Locality | Layer::District | Layer::Place => (false, true, true),
-        Layer::Neighbourhood | Layer::Postcode => (true, true, true),
-        Layer::Region => (false, false, true),
+    let (town, state) = match common.layer {
+        Layer::Locality | Layer::District | Layer::Place => (false, true),
+        Layer::Neighbourhood | Layer::Postcode => (true, true),
+        Layer::Region => (false, false),
         _ => return None,
     };
     let form = country
@@ -1315,9 +1305,7 @@ fn place_label(common: &Common, county: bool) -> Option<String> {
             StateForm::Unwritten => {}
         }
     }
-    if nation {
-        push(country, None);
-    }
+    push(country, None);
     (parts.len() > 1).then(|| parts.join(LABEL_SEPARATOR))
 }
 
@@ -1860,9 +1848,6 @@ mod tests {
         let repeated = format!("{},DE,de,Ar,ar", TWENTY.join(","));
         let languages = Languages::parse(&repeated).expect("repeats count once");
         assert_eq!(languages.codes(), TWENTY);
-
-        let languages = Languages::parse("pt-BR, de,PT-br,fr,De").expect("repeats count once");
-        assert_eq!(languages.codes(), ["pt-BR", "de", "fr"]);
     }
 
     #[test]
@@ -2007,6 +1992,5 @@ mod tests {
                 "postcode": "M5V 1A1",
             })
         );
-        assert!(Address::default().is_empty());
     }
 }

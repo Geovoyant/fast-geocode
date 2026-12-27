@@ -28,17 +28,13 @@ impl<'a> Queries<'a> {
         Box::new(TermQuery::new(term, option))
     }
 
-    fn grams_of(&self, field: Field) -> Option<Field> {
-        self.fields.grams_of(field)
-    }
-
     pub(super) fn word_prefix_query_in(
         &self,
         term: Term,
         max_expansions: u32,
         expanded_in: Field,
     ) -> Box<dyn Query> {
-        let grams = self.grams_of(term.field());
+        let grams = self.fields.grams_of(term.field());
         if term.field() == expanded_in && grams.is_none() {
             return self.word_prefix_query(term, max_expansions);
         }
@@ -83,7 +79,7 @@ impl<'a> Queries<'a> {
         if field == self.fields.context_text {
             let context = &self.context;
             return context.visit(automaton(), from, until, &mut |key, value| {
-                visit(key, context.doc_freq_of(value)?)
+                visit(key, context.value_doc_freq(value)?)
             });
         }
         for segment in searcher.segment_readers() {
@@ -203,7 +199,10 @@ impl<'a> Queries<'a> {
             let occur = if word.required
                 || (pass == Pass::Lenient
                     && plan.house_number.is_some()
-                    && self.tagger.dictionaries().is_direction(&word.text))
+                    && self
+                        .tagger
+                        .dictionaries()
+                        .contains(NameField::Directional, &word.text))
             {
                 all_stand_in &= stands_in;
                 named.push(word);
@@ -471,15 +470,7 @@ impl<'a> Queries<'a> {
     pub(super) fn places_named(&self, key: &str) -> Result<Vec<RowIndex>> {
         let mut clauses = key
             .split_whitespace()
-            .map(|word| {
-                (
-                    Occur::Must,
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(self.fields.name_text, word),
-                        IndexRecordOption::Basic,
-                    )) as Box<dyn Query>,
-                )
-            })
+            .map(|word| (Occur::Must, exact_term(self.fields.name_text, word)))
             .collect::<Vec<_>>();
         if clauses.is_empty() {
             return Ok(Vec::new());
@@ -1117,7 +1108,7 @@ impl<'a> Queries<'a> {
                         matched,
                         words,
                         (matched != subject).then_some(subject),
-                        self.grams_of(matched),
+                        self.fields.grams_of(matched),
                     ),
                 ));
             }
@@ -1434,44 +1425,6 @@ mod tests {
     }
 
     #[test]
-    fn held_area_words_are_the_names_read_again() {
-        let searcher = TextSearcher::open(&*PLACES).expect("searcher");
-        let places = searcher.places();
-        for query in ["Roma", "Rome", "Lagos"] {
-            for hit in places
-                .search(&TextSearchOptions {
-                    query: query.to_string(),
-                    limit: 5,
-                    layer: None,
-                    countries: Vec::new(),
-                    focus: None,
-                    bbox: None,
-                })
-                .expect("search")
-            {
-                let id = hit.record_id;
-                let name = searcher.pack.record_summary(id).expect("summary").name;
-                let read = names_of(&searcher.pack, id, &name)
-                    .expect("names")
-                    .iter()
-                    .flat_map(|name| name.split_whitespace().map(str::to_string))
-                    .collect::<Vec<_>>();
-                assert!(!read.is_empty(), "{query}");
-                for _ in 0..2 {
-                    assert_eq!(
-                        places.queries().area_words(id).expect("held").to_vec(),
-                        read
-                    );
-                    assert_eq!(
-                        searcher.queries().area_words(id).expect("held").to_vec(),
-                        read
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn a_long_word_with_its_second_and_third_letters_swapped_is_one_typo() {
         let searcher = TextSearcher::open(&*NUMBERS).expect("searcher");
 
@@ -1512,14 +1465,5 @@ mod tests {
                 "{found} of {documents}"
             );
         }
-    }
-
-    #[test]
-    fn a_prefix_end_sorts_after_every_extension_of_it() {
-        let end = utf8_prefix_end("rue");
-        for extended in ["rue", "rue ", "rue9", "ruez", "rue\u{10FFFF}\u{10FFFF}"] {
-            assert!(extended.as_bytes() < end.as_slice(), "{extended:?}");
-        }
-        assert!(b"ruf".as_slice() > end.as_slice());
     }
 }

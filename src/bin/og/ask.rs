@@ -127,7 +127,7 @@ fn answer(engine: &Engine, shared: &Shared) {
         let newest = || shared.newest.load(Ordering::Relaxed) == id;
         let reply = match question {
             Question::Search(query) => Some(Reply::Search {
-                reading: engine.read(&query).parts,
+                reading: engine.read(&query),
                 answer: engine.search(&query).map_err(|error| format!("{error:#}")),
             }),
             Question::Reverse { lat, lon } => Some(Reply::Reverse(

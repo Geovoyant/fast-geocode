@@ -9,24 +9,22 @@ use std::{
 
 use fst::{Automaton, IntoStreamer, Map, MapBuilder, Streamer};
 use levenshtein_automata::{DFA, Distance, SINK_STATE};
-use memmap2::Mmap;
-use rayon::prelude::*;
 
 use super::{
     Completion, FAME_WINDOW, MIN_AUTOCOMPLETE_QUERY_CHARS, PLACE_SHORT_FORMS,
-    TextAutocompleteOptions, TextSearchHit, TextSearcher, allowed_edits, autocomplete_query_tokens,
-    highlight, is_of_kinds, name_starts_as, reach, search_key, typed_width, without_kind_words,
-    without_words_of_kind,
+    TextAutocompleteOptions, TextSearchHit, TextSearcher, admits_country, allowed_edits,
+    autocomplete_query_tokens, highlight, importance, is_of_kinds, name_starts_as, reach,
+    search_key, typed_width, utf8_prefix_end, without_kind_words, without_words_of_kind,
 };
 use crate::{
     container::{Bytes, Container},
     error::{Error, Result},
-    extsort::{ExternalSorter, Scratch, ScratchFile, Spill, Spool},
+    extsort::{ExternalSorter, Scratch, ScratchFile, Spill, Spool, flushed, mapped},
     memory::Budget,
     pack::{self, RowIndex},
     parse::lattice::{automaton_builder, other_forms},
     util::{
-        codec::{get_str, get_u64, put_str, put_u64, read_u64_le},
+        codec::{get_str, get_u32, get_u64, put_str, put_u64, read_u64_le},
         geo::haversine_m,
     },
 };
@@ -34,7 +32,6 @@ use crate::{
 pub(crate) const SECTION: &str = "places/famed";
 const VERSION: u32 = 1;
 const LABEL: &str = "famed";
-const BLOCKS_PER_THREAD: u64 = 64;
 const PARTS: usize = 8;
 const NEAR_WORDS: usize = 32;
 
@@ -139,8 +136,7 @@ impl Spill for Posting {
 
     fn decode(input: &mut &[u8]) -> Result<Self> {
         let word = get_str(input)?.to_string();
-        let subject = u32::try_from(get_u64(input)?)
-            .map_err(|_| Error::Decode("a spilled famed posting is out of range"))?;
+        let subject = get_u32(input)?;
         Ok(Self { word, subject })
     }
 
@@ -158,17 +154,8 @@ pub fn add_to(
     let section = {
         let pack = pack::Reader::open(sealed.path())?;
         let mut subjects = ExternalSorter::new(scratch, LABEL, memory, share_bytes);
-        let blocks = pack.records().block_count();
-        let round = rayon::current_num_threads() as u64 * BLOCKS_PER_THREAD;
-        for first in (0..blocks).step_by(round.max(1) as usize) {
-            let read = (first..(first + round).min(blocks))
-                .into_par_iter()
-                .map(|block| block_subjects(&pack, block))
-                .collect::<Result<Vec<_>>>()?;
-            for subject in read.into_iter().flatten() {
-                subjects.push(subject)?;
-            }
-        }
+        pack.records()
+            .sort_blocks(&mut subjects, |block| block_subjects(&pack, block))?;
         let postings = ExternalSorter::new(scratch, "famed-postings", memory, share_bytes);
         write(scratch, subjects.finish()?, postings)?
     };
@@ -186,9 +173,7 @@ fn block_subjects(pack: &pack::Reader, block: u64) -> Result<Vec<Subject>> {
     })?;
     let mut subjects = Vec::new();
     for id in famed {
-        let importance = records
-            .prominence(id)?
-            .map_or(0, |prominence| prominence.importance);
+        let importance = importance(pack, id)?;
         if importance == 0 {
             continue;
         }
@@ -203,12 +188,6 @@ fn block_subjects(pack: &pack::Reader, block: u64) -> Result<Vec<Subject>> {
         subjects.extend(Subject::of(importance, id, &own, &other));
     }
     Ok(subjects)
-}
-
-fn finished(writer: BufWriter<ScratchFile>) -> Result<ScratchFile> {
-    writer
-        .into_inner()
-        .map_err(|error| Error::Io(error.into_error()))
 }
 
 fn part(scratch: &Arc<Scratch>, name: &str) -> Result<BufWriter<ScratchFile>> {
@@ -275,18 +254,13 @@ fn write(
     }
     word_starts.write_all(&text_at.to_le_bytes())?;
     posting_starts.write_all(&posted_at.to_le_bytes())?;
-    let words = finished(words.into_inner()?)?;
+    let words = flushed(words.into_inner()?)?;
 
     let mut subject_starts = part(scratch, "subject_starts")?;
     let mut subjects = part(scratch, "subjects")?;
     let mut subject_at = 0u64;
     {
-        let ids = match words.bytes() {
-            0 => None,
-            // SAFETY: a scratch file of this build, written and closed, that
-            // no one writes while it is mapped.
-            _ => Some(Map::new(unsafe { Mmap::map(&File::open(words.path())?) }?)?),
-        };
+        let ids = mapped(&words)?.map(Map::new).transpose()?;
         for subject in held.into_reader()? {
             let subject = subject?;
             subject_starts.write_all(&subject_at.to_le_bytes())?;
@@ -312,13 +286,13 @@ fn write(
 
     let parts = [
         words,
-        finished(word_starts)?,
-        finished(word_text)?,
-        finished(posting_starts)?,
-        finished(posted)?,
-        finished(subject_starts)?,
-        finished(subjects)?,
-        finished(importance)?,
+        flushed(word_starts)?,
+        flushed(word_text)?,
+        flushed(posting_starts)?,
+        flushed(posted)?,
+        flushed(subject_starts)?,
+        flushed(subjects)?,
+        flushed(importance)?,
     ];
     let mut section = part(scratch, "section")?;
     for part in &parts {
@@ -327,7 +301,7 @@ fn write(
     for part in &parts {
         io::copy(&mut File::open(part.path())?, &mut section)?;
     }
-    finished(section)
+    flushed(section)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -532,9 +506,7 @@ impl Famed {
                 .next()
                 .map_or(self.words.len() as u64, |(_, id)| id) as u32
         };
-        let mut after = prefix.as_bytes().to_vec();
-        after.push(u8::MAX);
-        first(prefix.as_bytes())..first(&after)
+        first(prefix.as_bytes())..first(&utf8_prefix_end(prefix))
     }
 
     pub(crate) fn word(&self, id: u32) -> Result<&str> {
@@ -568,8 +540,6 @@ impl Famed {
             builder.build_dfa(word)
         };
         let first = word.chars().next().map_or(0, char::len_utf8);
-        let mut after = word.as_bytes()[..first].to_vec();
-        after.push(u8::MAX);
         let written = match self.word_id(word) {
             Some(id) => self.posted(id)?.len(),
             None => 0,
@@ -579,7 +549,7 @@ impl Famed {
             .words
             .search(Near(&dfa))
             .ge(&word.as_bytes()[..first])
-            .lt(&after)
+            .lt(utf8_prefix_end(&word[..first]))
             .into_stream();
         while let Some((text, id)) = stream.next() {
             let (Distance::Exact(edits), true) = (dfa.eval(text), text != word.as_bytes()) else {
@@ -739,19 +709,7 @@ impl TextSearcher {
         if options.bbox.is_some_and(|bbox| !bbox.contains(lon, lat)) {
             return Ok(false);
         }
-        let mut countries = options
-            .countries
-            .iter()
-            .map(|country| country.trim())
-            .filter(|country| !country.is_empty())
-            .peekable();
-        if countries.peek().is_none() {
-            return Ok(true);
-        }
-        let Some(country) = reach::country_of(&self.pack, record)? else {
-            return Ok(false);
-        };
-        Ok(countries.any(|wanted| wanted.eq_ignore_ascii_case(country.as_str())))
+        admits_country(&options.countries, || reach::country_of(&self.pack, record))
     }
 
     fn famed_named(
@@ -1178,10 +1136,8 @@ mod tests {
             "Pack is inconsistent: places/famed says part 0 takes 9 bytes, more than its 64 \
              bytes can hold"
         );
-        let mut padded = [0u8; 65].to_vec();
-        padded[0] = 0;
         assert_eq!(
-            read(&padded),
+            read(&[0u8; 65]),
             "Pack is inconsistent: places/famed has 1 bytes after its last part"
         );
         assert!(

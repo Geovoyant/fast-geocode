@@ -4,7 +4,7 @@ use rayon::prelude::*;
 use rstar::{AABB, RTree};
 use serde::Serialize;
 
-use crate::search::structured::cell;
+use crate::{search::structured::cell, util::random::SplitMix64};
 
 use super::{
     super::super::containment::{EdgeHit, repaired_interior_point, sampled_edge, source_edges_at},
@@ -43,7 +43,7 @@ impl<'a> Verifier<'a> {
         if count == 0 {
             return verifier;
         }
-        let mut seed = Sequence(0x6fb4_4abc_a993_d0a9);
+        let mut seed = SplitMix64(0x6fb4_4abc_a993_d0a9);
         let mut sources = index.iter().collect::<Vec<_>>();
         sources.sort_unstable_by_key(|area| area.id);
         let per_group = if sources.is_empty() { 0 } else { count / 3 };
@@ -108,12 +108,12 @@ impl<'a> Verifier<'a> {
     fn observe(&mut self, samples: &[Sample], block: Option<&AtomBlock>) {
         let local = samples
             .par_iter()
-            .fold(Tallies::default, |mut tally, &(point, group)| {
+            .fold(<[Tally; 3]>::default, |mut tally, &(point, group)| {
                 let expected = oracle(self.index, point);
                 let actual = block
                     .and_then(|block| block.containing_areas(point[0], point[1]))
                     .unwrap_or_default();
-                let row = &mut tally.0[group];
+                let row = &mut tally[group];
                 row.checked += 1;
                 if !actual
                     .into_iter()
@@ -127,11 +127,11 @@ impl<'a> Verifier<'a> {
                 }
                 tally
             })
-            .reduce(Tallies::default, |mut left, right| {
-                merge(&mut left.0, right.0);
+            .reduce(<[Tally; 3]>::default, |mut left, right| {
+                merge(&mut left, right);
                 left
             });
-        merge(&mut self.tallies, local.0);
+        merge(&mut self.tallies, local);
     }
 
     pub(super) fn finish(mut self) -> Report {
@@ -146,9 +146,6 @@ impl<'a> Verifier<'a> {
         }
     }
 }
-
-#[derive(Default)]
-struct Tallies([Tally; 3]);
 
 fn merge(left: &mut [Tally; 3], right: [Tally; 3]) {
     for (left, right) in left.iter_mut().zip(right) {
@@ -263,20 +260,4 @@ fn area_reference(shape: &[u8]) -> [i32; 2] {
         .map(|point| point.map(fixed))
         .filter(|&point| source_covers(shape, point))
         .unwrap_or_else(|| sampled_edge(shape, 0)[0])
-}
-
-struct Sequence(u64);
-
-impl Sequence {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut value = self.0;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    }
-
-    fn uniform(&mut self) -> f64 {
-        (self.next() >> 32) as f64 / 4_294_967_296.0
-    }
 }

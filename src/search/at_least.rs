@@ -1,8 +1,9 @@
 use tantivy::{
-    DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyError,
+    DocId, DocSet, Score, SegmentReader, TERMINATED,
     query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight},
-    schema::Term,
 };
+
+use super::context::explain_match;
 
 #[derive(Debug)]
 pub(super) struct AtLeast {
@@ -40,12 +41,6 @@ impl Query for AtLeast {
             required: self.required,
         }))
     }
-
-    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
-        for clause in &self.clauses {
-            clause.query_terms(visitor);
-        }
-    }
 }
 
 struct AtLeastWeight {
@@ -67,13 +62,7 @@ impl Weight for AtLeastWeight {
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.seek(doc) != doc {
-            return Err(TantivyError::InvalidArgument(format!(
-                "Document #({doc}) does not match"
-            )));
-        }
-        Ok(Explanation::new("AtLeast", scorer.score()))
+        explain_match(self, reader, doc, "AtLeast")
     }
 }
 
@@ -234,13 +223,13 @@ mod tests {
                         .collect(),
                     required,
                 );
-                let expected = scored(&searcher, &expected);
                 let ours = scored(&searcher, &AtLeast::new(clauses(), required));
+                let whole = scored(&searcher, &expected);
                 let docs = |hits: &[(tantivy::DocAddress, u32)]| {
                     hits.iter().map(|(doc, _)| *doc).collect::<Vec<_>>()
                 };
-                assert_eq!(docs(&ours), docs(&expected), "{words:?} {required}");
-                for ((_, ours), (_, expected)) in ours.iter().zip(&expected) {
+                assert_eq!(docs(&ours), docs(&whole), "{words:?} {required}");
+                for ((_, ours), (_, expected)) in ours.iter().zip(&whole) {
                     let (ours, expected) = (f32::from_bits(*ours), f32::from_bits(*expected));
                     assert!(
                         (ours - expected).abs() <= expected * 1e-6,
@@ -250,13 +239,6 @@ mod tests {
                 let after = |query: Box<dyn Query>| {
                     BooleanQuery::new(vec![(Occur::Must, term(other, "c")), (Occur::Must, query)])
                 };
-                let expected = BooleanQuery::with_minimum_required_clauses(
-                    clauses()
-                        .into_iter()
-                        .map(|clause| (Occur::Should, clause))
-                        .collect(),
-                    required,
-                );
                 assert_eq!(
                     docs(&scored(
                         &searcher,

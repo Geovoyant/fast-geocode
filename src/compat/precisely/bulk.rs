@@ -20,13 +20,14 @@ use serde_json::Value;
 use tokio::{sync::mpsc, task};
 
 use super::{
-    Failure, INTERNAL_MESSAGE, INVALID_REQUEST, Preferences, base_url, error, given,
-    invalid_request, read_json,
+    Failure, INTERNAL_MESSAGE, INVALID_REQUEST, Preferences, base_url, error, invalid_request,
+    read_json,
     realtime::InputAddress,
     result::{Feature, Product},
 };
 use crate::{
-    compat::VendorError,
+    compat::{VendorError, given, write_chunks},
+    extsort::tree_bytes,
     http::server::AppState,
     http::{
         bounds::UPLOAD_STALL_SECONDS,
@@ -53,7 +54,6 @@ struct StoredJob {
     file_id: String,
     file_name: String,
     submitted_at: u64,
-    #[serde(default)]
     product: Product,
 }
 
@@ -248,7 +248,7 @@ pub(super) async fn put_content(
         return Err(too_large());
     }
     let dir = files_dir(&state);
-    if stored_bytes(&dir) >= state.limits().max_job_store_bytes() {
+    if tree_bytes(&dir) >= state.limits().max_job_store_bytes() {
         let full = crate::http::problem::Problem::busy(60);
         return Err(Failure::of(&full, None).into_error(full));
     }
@@ -303,16 +303,6 @@ pub(super) async fn put_content(
     written.map_err(internal)?;
     fs::rename(&partial.0, content_path(&state, &file.file_id)).map_err(internal)?;
     Ok(StatusCode::OK)
-}
-
-fn stored_bytes(dir: &Path) -> u64 {
-    fs::read_dir(dir).map_or(0, |entries| {
-        entries
-            .flatten()
-            .filter_map(|entry| entry.metadata().ok())
-            .map(|meta| meta.len())
-            .sum()
-    })
 }
 
 #[derive(Debug, Serialize)]
@@ -448,8 +438,6 @@ struct Columns {
     postcode: Option<usize>,
 }
 
-const BYTE_ORDER_MARK: &[u8] = "\u{feff}".as_bytes();
-
 fn read_header(reader: &mut csv::Reader<File>) -> Result<Columns, VendorError> {
     let missing = || {
         invalid_request(
@@ -462,12 +450,7 @@ fn read_header(reader: &mut csv::Reader<File>) -> Result<Columns, VendorError> {
         return Err(missing());
     }
     let mut names = Vec::with_capacity(header.len());
-    for (index, name) in header.iter().enumerate() {
-        let name = if index == 0 {
-            name.strip_prefix(BYTE_ORDER_MARK).unwrap_or(name)
-        } else {
-            name
-        };
+    for name in &header {
         let name = std::str::from_utf8(name).map_err(|_| missing())?;
         names.push(name.trim().to_ascii_lowercase());
     }
@@ -495,59 +478,40 @@ fn translate(
     mut reader: csv::Reader<File>,
     columns: &Columns,
     limit: usize,
-    chunks: &mpsc::Sender<Result<Bytes, io::Error>>,
+    chunks: mpsc::Sender<io::Result<Bytes>>,
 ) {
-    let mut buffer = Vec::with_capacity(crate::http::jobs::STREAM_CHUNK_BYTES);
-    let mut record = ByteRecord::new();
-    loop {
-        match reader.read_byte_record(&mut record) {
-            Ok(true) => {
-                let cell = |index: Option<usize>| {
-                    index
-                        .and_then(|index| record.get(index))
-                        .map(|cell| String::from_utf8_lossy(cell).into_owned())
-                };
-                let address = InputAddress {
-                    address_id: cell(Some(columns.address_id)),
-                    address_lines: Vec::from_iter(cell(Some(columns.address))),
-                    country: cell(Some(columns.country)),
-                    city: cell(columns.city),
-                    admin1: cell(columns.region),
-                    postal_code: cell(columns.postcode),
-                    ..InputAddress::default()
-                };
-                let mut item = address
-                    .geocode_params(limit)
-                    .into_iter()
-                    .map(|(name, value)| (name.to_string(), Value::String(value)))
-                    .collect::<serde_json::Map<_, _>>();
-                if let Some(id) = given(address.address_id.as_deref()) {
-                    item.insert("id".to_string(), Value::String(id.to_string()));
-                }
-                if serde_json::to_writer(&mut buffer, &item).is_err() {
-                    let _ = chunks.blocking_send(Err(io::Error::other("a row did not encode")));
-                    return;
-                }
-                buffer.push(b'\n');
-                if buffer.len() >= crate::http::jobs::STREAM_CHUNK_BYTES {
-                    let chunk = Bytes::from(std::mem::take(&mut buffer));
-                    if chunks.blocking_send(Ok(chunk)).is_err() {
-                        return;
-                    }
-                }
+    write_chunks(chunks, |out| {
+        let mut record = ByteRecord::new();
+        while reader.read_byte_record(&mut record).map_err(|cause| {
+            io::Error::other(format!("the uploaded file could not be read: {cause}"))
+        })? {
+            let cell = |index: Option<usize>| {
+                index
+                    .and_then(|index| record.get(index))
+                    .map(|cell| String::from_utf8_lossy(cell).into_owned())
+            };
+            let address = InputAddress {
+                address_id: cell(Some(columns.address_id)),
+                address_lines: Vec::from_iter(cell(Some(columns.address))),
+                country: cell(Some(columns.country)),
+                city: cell(columns.city),
+                admin1: cell(columns.region),
+                postal_code: cell(columns.postcode),
+                ..InputAddress::default()
+            };
+            let mut item = address
+                .geocode_params(limit)
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), Value::String(value)))
+                .collect::<serde_json::Map<_, _>>();
+            if let Some(id) = given(address.address_id.as_deref()) {
+                item.insert("id".to_string(), Value::String(id.to_string()));
             }
-            Ok(false) => break,
-            Err(cause) => {
-                let _ = chunks.blocking_send(Err(io::Error::other(format!(
-                    "the uploaded file could not be read: {cause}"
-                ))));
-                return;
-            }
+            serde_json::to_writer(&mut *out, &item)?;
+            out.write_all(b"\n")?;
         }
-    }
-    if !buffer.is_empty() {
-        let _ = chunks.blocking_send(Ok(Bytes::from(buffer)));
-    }
+        Ok(())
+    });
 }
 
 pub(super) async fn geocode(
@@ -594,7 +558,7 @@ async fn submit(
     .map_err(|join| internal(io::Error::other(join)))??;
 
     let (chunks_tx, chunks_rx) = mpsc::channel(16);
-    task::spawn_blocking(move || translate(reader, &columns, limit, &chunks_tx));
+    task::spawn_blocking(move || translate(reader, &columns, limit, chunks_tx));
     let job = Request::builder()
         .method("POST")
         .uri("/jobs?endpoint=geocode")
@@ -841,39 +805,30 @@ fn output_rows(line: ResultLine, product: Product) -> io::Result<Vec<u8>> {
     writer.into_inner().map_err(csv::IntoInnerError::into_error)
 }
 
-fn convert(results: &Path, product: Product, chunks: &mpsc::Sender<Result<Bytes, io::Error>>) {
-    let run = || -> io::Result<()> {
+fn convert(results: &Path, product: Product, chunks: mpsc::Sender<io::Result<Bytes>>) {
+    write_chunks(chunks, |out| {
         let mut header = WriterBuilder::new().from_writer(Vec::new());
         header.write_record(product.columns())?;
-        let mut buffer = header
-            .into_inner()
-            .map_err(csv::IntoInnerError::into_error)?;
+        out.write_all(
+            &header
+                .into_inner()
+                .map_err(csv::IntoInnerError::into_error)?,
+        )?;
         let mut pending = BTreeMap::new();
         let mut next_row = 0;
         for line in BufReader::new(File::open(results)?).lines() {
             let line = serde_json::from_str::<ResultLine>(&line?)?;
             pending.insert(line.row, output_rows(line, product)?);
             while let Some(rows) = pending.remove(&next_row) {
-                buffer.extend_from_slice(&rows);
+                out.write_all(&rows)?;
                 next_row += 1;
-            }
-            if buffer.len() >= crate::http::jobs::STREAM_CHUNK_BYTES
-                && chunks
-                    .blocking_send(Ok(Bytes::from(std::mem::take(&mut buffer))))
-                    .is_err()
-            {
-                return Ok(());
             }
         }
         for rows in pending.into_values() {
-            buffer.extend_from_slice(&rows);
+            out.write_all(&rows)?;
         }
-        let _ = chunks.blocking_send(Ok(Bytes::from(buffer)));
         Ok(())
-    };
-    if let Err(cause) = run() {
-        let _ = chunks.blocking_send(Err(cause));
-    }
+    });
 }
 
 pub(super) async fn output(
@@ -897,7 +852,7 @@ pub(super) async fn output(
         })?;
     let (chunks_tx, chunks_rx) = mpsc::channel(16);
     let product = job.product;
-    task::spawn_blocking(move || convert(&results, product, &chunks_tx));
+    task::spawn_blocking(move || convert(&results, product, chunks_tx));
     let mut response = crate::compat::channel_body(chunks_rx).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,

@@ -9,7 +9,6 @@ use std::{
     },
 };
 
-use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -97,9 +96,7 @@ impl CachedBlock {
         bytes.resize(len, 0);
         file.read_exact(&mut bytes).at("failed to read", path)?;
         let grew = file.read(&mut [0]).at("failed to read", path)? != 0;
-        let mut digest = Context::new(&SHA256);
-        digest.update(&bytes);
-        if grew || pinned::hex(digest) != self.sha256 {
+        if grew || pinned::sha256_hex(&bytes) != self.sha256 {
             return Err(Error::BadInput(format!(
                 "the admin area atom block at {} no longer matches SHA-256 {}. Restore it to resume, or remove the file and rebuild with --fresh",
                 path.display(),

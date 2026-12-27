@@ -9,6 +9,8 @@ pub(crate) mod route;
 pub(crate) mod time_zone;
 pub(crate) mod usps;
 
+use std::io::{self, Write};
+
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -19,11 +21,12 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::StreamExt;
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 use crate::{
     api::{ForwardCollection, ForwardFeature, PartMatch, QueryMatch, ReverseCollection},
     http::server::{self, AppState},
-    http::{house, problem::Problem, request_id::Logged},
+    http::{house, jobs::STREAM_CHUNK_BYTES, problem::Problem, request_id::Logged},
     ids::{self, RecordId},
     record::Layer,
     util::geo::EARTH_RADIUS_M,
@@ -217,10 +220,6 @@ impl Args {
             .iter()
             .find(|(key, _)| *key == name)
             .map(|(_, value)| value.as_str())
-    }
-
-    fn copied(&self) -> Self {
-        Self(self.0.clone())
     }
 
     fn with(&self, name: &'static str, value: String) -> Self {
@@ -648,7 +647,7 @@ pub(crate) mod native {
             .and_then(|limit| limit.parse::<usize>().ok())
             .filter(|limit| *limit > 0);
         let query = args.get("q").map(str::to_owned);
-        let mut addresses = geocode(state, args.copied()).await?;
+        let mut addresses = geocode(state, args.clone()).await?;
         let places = self::places(state, args).await?.features;
         let limit = limit.unwrap_or_else(|| addresses.features.len().max(places.len()));
         addresses.features.retain(|feature| {
@@ -906,11 +905,51 @@ impl IntoResponse for VendorError {
     }
 }
 
-pub(crate) fn channel_body(chunks: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>) -> Body {
+pub(crate) fn channel_body(chunks: mpsc::Receiver<io::Result<Bytes>>) -> Body {
     let stream = futures_util::stream::unfold(chunks, |mut chunks| async move {
         chunks.recv().await.map(|chunk| (chunk, chunks))
     });
     Body::from_stream(stream.fuse())
+}
+
+#[derive(Debug)]
+pub(crate) struct ChunkWriter {
+    chunk: Vec<u8>,
+    chunks: mpsc::Sender<io::Result<Bytes>>,
+}
+
+impl Write for ChunkWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.chunk.extend_from_slice(bytes);
+        if self.chunk.len() >= STREAM_CHUNK_BYTES {
+            self.flush()?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        let chunk = Bytes::from(std::mem::take(&mut self.chunk));
+        self.chunks
+            .blocking_send(Ok(chunk))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the reader has gone"))
+    }
+}
+
+pub(crate) fn write_chunks(
+    chunks: mpsc::Sender<io::Result<Bytes>>,
+    write: impl FnOnce(&mut ChunkWriter) -> io::Result<()>,
+) {
+    let mut out = ChunkWriter {
+        chunk: Vec::with_capacity(STREAM_CHUNK_BYTES),
+        chunks,
+    };
+    let written = write(&mut out).and_then(|()| out.flush());
+    if let Err(error) = written {
+        let _ = out.chunks.blocking_send(Err(error));
+    }
 }
 
 pub(crate) fn read_record<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
@@ -923,6 +962,23 @@ pub(crate) fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty())
+}
+
+pub(crate) fn given(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+pub(crate) fn first_language(list: &str) -> Option<&str> {
+    list.split(',').map(str::trim).find(|code| !code.is_empty())
+}
+
+pub(crate) fn address_line(number: Option<&str>, street: Option<&str>) -> Option<String> {
+    let line = [number, street]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!line.is_empty()).then_some(line)
 }
 
 pub(crate) fn country_code(context: &crate::api::Context) -> Option<&str> {
@@ -1173,7 +1229,7 @@ mod tests {
     async fn a_country_named_in_several_languages_takes_the_places_own() {
         use crate::http::server::router_tests::state_for;
         let pack = STATED_NAMES.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let q = "q=67%20Route%20de%20la%20T%C3%A9l%C3%A9cabine";
         let here = get_json(&router, &format!("/compat/here/v1/geocode?{q}")).await;
         assert_eq!(
@@ -1200,7 +1256,7 @@ mod tests {
     async fn a_local_name_is_in_the_language_its_place_speaks() {
         use crate::http::server::router_tests::state_for;
         let pack = STATED_NAMES.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let get = |uri: String| get_json(&router, uri);
         let q = "addressQuery=1%20Marienplatz";
         let languages = |answer: &Value| {
@@ -1438,7 +1494,7 @@ mod tests {
     async fn a_default_language_picks_among_alike_names_and_a_plate_code_is_the_county_code() {
         use crate::http::server::router_tests::state_for;
         let pack = DEFAULTS.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let google = get_json(
             &router,
             "/compat/google/v4/geocode/address?addressQuery=1600%20Amphitheatre%20Parkway",
@@ -1471,7 +1527,7 @@ mod tests {
     async fn a_building_is_the_premise_and_a_door_is_a_door() {
         use crate::http::server::router_tests::state_for;
         let pack = DEFAULTS.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let router = &router;
         let call = |request| async move { send(router, request).await.json() };
         let google = call(get(
@@ -1522,7 +1578,7 @@ mod tests {
     async fn the_narrowest_of_nested_areas_answers_and_unrelated_ones_stay() {
         use crate::http::server::router_tests::state_for;
         let pack = DEFAULTS.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let titles = |q: &str| {
             let answer = get_json(&router, format!("/compat/here/v1/geocode?q={q}"));
             async move {
@@ -1545,7 +1601,7 @@ mod tests {
     async fn every_vendor_names_a_stated_town_in_the_language_asked() {
         use crate::http::server::router_tests::state_for;
         let pack = STATED_NAMES.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let router = &router;
         let call = |request| async move { send(router, request).await.json() };
         let get = |uri: String| get_json(router, uri);

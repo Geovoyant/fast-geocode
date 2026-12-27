@@ -191,32 +191,20 @@ impl Ranges {
 
     fn street_bytes(&self, street: RowIndex) -> &[u8] {
         let index = self.index.as_deref().unwrap_or_default();
+        let index = index.as_chunks::<INDEX_WIDTH>().0;
         let rows = self.rows.as_deref().unwrap_or_default();
-        let at = |row| &index[row * INDEX_WIDTH..][..INDEX_WIDTH];
-        let id = |row| u64::from_le_bytes(at(row)[..8].try_into().expect("TIGER street id"));
-        let offset = |row| {
-            u32::from_le_bytes(at(row)[8..].try_into().expect("TIGER range offset")) as usize
+        let id = |row: &[u8; INDEX_WIDTH]| {
+            u64::from_le_bytes(row[..8].try_into().expect("TIGER street id"))
+        };
+        let offset = |row: &[u8; INDEX_WIDTH]| {
+            u32::from_le_bytes(row[8..].try_into().expect("TIGER range offset")) as usize
                 * RANGE_WIDTH
         };
-        let count = index.len() / INDEX_WIDTH;
-        let mut low = 0;
-        let mut high = count;
-        while low < high {
-            let mid = low + (high - low) / 2;
-            match id(mid).cmp(&street) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => {
-                    let end = if mid + 1 < count {
-                        offset(mid + 1)
-                    } else {
-                        rows.len()
-                    };
-                    return rows.get(offset(mid)..end).unwrap_or_default();
-                }
-            }
-        }
-        &[]
+        let Ok(at) = index.binary_search_by_key(&street, id) else {
+            return &[];
+        };
+        let end = index.get(at + 1).map_or(rows.len(), offset);
+        rows.get(offset(&index[at])..end).unwrap_or_default()
     }
 }
 

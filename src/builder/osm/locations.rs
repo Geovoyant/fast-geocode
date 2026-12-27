@@ -19,8 +19,11 @@ use crate::{
     error::{Error, Result},
     extsort::{Owner, RunState, Scratch, ScratchFile, Spill, Spool, SpoolFile, flushed},
     memory::{Budget, Reservation},
-    util::codec::{
-        Delta, get_delta, get_i64, get_string, get_u64, put_delta, put_i64, put_str, put_u64,
+    util::{
+        bits::low_bits,
+        codec::{
+            Delta, get_delta, get_i64, get_string, get_u64, put_delta, put_i64, put_str, put_u64,
+        },
     },
 };
 
@@ -185,11 +188,7 @@ impl NodeSet {
                     let until = end.min(word_end);
                     let width = until - at;
                     let shift = at % 64;
-                    let mask = if width == 64 {
-                        u64::MAX
-                    } else {
-                        ((1u64 << width) - 1) << shift
-                    };
+                    let mask = low_bits(u64::MAX, width as u32) << shift;
                     chunk.words[word].fetch_and(!mask, Ordering::Relaxed);
                     at = until;
                 }
@@ -626,7 +625,9 @@ impl MappedSlots {
     fn fetch(&self, mut indexes: Vec<usize>) {
         const PER_PAGE: usize = 4096 / LOCATION_BYTES as usize;
         const JOINED_PAGES: usize = 4;
-        indexes.iter_mut().for_each(|index| *index /= PER_PAGE);
+        for index in &mut indexes {
+            *index /= PER_PAGE;
+        }
         indexes.sort_unstable();
         indexes.dedup();
         #[cfg(unix)]

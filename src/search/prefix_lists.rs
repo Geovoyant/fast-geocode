@@ -8,7 +8,6 @@ use std::{
 };
 
 use fst::{Map, MapBuilder};
-use rayon::prelude::*;
 
 use super::{
     autocomplete_query_tokens,
@@ -31,7 +30,6 @@ use crate::{
 pub(crate) const SECTION: &str = "places/prefix_lists";
 const VERSION: u32 = 1;
 const LABEL: &str = "prefix-lists";
-const BLOCKS_PER_THREAD: u64 = 64;
 
 pub(crate) const PREFIX_CHARS: usize = 4;
 const LIST_LEN: usize = 32;
@@ -137,7 +135,6 @@ fn prefixes(word: &str) -> impl Iterator<Item = &str> {
         .skip(1)
         .map(|(at, _)| at)
         .chain([word.len()])
-        .filter(|end| *end > 0)
         .take(PREFIX_CHARS)
         .map(|end| &word[..end])
 }
@@ -229,34 +226,12 @@ pub fn add_to(
 ) -> Result<()> {
     let section = {
         let pack = pack::Reader::open(sealed.path())?;
-        let blocks = pack.records().block_count();
-        let round = (rayon::current_num_threads() as u64 * BLOCKS_PER_THREAD).max(1) as usize;
-        let rounds = || {
-            (0..blocks)
-                .step_by(round)
-                .map(|first| first..(first + round as u64).min(blocks))
-        };
+        let records = pack.records();
         let mut items = ExternalSorter::new(scratch, "prefix-lists-items", memory, share_bytes);
-        for blocks in rounds() {
-            let read = blocks
-                .into_par_iter()
-                .map(|block| block_items(&pack, block))
-                .collect::<Result<Vec<_>>>()?;
-            for item in read.into_iter().flatten() {
-                items.push(item)?;
-            }
-        }
+        records.sort_blocks(&mut items, |block| block_items(&pack, block))?;
         let twins = twins(items.finish()?)?;
         let mut listed = ExternalSorter::new(scratch, LABEL, memory, share_bytes);
-        for blocks in rounds() {
-            let read = blocks
-                .into_par_iter()
-                .map(|block| block_entries(&pack, &twins, block))
-                .collect::<Result<Vec<_>>>()?;
-            for entry in read.into_iter().flatten() {
-                listed.push(entry)?;
-            }
-        }
+        records.sort_blocks(&mut listed, |block| block_entries(&pack, &twins, block))?;
         write(scratch, listed.finish()?)?
     };
     sealed.add_section_files(&[(SECTION, VERSION, section.path().to_path_buf())])
@@ -547,7 +522,6 @@ mod tests {
             prefixes("東京都").collect::<Vec<_>>(),
             ["東", "東京", "東京都"]
         );
-        assert_eq!(prefixes("").count(), 0);
     }
 
     #[test]

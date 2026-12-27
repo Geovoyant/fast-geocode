@@ -12,7 +12,7 @@ pub mod weights;
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -29,9 +29,8 @@ use self::{
     postcode::Table,
     weights::Weights,
 };
-use super::types::{Label, Tagged, Tagger};
-use crate::util::street_words::expand_address_abbreviations;
-use crate::util::street_words::expand_final_direction;
+use super::types::{Label, Tagged};
+use crate::util::street_words::expand_street_name;
 use crate::{
     container::Container,
     pack::places,
@@ -149,26 +148,17 @@ fn is_neutral(word: &str) -> bool {
 
 const NUMERALS: &str = include_str!("lattice/data/numerals.tsv");
 
-pub fn numeral_value(character: char) -> Option<u32> {
-    static TABLE: OnceLock<HashMap<char, u32>> = OnceLock::new();
-    TABLE
-        .get_or_init(|| {
-            NUMERALS
-                .lines()
-                .filter_map(|line| {
-                    let (character, value) = line.split_once('\t')?;
-                    let mut chars = character.chars();
-                    let character = chars.next().filter(|_| chars.next().is_none())?;
-                    Some((character, value.trim().parse().ok()?))
-                })
-                .collect()
-        })
-        .get(&character)
-        .copied()
-}
-
 pub fn is_numeral(character: char) -> bool {
-    character.is_numeric() || numeral_value(character).is_some()
+    static TABLE: OnceLock<HashSet<char>> = OnceLock::new();
+    character.is_numeric()
+        || TABLE
+            .get_or_init(|| {
+                NUMERALS
+                    .lines()
+                    .filter_map(|line| line.split_once('\t')?.0.parse().ok())
+                    .collect()
+            })
+            .contains(&character)
 }
 
 fn after_number_sign(text: &str) -> Vec<bool> {
@@ -342,10 +332,6 @@ impl Units {
         out
     }
 
-    pub fn pieces(&self, segments: &[(usize, usize, Label)]) -> Vec<Tagged> {
-        self.corrected_pieces(segments, &[]).0
-    }
-
     fn corrected_pieces(
         &self,
         segments: &[(usize, usize, Label)],
@@ -419,7 +405,7 @@ impl Units {
         if self.glued[start..end].iter().any(|glued| *glued) {
             return None;
         }
-        let expanded = expand_key(&self.key(start, end));
+        let expanded = expand_street_name(&self.key(start, end));
         let written = expanded.split(' ').collect::<Vec<_>>();
         let named = name.split(' ').collect::<Vec<_>>();
         (written.len() == end - start && named.len() == written.len()).then(|| {
@@ -597,10 +583,6 @@ impl LatticeTagger {
         self
     }
 
-    pub fn cut(&self, tokens: &Tokens) -> Tokens {
-        self.cut_unspaced(tokens).unwrap_or_else(|| tokens.clone())
-    }
-
     fn cut_unspaced(&self, tokens: &Tokens) -> Option<Tokens> {
         tokens
             .words
@@ -631,16 +613,12 @@ impl LatticeTagger {
         };
         let names = |key: &str| self.dictionaries.contains(Field::Street, key);
         names(&key)
-            || names(&expand_key(&key))
+            || names(&expand_street_name(&key))
             || spellings(&key).iter().any(|spelling| names(spelling))
     }
 
     pub fn parse(&self, query: &str) -> Vec<ParsedQuery> {
-        self.parse_explained(query).0
-    }
-
-    pub fn parse_explained(&self, query: &str) -> (Vec<ParsedQuery>, Option<Explanation>) {
-        self.parse_explained_n(query, N_BEST)
+        self.parse_explained_n(query, N_BEST).0
     }
 
     pub fn parse_explained_n(
@@ -677,20 +655,18 @@ impl LatticeTagger {
             lattice,
             signed,
         };
-        let Some(at) = self.trailing_country(&tokens).filter(|&at| {
-            !explanation
-                .signed
-                .get(at..)
-                .unwrap_or_default()
-                .contains(&true)
-        }) else {
+        let Some(at) = self
+            .trailing_country(&tokens)
+            .filter(|&at| !explanation.signed[at..].contains(&true))
+        else {
             return (parsed, Some(explanation));
         };
         let country = &tokens.words[at..];
         let prefix = tokens.prefix(at);
         let prefix_lattice = self.lattice(&prefix, suppression);
-        let signed_prefix = &explanation.signed[..at.min(explanation.signed.len())];
-        for mut reading in self.parse_lattice(&prefix, &prefix_lattice, n, signed_prefix) {
+        for mut reading in
+            self.parse_lattice(&prefix, &prefix_lattice, n, &explanation.signed[..at])
+        {
             let words = country.iter().map(|word| Tagged {
                 token: word.clone(),
                 label: Label::Country,
@@ -747,14 +723,6 @@ impl LatticeTagger {
                             .is_some_and(|entry| entry.country.is_some())
                     })
             })
-    }
-
-    pub fn parse_tokens(&self, tokens: &Tokens, n: usize) -> Vec<ParsedQuery> {
-        if tokens.is_empty() || n == 0 {
-            return Vec::new();
-        }
-        let lattice = self.lattice(tokens, &Suppression::default());
-        self.parse_lattice(tokens, &lattice, n, &[])
     }
 
     fn parse_lattice(
@@ -878,7 +846,7 @@ impl LatticeTagger {
         });
     }
 
-    fn lattice(&self, tokens: &Tokens, suppression: &Suppression) -> Lattice {
+    pub(crate) fn lattice(&self, tokens: &Tokens, suppression: &Suppression) -> Lattice {
         let units = Units::of(tokens);
         let suppression = suppression.in_units(&units);
         let tokens = &units.tokens;
@@ -952,9 +920,8 @@ impl LatticeTagger {
                         }
                         if end - start > 1 {
                             for (unit, cover) in covers[start..end].iter_mut().enumerate() {
-                                if let Some(feature) = features::cover(field, unit == 0) {
-                                    *cover |= 1 << (feature - features::cover_base());
-                                }
+                                *cover |= 1
+                                    << (features::cover(field, unit == 0) - features::cover_base());
                             }
                         }
                         if let Some(country) = hit.entry.country {
@@ -1160,28 +1127,6 @@ impl LatticeTagger {
         matches.sort_unstable();
         matches.dedup();
         (!matches.is_empty()).then_some(matches)
-    }
-}
-
-impl Tagger for LatticeTagger {
-    fn tag(&self, query: &str) -> Vec<Tagged> {
-        let tokens = Tokens::new(query);
-        self.parse_tokens(&tokens, 1)
-            .into_iter()
-            .next()
-            .map_or_else(
-                || {
-                    tokens
-                        .words
-                        .into_iter()
-                        .map(|token| Tagged {
-                            token,
-                            label: Label::Other,
-                        })
-                        .collect()
-                },
-                |parsed| parsed.tokens,
-            )
     }
 }
 
@@ -1420,7 +1365,7 @@ struct SpanKey {
 
 impl SpanKey {
     fn new(key: String, span: &[TokenInfo]) -> Self {
-        let expanded = expand_key(&key);
+        let expanded = expand_street_name(&key);
         let chars = expanded.chars().count();
         let fuzzy = (MIN_FUZZY_CHARS..=MAX_FUZZY_CHARS).contains(&chars)
             && !span.iter().any(|info| info.has_digit || info.unspaced)
@@ -1518,15 +1463,6 @@ fn field_label(field: Field) -> Option<Label> {
         Field::Poi => Some(Label::Other),
         _ => None,
     }
-}
-
-fn expand_key(key: &str) -> String {
-    let mut words = expand_address_abbreviations(key)
-        .split_whitespace()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    expand_final_direction(&mut words);
-    words.join(" ")
 }
 
 #[derive(Debug, Clone, Default)]

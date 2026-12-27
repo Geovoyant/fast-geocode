@@ -19,7 +19,8 @@ use crate::{
         Accuracy, Attribution, Common, ForwardCollection, ForwardFeature, PartMatch, QueryMatch,
         ReverseCollection, ReverseFeature,
     },
-    compat::{Args, VendorError, encode_area_id, encode_id, native::Caller},
+    compat::{Args, VendorError, address_line, encode_area_id, encode_id, native::Caller},
+    country::CountryCode,
     http::problem::Problem,
     http::server::AppState,
     iso,
@@ -417,13 +418,9 @@ fn countries(api: Api, params: &Params) -> Result<Vec<String>, crate::compat::Ve
             .split(',')
             .map(str::trim)
             .map(|code| {
-                let letters =
-                    code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic());
-                if letters {
-                    Ok(code.to_ascii_uppercase())
-                } else {
-                    Err(api.invalid(format!("Stack \"{code}\" is not a known stack.")))
-                }
+                CountryCode::parse(code)
+                    .map(|code| code.to_string())
+                    .ok_or_else(|| api.invalid(format!("Stack \"{code}\" is not a known stack.")))
             })
             .collect()
     })
@@ -618,7 +615,7 @@ impl Area {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 struct Context<L> {
     #[serde(skip_serializing_if = "Option::is_none")]
     address: Option<L>,
@@ -642,24 +639,6 @@ struct Context<L> {
     region: Option<L>,
     #[serde(skip_serializing_if = "Option::is_none")]
     country: Option<L>,
-}
-
-impl<L> Default for Context<L> {
-    fn default() -> Self {
-        Self {
-            address: None,
-            secondary_address: None,
-            street: None,
-            neighborhood: None,
-            block: None,
-            postcode: None,
-            locality: None,
-            place: None,
-            district: None,
-            region: None,
-            country: None,
-        }
-    }
 }
 
 impl Context<Area> {
@@ -695,22 +674,6 @@ impl Context<Area> {
             district: kept(self.district),
             region: kept(self.region),
             country: kept(self.country),
-        }
-    }
-
-    fn map<L>(self, layer: impl Fn(Area) -> L) -> Context<L> {
-        Context {
-            address: self.address.map(&layer),
-            secondary_address: self.secondary_address.map(&layer),
-            street: self.street.map(&layer),
-            neighborhood: self.neighborhood.map(&layer),
-            block: self.block.map(&layer),
-            postcode: self.postcode.map(&layer),
-            locality: self.locality.map(&layer),
-            place: self.place.map(&layer),
-            district: self.district.map(&layer),
-            region: self.region.map(&layer),
-            country: self.country.map(&layer),
         }
     }
 }
@@ -786,15 +749,6 @@ impl Translated {
             bbox: bbox_widened_at_antimeridian(common),
         }
     }
-}
-
-fn address_line(number: Option<&str>, street: Option<&str>) -> Option<String> {
-    let line = [number, street]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!line.is_empty()).then_some(line)
 }
 
 fn place_line(layer: Layer, context: &Context<Area>) -> Option<String> {

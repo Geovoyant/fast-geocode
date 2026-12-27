@@ -3,7 +3,7 @@ use std::{
     io::{BufWriter, Write},
 };
 
-use super::packed::{BLOCK, List, bits_at, encode_list, pack_bits, width_of};
+use super::packed::{BLOCK, List, SHORT, bits_at, encode_list, pack_bits, width_of};
 use crate::{
     error::{Error, Result},
     util::codec::{read_u32_le, read_u64_le},
@@ -12,7 +12,6 @@ use crate::{
 const EXTENT_BYTES: usize = 16;
 const HEADER: usize = 13;
 const FOOTER: usize = 16;
-const SHORT: usize = 4;
 
 pub(super) fn encode_cells(out: &mut Vec<u8>, cells: &[u32]) -> Result<bool> {
     if cells.len() <= SHORT {

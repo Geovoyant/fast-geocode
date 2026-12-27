@@ -394,7 +394,6 @@ impl JobStore {
             jobs: Mutex::new(HashMap::new()),
         };
         let now = unix_now();
-        let mut kept = Vec::new();
         for entry in fs::read_dir(&store.dir)?.flatten() {
             let path = entry.path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -424,14 +423,8 @@ impl JobStore {
             job.save(&job.snapshot());
             let bytes = fs::metadata(&job.results).map_or(0, |meta| meta.len());
             job.progress.send_replace(Progress { bytes, done: true });
-            kept.push(job);
+            store.insert(job);
         }
-        let mut jobs = store.jobs.lock().expect("jobs");
-        for job in kept {
-            let id = job.snapshot().id;
-            jobs.insert(id, job);
-        }
-        drop(jobs);
         store.remove_orphans();
         Ok(store)
     }
@@ -734,18 +727,25 @@ impl Columns {
     }
 }
 
-struct Upload {
-    chunks: channel::Receiver<Result<Bytes, String>>,
+pub(crate) struct Upload {
+    chunks: channel::Receiver<io::Result<Bytes>>,
     chunk: Bytes,
 }
 
 impl Upload {
+    pub(crate) fn new(chunks: channel::Receiver<io::Result<Bytes>>) -> Self {
+        Self {
+            chunks,
+            chunk: Bytes::new(),
+        }
+    }
+
     fn peek(&mut self, bytes: usize) -> io::Result<Vec<u8>> {
         let mut head = self.chunk.to_vec();
         while head.len() < bytes {
             match self.chunks.blocking_recv() {
                 Some(Ok(chunk)) => head.extend_from_slice(&chunk),
-                Some(Err(error)) => return Err(io::Error::other(error)),
+                Some(Err(error)) => return Err(error),
                 None => break,
             }
         }
@@ -763,7 +763,7 @@ impl Read for Upload {
         while self.chunk.is_empty() {
             match self.chunks.blocking_recv() {
                 Some(Ok(chunk)) => self.chunk = chunk,
-                Some(Err(error)) => return Err(io::Error::other(error)),
+                Some(Err(error)) => return Err(error),
                 None => return Ok(0),
             }
         }
@@ -1007,10 +1007,7 @@ async fn launch(
         chunks_tx,
         uploaded_tx,
     ));
-    let mut upload = Upload {
-        chunks: chunks_rx,
-        chunk: Bytes::new(),
-    };
+    let mut upload = Upload::new(chunks_rx);
 
     let (upload, layout, endpoint, plan) = task::spawn_blocking(move || {
         let (layout, endpoint) = read_layout(&mut upload, input, &plan)?;
@@ -1129,7 +1126,7 @@ async fn forward_upload(
     body: Body,
     max_bytes: u64,
     stopping: CancellationToken,
-    chunks: channel::Sender<Result<Bytes, String>>,
+    chunks: channel::Sender<io::Result<Bytes>>,
     uploaded: oneshot::Sender<()>,
 ) {
     let mut stream = body.into_data_stream();
@@ -1139,13 +1136,17 @@ async fn forward_upload(
         let next = tokio::select! {
             next = tokio::time::timeout(stall, stream.next()) => next,
             () = stopping.cancelled() => {
-                let _ = chunks.send(Err("the server is stopping".to_string())).await;
+                let _ = chunks
+                    .send(Err(io::Error::other("the server is stopping")))
+                    .await;
                 break;
             }
         };
         let Ok(next) = next else {
             let _ = chunks
-                .send(Err(format!("no data for {UPLOAD_STALL_SECONDS} s")))
+                .send(Err(io::Error::other(format!(
+                    "no data for {UPLOAD_STALL_SECONDS} s"
+                ))))
                 .await;
             break;
         };
@@ -1153,7 +1154,9 @@ async fn forward_upload(
             Some(Ok(chunk)) => chunk,
             Some(Err(error)) => {
                 let _ = chunks
-                    .send(Err(format!("the body broke off: {error}")))
+                    .send(Err(io::Error::other(format!(
+                        "the body broke off: {error}"
+                    ))))
                     .await;
                 break;
             }
@@ -1162,7 +1165,9 @@ async fn forward_upload(
         received += chunk.len() as u64;
         if received > max_bytes {
             let _ = chunks
-                .send(Err(format!("the upload is over {max_bytes} bytes")))
+                .send(Err(io::Error::other(format!(
+                    "the upload is over {max_bytes} bytes"
+                ))))
                 .await;
             break;
         }
@@ -1381,10 +1386,9 @@ impl Run {
     }
 }
 
-struct Rows {
-    csv: Option<(csv::Reader<Upload>, Columns, Endpoint)>,
-    jsonl: Option<BufReader<Upload>>,
-    line: String,
+enum Rows {
+    Csv(Box<csv::Reader<Upload>>, Columns, Endpoint),
+    Jsonl(BufReader<Upload>, String),
 }
 
 type Row = (Option<ByteRecord>, Result<RawItem, Problem>);
@@ -1403,47 +1407,38 @@ impl Rows {
                     .has_headers(true)
                     .flexible(true)
                     .from_reader(upload);
-                Self {
-                    csv: Some((reader, columns, endpoint)),
-                    jsonl: None,
-                    line: String::new(),
-                }
+                Self::Csv(Box::new(reader), columns, endpoint)
             }
-            Layout::Jsonl => Self {
-                csv: None,
-                jsonl: Some(BufReader::new(upload)),
-                line: String::new(),
-            },
+            Layout::Jsonl => Self::Jsonl(BufReader::new(upload), String::new()),
         }
     }
 
     fn next(&mut self) -> Result<Option<Row>, String> {
-        if let Some((reader, columns, endpoint)) = &mut self.csv {
-            let mut record = ByteRecord::new();
-            return match reader.read_byte_record(&mut record) {
-                Ok(true) => {
-                    let item = columns.item(*endpoint, &record);
-                    Ok(Some((Some(record), Ok(item))))
+        match self {
+            Self::Csv(reader, columns, endpoint) => {
+                let mut record = ByteRecord::new();
+                match reader.read_byte_record(&mut record) {
+                    Ok(true) => {
+                        let item = columns.item(*endpoint, &record);
+                        Ok(Some((Some(record), Ok(item))))
+                    }
+                    Ok(false) => Ok(None),
+                    Err(error) => Err(format!("the CSV could not be read: {error}")),
                 }
-                Ok(false) => Ok(None),
-                Err(error) => Err(format!("the CSV could not be read: {error}")),
-            };
-        }
-        let Some(reader) = &mut self.jsonl else {
-            return Ok(None);
-        };
-        loop {
-            self.line.clear();
-            match reader.read_line(&mut self.line) {
-                Ok(0) => return Ok(None),
-                Ok(_) if self.line.trim().is_empty() => {}
-                Ok(_) => {
-                    let item = serde_json::from_str::<RawItem>(&self.line)
-                        .map_err(|_| Problem::malformed_body("the line is not JSON"));
-                    return Ok(Some((None, item)));
-                }
-                Err(error) => return Err(format!("the upload failed: {error}")),
             }
+            Self::Jsonl(reader, line) => loop {
+                line.clear();
+                match reader.read_line(line) {
+                    Ok(0) => return Ok(None),
+                    Ok(_) if line.trim().is_empty() => {}
+                    Ok(_) => {
+                        let item = serde_json::from_str::<RawItem>(line)
+                            .map_err(|_| Problem::malformed_body("the line is not JSON"));
+                        return Ok(Some((None, item)));
+                    }
+                    Err(error) => return Err(format!("the upload failed: {error}")),
+                }
+            },
         }
     }
 }

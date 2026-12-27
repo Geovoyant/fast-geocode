@@ -96,7 +96,7 @@ pub(crate) async fn propagate(
         .into_iter()
         .filter_map(|name| request.headers().get(name)?.to_str().ok())
         .find_map(sanitize);
-    let id = incoming.unwrap_or_else(generate);
+    let id = incoming.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let route = request.extensions().get::<MatchedPath>().cloned();
     request.extensions_mut().insert(RequestId(id.clone()));
 
@@ -137,10 +137,6 @@ fn sanitize(raw: &str) -> Option<String> {
     } else {
         Some(cleaned)
     }
-}
-
-fn generate() -> String {
-    uuid::Uuid::new_v4().to_string()
 }
 
 #[cfg(test)]

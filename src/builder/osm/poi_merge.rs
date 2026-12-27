@@ -255,43 +255,23 @@ mod tests {
     use crate::pack::fixture::PackFixture;
 
     use super::*;
-    use crate::geo::point_geometry;
     use crate::{
         builder::places::Identity,
+        http::test_records::{address, house, poi},
         pack::{Reader, ids},
         record::{
-            AddressComponents, AddressRecord, DatasetMeta, LocationPrecision, ObjectType, Record,
-            SourceProvenance,
+            AddressComponents, AddressRecord, DatasetMeta, ObjectType, Record, SourceProvenance,
         },
     };
 
     fn cafe(id: u64, name: &str, lon: f64, number: &str, unit: Option<&str>, phone: &str) -> Place {
         Place {
             record: PoiRecord {
-                name: name.into(),
-                alt_names: Vec::new(),
-                category: "amenity:cafe".into(),
                 address: Some(AddressComponents {
-                    number: number.into(),
-                    street: Some("Main Street".into()),
                     unit: unit.map(str::to_owned),
-                    block_number_len: None,
-                    place: None,
-                    locality: None,
-                    areas: Vec::new(),
-                    region: None,
-                    postcode: None,
-                    country: None,
+                    ..address(number, "Main Street")
                 }),
-                geometry: point_geometry(lon, 43.65),
-                location_precision: LocationPrecision::Point,
-                source: SourceProvenance::osm(ObjectType::Node, id as i64),
-                prominence: Default::default(),
-                brand: None,
-                wikidata: None,
-                details: None,
-                aliases: Vec::new(),
-                gers_aliases: Vec::new(),
+                ..poi(id as i64, name, "amenity:cafe", [lon, 43.65])
             },
             identity: Identity {
                 phones: vec![phone.into()],
@@ -472,14 +452,8 @@ mod tests {
         writer
             .add(
                 &Record::Address(AddressRecord {
-                    address: fixture.address.unwrap(),
-                    building: None,
-                    street_postcodes: Vec::new(),
-                    geometry: fixture.geometry,
-                    location_precision: LocationPrecision::Point,
                     source: SourceProvenance::imported(parcel_source, 1),
-                    disputed: false,
-                    access: Vec::new(),
+                    ..house(1, [139.7, 43.65], fixture.address.unwrap())
                 }),
                 None,
             )
@@ -508,7 +482,7 @@ mod tests {
             let id = ids::parse(&gers).unwrap().unwrap();
             let rows = catalogue.find_id(reader.records(), &id).unwrap();
             assert_eq!(rows.len(), 1, "{gers}");
-            let actual = reader.record_summary(rows[0].index()).unwrap().id;
+            let actual = reader.record_summary(rows[0]).unwrap().id;
             assert_eq!(
                 actual,
                 expected.map(|id| format!("osm:node:{id}")).unwrap_or(gers)

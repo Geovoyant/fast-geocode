@@ -41,13 +41,11 @@ fn read_index(directory: &Path) -> Index {
 
 fn pin(directory: &Path) -> Pin {
     let index = fs::read(directory.join(INDEX_NAME)).expect("fixture index");
-    let mut sha = Sha256::new(&SHA256);
-    sha.update(&index);
     Pin {
         release: RELEASE_TAG.to_owned(),
         stem: RELEASE.to_owned(),
         parts: read_index(directory).parts,
-        index_sha: pinned::hex(sha),
+        index_sha: pinned::sha256_hex(&index),
         index_bytes: index.len() as u64,
         release_base: "http://127.0.0.1:0".into(),
     }
@@ -439,20 +437,21 @@ fn openaddresses_does_not_select_a_neighbour_across_the_border() {
     );
 }
 
+fn build_world(directory: &Path, collection: &Path, coverage: Coverage) -> BuilderReport {
+    let pack = directory.join("pack");
+    let pin = install_asset(&WORLD.asset, &pack);
+    build_osm_pack(&BuildOsmOptions {
+        inputs: vec![WORLD.planet.clone()],
+        addresses: Some(Arc::new(Collection::new(collection, coverage))),
+        ..regional_options(pack, pin)
+    })
+    .expect("build from the world fixture")
+}
+
 #[test]
 fn a_build_covering_a_whole_country_takes_its_countrywide_and_every_subdivision() {
     let directory = TempDir::new("admin-areas-whole-country");
-    let pack = directory.join("pack");
-    let pin = install_asset(&WORLD.asset, &pack);
-    let report = build_osm_pack(&BuildOsmOptions {
-        inputs: vec![WORLD.planet.clone()],
-        addresses: Some(Arc::new(Collection::new(
-            &WORLD.collection,
-            covering(&["US"]),
-        ))),
-        ..regional_options(pack, pin)
-    })
-    .expect("build the whole country");
+    let report = build_world(&directory, &WORLD.collection, covering(&["US"]));
     assert_eq!(
         report
             .imports
@@ -471,27 +470,9 @@ fn a_build_covering_a_whole_country_takes_its_countrywide_and_every_subdivision(
 #[test]
 fn a_source_keeps_its_rows_inside_the_area_however_many_rows_before_them_lie_outside() {
     let directory = TempDir::new("admin-areas-province");
-    let pack = directory.join("pack");
-    let pin = install_asset(&WORLD.asset, &pack);
-    let report = build_osm_pack(&BuildOsmOptions {
-        inputs: vec![WORLD.planet.clone()],
-        addresses: Some(Arc::new(Collection::new(
-            &WORLD.collection,
-            covering(&["CA-ON"]),
-        ))),
-        ..regional_options(pack, pin)
-    })
-    .expect("build the province");
+    let report = build_world(&directory, &WORLD.collection, covering(&["CA-ON"]));
     assert_eq!(
-        report
-            .imports
-            .iter()
-            .map(|source| (
-                source.dataset.as_str(),
-                source.accepted,
-                source.rejected.clone()
-            ))
-            .collect::<Vec<_>>(),
+        imported(&report),
         [
             (
                 "openaddresses:ca/countrywide",
@@ -515,17 +496,11 @@ fn a_row_inside_an_area_the_input_lacks_is_left_out_whichever_source_holds_it() 
             (3, "us/wi/county", &[[-88.5, 42.5]]),
         ],
     );
-    let pack = directory.join("pack");
-    let pin = install_asset(&WORLD.asset, &pack);
-    let report = build_osm_pack(&BuildOsmOptions {
-        inputs: vec![WORLD.planet.clone()],
-        addresses: Some(Arc::new(Collection::new(
-            &collection,
-            covering(&["US"]).excluding(&["US-WI".to_owned()]),
-        ))),
-        ..regional_options(pack, pin)
-    })
-    .expect("build the country without Wisconsin");
+    let report = build_world(
+        &directory,
+        &collection,
+        covering(&["US"]).excluding(&["US-WI".to_owned()]),
+    );
     assert_eq!(
         imported(&report),
         [
@@ -551,17 +526,11 @@ fn a_row_outside_the_outline_of_the_region_built_is_left_out_though_its_area_hol
             (2, "us/countrywide", &[[-88.5, 40.5], [-87.3, 40.0]]),
         ],
     );
-    let pack = directory.join("pack");
-    let pin = install_asset(&WORLD.asset, &pack);
-    let report = build_osm_pack(&BuildOsmOptions {
-        inputs: vec![WORLD.planet.clone()],
-        addresses: Some(Arc::new(Collection::new(
-            &collection,
-            covering(&["US-IL"]).within("us/illinois"),
-        ))),
-        ..regional_options(pack, pin)
-    })
-    .expect("build Illinois inside its outline");
+    let report = build_world(
+        &directory,
+        &collection,
+        covering(&["US-IL"]).within("us/illinois"),
+    );
     assert_eq!(
         imported(&report),
         [
@@ -656,58 +625,38 @@ fn a_row_is_judged_by_the_outline_of_its_area_where_the_input_holds_no_data() {
             &[[-149.0, 65.0], [-146.95, 63.05], [-170.0, 10.0]],
         )],
     );
-    let pack = directory.join("pack");
-    let pin = install_asset(&NOTCHED.asset, &pack);
-    let report = build_osm_pack(&BuildOsmOptions {
-        inputs: vec![NOTCHED.extract.clone()],
-        pack,
-        admin_areas: pin,
-        addresses: Some(Arc::new(Collection::new(&collection, covering(&["US-AK"])))),
-        ..BuildOsmOptions::default()
-    })
-    .expect("build an extract far from the notched state");
-    assert_eq!(
-        imported(&report),
-        [(
-            "openaddresses:us/ak/county",
-            1,
-            BTreeMap::from([("outside_area".to_owned(), 2)])
-        )],
-        "the notch lies inside the state's bounding box but outside the state, and the asset holds no area at sea"
-    );
-}
-
-#[test]
-fn a_country_holds_the_rows_of_its_subdivisions_where_the_asset_has_no_country_outline() {
-    let directory = TempDir::new("admin-areas-notched-planet");
-    let collection = directory.join("collection.zip");
-    write_collection(
-        &collection,
-        &[(
-            1,
-            "us/ak/county",
-            &[[-149.0, 65.0], [-146.95, 63.05], [-170.0, 10.0]],
-        )],
-    );
-    let pack = directory.join("pack");
-    let pin = install_asset(&NOTCHED.asset, &pack);
-    let report = build_osm_pack(&BuildOsmOptions {
-        inputs: vec![NOTCHED.extract.clone()],
-        pack,
-        admin_areas: pin,
-        addresses: Some(Arc::new(Collection::new(&collection, Coverage::World))),
-        ..BuildOsmOptions::default()
-    })
-    .expect("build the planet way, where each source keeps its rows inside its country");
-    assert_eq!(
-        imported(&report),
-        [(
-            "openaddresses:us/ak/county",
-            1,
-            BTreeMap::from([("outside_area".to_owned(), 2)])
-        )],
-        "the asset has the state but no outline of its country"
-    );
+    for (name, coverage, message) in [
+        (
+            "state",
+            covering(&["US-AK"]),
+            "the notch lies inside the state's bounding box but outside the state, and the asset holds no area at sea",
+        ),
+        (
+            "world",
+            Coverage::World,
+            "the asset has the state but no outline of its country",
+        ),
+    ] {
+        let pack = directory.join(name);
+        let pin = install_asset(&NOTCHED.asset, &pack);
+        let report = build_osm_pack(&BuildOsmOptions {
+            inputs: vec![NOTCHED.extract.clone()],
+            pack,
+            admin_areas: pin,
+            addresses: Some(Arc::new(Collection::new(&collection, coverage))),
+            ..BuildOsmOptions::default()
+        })
+        .expect("build an extract far from the notched state");
+        assert_eq!(
+            imported(&report),
+            [(
+                "openaddresses:us/ak/county",
+                1,
+                BTreeMap::from([("outside_area".to_owned(), 2)])
+            )],
+            "{message}"
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1123,14 +1072,10 @@ fn declared_extract_bounds_exclude_distant_way_nodes_from_downloads_and_addresse
         ..regional_options(directory.join("pack"), server.pin.clone())
     })
     .expect("build declared extract");
-    let local = read_index(&WORLD.asset)
-        .blocks
-        .into_iter()
-        .filter(|block| {
-            let [west, south, east, north] = block.bounds.array();
-            (west..=east).contains(&-88.0) && (south..=north).contains(&40.0)
-        })
-        .collect::<Vec<_>>();
+    let local = local_blocks(
+        &WORLD.asset,
+        &footprint_from_cells([Footprint::cell(-88.0, 40.0)]),
+    );
     assert_eq!(server.requests(), requests_for(&local));
     assert_eq!(
         report

@@ -45,7 +45,10 @@ use crate::{
         Prominence, Record, RoadClass, SortedWayIds, SourceProvenance, StreetRecord,
     },
     util::{
-        bits::{BitReader, BitWriter, Code, get, get_rice_run, put_rice_run, width as bit_width},
+        bits::{
+            BitReader, BitWriter, Code, get, get_rice_run, low_bits, put_rice_run,
+            width as bit_width,
+        },
         codec::{
             get_bytes, get_front, get_i64, get_opt_string, get_str, get_u8, get_u32, get_u64,
             put_bytes, put_front, put_i64, put_opt_str, put_str, put_u64, read_u64_le, unzigzag,
@@ -237,10 +240,6 @@ impl Header {
 
     pub fn lat(&self) -> f64 {
         dequantize(self.lat_e7)
-    }
-
-    pub fn has_line(&self) -> bool {
-        self.line
     }
 
     fn point(&self) -> Point {
@@ -684,10 +683,6 @@ impl Writer {
     fn with_segment_records(mut self, segment_records: u64) -> Self {
         self.strings.segment_records = segment_records;
         self
-    }
-
-    pub fn resident_strings(&self) -> usize {
-        self.strings.ids.len()
     }
 
     pub fn write(&mut self, record: &Record, context: Option<ContextRef>) -> Result<RowIndex> {
@@ -1187,7 +1182,7 @@ impl Writer {
     fn write_blocks(
         &self,
         pack: &mut container::Writer,
-        ids: crate::extsort::Sorted<(u64, u64)>,
+        mut ids: crate::extsort::Sorted<(u64, u64)>,
     ) -> Result<()> {
         let mut input =
             BufReader::with_capacity(1 << 20, File::open(self.blocks.get_ref().path())?);
@@ -1197,7 +1192,6 @@ impl Writer {
             "records-block-offsets.bin",
         )?);
         let block_count = self.record_count.div_ceil(BLOCK_RECORDS);
-        let mut ids = ids;
         let mut written = 0u64;
         let mut block = 0u64;
         let mut memory = Reservation::empty(&self.budget);
@@ -1656,7 +1650,7 @@ impl Reader {
             }),
             Layer::Postcode => Record::Postcode(PostcodeRecord {
                 postcode: self.string_field(fields)?,
-                country: country_field(&mut fields.bytes)?,
+                country: CountryCode::from_stored(get_u64(&mut fields.bytes)?)?,
                 geometry: Self::geometry(&header, fields)?,
                 source: DerivedSourceProvenance::osm_address_records(header.source_value),
             }),
@@ -1799,7 +1793,7 @@ impl Reader {
                 stated = Address::postcode(&postcode);
                 (
                     crate::record::labels::derived_postcode_id(
-                        country_field(&mut fields.bytes)?,
+                        CountryCode::from_stored(get_u64(&mut fields.bytes)?)?,
                         &postcode,
                     ),
                     postcode.clone(),
@@ -1861,9 +1855,8 @@ impl Reader {
             header, mut fields, ..
         } = self.body(id)?;
         match header.layer {
-            Layer::Poi => Ok(Some(self.poi_fields(&header, &mut fields)?.prominence)),
-            layer if layer.place_layer().is_some() => Ok(Some(place_prominence(&mut fields)?)),
-            _ => Ok(None),
+            Layer::Address | Layer::Interpolation | Layer::Street | Layer::Postcode => Ok(None),
+            _ => Ok(Some(place_prominence(&mut fields)?)),
         }
     }
 
@@ -1872,12 +1865,11 @@ impl Reader {
             header, mut fields, ..
         } = self.body(id)?;
         match header.layer {
-            Layer::Poi => Ok(self.poi_fields(&header, &mut fields)?.wikidata),
-            layer if layer.place_layer().is_some() => {
+            Layer::Address | Layer::Interpolation | Layer::Street | Layer::Postcode => Ok(None),
+            _ => {
                 place_prominence(&mut fields)?;
                 item_field(&mut fields.bytes)
             }
-            _ => Ok(None),
         }
     }
 
@@ -1934,10 +1926,6 @@ impl Reader {
         let fields = &mut fields;
         let (name, alt_names) = match header.layer {
             Layer::Address | Layer::Interpolation | Layer::Postcode => return Ok(Vec::new()),
-            Layer::Poi => {
-                let poi = self.poi_fields(&header, fields)?;
-                (poi.name, poi.alt_names)
-            }
             Layer::Street => {
                 let name = self.string_field(fields)?;
                 (name, self.string_list(fields)?)
@@ -1988,6 +1976,27 @@ impl Reader {
         Ok(value)
     }
 
+    pub(crate) fn sort_blocks<T: Spill + Ord + Send + Sync + 'static>(
+        &self,
+        sorter: &mut ExternalSorter<T>,
+        items_of: impl Fn(u64) -> Result<Vec<T>> + Sync,
+    ) -> Result<()> {
+        const BLOCKS_PER_THREAD: u64 = 64;
+
+        let blocks = self.block_count();
+        let round = rayon::current_num_threads() as u64 * BLOCKS_PER_THREAD;
+        for first in (0..blocks).step_by(round as usize) {
+            let read = (first..(first + round).min(blocks))
+                .into_par_iter()
+                .map(&items_of)
+                .collect::<Result<Vec<_>>>()?;
+            for item in read.into_iter().flatten() {
+                sorter.push(item)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn block_count(&self) -> u64 {
         self.record_count.div_ceil(BLOCK_RECORDS)
     }
@@ -2031,7 +2040,7 @@ impl Reader {
         let ways = bitmap(BLOCK_WAYS)?;
         let relations = bitmap(BLOCK_RELATIONS)?;
         let disputed = bitmap(BLOCK_DISPUTED)?;
-        let mask = low_slots(count);
+        let mask = low_bits(u64::MAX, count as u32);
         if continued & !mask != 0 || continued & 1 != 0 || count == 0 {
             return Err(Error::Decode("record block marks a slot it does not have"));
         }
@@ -2544,36 +2553,6 @@ impl Reader {
 
     fn skip_fields(&self, header: &Header, fields: &mut Fields<'_>) -> Result<()> {
         match header.layer {
-            Layer::Address => {
-                fields.skip_ref()?;
-                let flagged = fields.has_address_details();
-                skip_optional(fields)?;
-                skip_list(fields)?;
-                skip_list(fields)?;
-                if flagged {
-                    let details = get_u8(&mut fields.bytes)?;
-                    if details & DETAIL_BUILDING_NAME != 0 {
-                        fields.skip_ref()?;
-                    }
-                    if details & DETAIL_BLOCK_NUMBER != 0 {
-                        get_u64(&mut fields.bytes)?;
-                    }
-                    if details & DETAIL_ACCESS != 0 {
-                        let count = get_u64(&mut fields.bytes)?;
-                        if count > fields.bytes.len() as u64 {
-                            return Err(Error::Decode("entrances are truncated"));
-                        }
-                        for _ in 0..count {
-                            get_u64(&mut fields.bytes)?;
-                            get_u64(&mut fields.bytes)?;
-                            fields.skip_ref()?;
-                        }
-                    }
-                }
-            }
-            Layer::Poi => {
-                self.poi_fields(header, fields)?;
-            }
             Layer::Interpolation => {
                 self.interpolation_fields(fields)?;
             }
@@ -2584,14 +2563,7 @@ impl Reader {
                 road_class_field(&mut fields.bytes)?;
                 other_ways_field(&mut fields.bytes, header.object()?.1)?;
             }
-            Layer::Postcode => {
-                fields.skip_ref()?;
-                country_field(&mut fields.bytes)?;
-            }
-            _ => {
-                place_prominence(fields)?;
-                item_field(&mut fields.bytes)?;
-            }
+            _ => return Err(Error::Decode("a point record has a line")),
         }
         Ok(())
     }
@@ -2883,7 +2855,7 @@ impl<'a> Block<'a> {
     }
 
     fn plain_body(&self, slot: usize) -> Result<&'a [u8]> {
-        let rank = slot - (self.continued & low_slots(slot)).count_ones() as usize;
+        let rank = slot - self.continuation_index(slot);
         if rank >= self.plain {
             return Err(Error::Decode("record body is out of range"));
         }
@@ -2950,7 +2922,7 @@ impl<'a> Block<'a> {
     }
 
     fn anchor(&self, slot: usize) -> Result<usize> {
-        let plain = !self.continued & low_slots(slot);
+        let plain = low_bits(!self.continued, slot as u32);
         if plain == 0 {
             return Err(Error::Decode(
                 "continued address has no anchor in its block",
@@ -2960,7 +2932,7 @@ impl<'a> Block<'a> {
     }
 
     fn continuation_index(&self, slot: usize) -> usize {
-        (self.continued & low_slots(slot)).count_ones() as usize
+        low_bits(self.continued, slot as u32).count_ones() as usize
     }
 
     fn continuations(&self) -> Result<Continuations<'a>> {
@@ -3113,14 +3085,6 @@ fn plain_point(base: (i32, i32), mut body: &[u8]) -> Result<(i32, i32)> {
     ))
 }
 
-fn low_slots(slot: usize) -> u64 {
-    if slot >= 64 {
-        u64::MAX
-    } else {
-        (1 << slot) - 1
-    }
-}
-
 fn block_number_len(fields: &mut &[u8]) -> Result<Option<std::num::NonZeroU16>> {
     Ok(std::num::NonZeroU16::new(
         u16::try_from(get_u64(fields)?)
@@ -3241,17 +3205,6 @@ fn road_class_field(fields: &mut &[u8]) -> Result<RoadClass> {
     RoadClass::from_byte(get_u8(fields)?).ok_or(Error::Decode("street has an unknown road class"))
 }
 
-fn country_field(fields: &mut &[u8]) -> Result<Option<CountryCode>> {
-    match get_u64(fields)? {
-        0 => Ok(None),
-        code => u16::try_from(code)
-            .ok()
-            .and_then(CountryCode::from_u16)
-            .map(Some)
-            .ok_or(Error::Decode("postcode country is not a country code")),
-    }
-}
-
 fn layer_of(tag: u8) -> Result<Layer> {
     Layer::ALL
         .get(usize::from(tag & TAG_LAYER_MASK))
@@ -3344,7 +3297,7 @@ fn agreed_postcode(postcodes: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{record::PlaceLayer, test_support::TempDir};
+    use crate::{http::test_records, record::PlaceLayer, test_support::TempDir};
 
     fn line(points: &[[f64; 2]]) -> Geometry {
         Geometry::new(GeometryValue::LineString {
@@ -3376,7 +3329,7 @@ mod tests {
                 source: SourceProvenance::osm(ObjectType::Node, 1),
             }),
             Record::Street(StreetRecord {
-                other_ways: vec![5, 1_400_000_000].into(),
+                other_ways: SortedWayIds::new(vec![5, 1_400_000_000]),
                 road_class: RoadClass::Residential,
                 alt_names: vec!["Rue King".into(), "キングストリート".into()],
                 locality: None,
@@ -3441,21 +3394,12 @@ mod tests {
                 gers_aliases: Vec::new(),
                 aliases: Vec::new(),
             }),
-            Record::Poi(PoiRecord {
-                alt_names: Vec::new(),
-                name: "Riverdale Farm".into(),
-                category: "tourism:attraction".into(),
-                address: None,
-                geometry: point_geometry(-79.0, 43.0),
-                location_precision: LocationPrecision::Point,
-                source: SourceProvenance::osm(ObjectType::Node, 7),
-                prominence: Default::default(),
-                wikidata: None,
-                brand: None,
-                details: None,
-                gers_aliases: Vec::new(),
-                aliases: Vec::new(),
-            }),
+            Record::Poi(test_records::poi(
+                7,
+                "Riverdale Farm",
+                "tourism:attraction",
+                [-79.0, 43.0],
+            )),
         ];
         for layer in [
             PlaceLayer::Country,
@@ -3498,9 +3442,17 @@ mod tests {
     }
 
     fn write_store(records: &[Record], contexts: &[Option<ContextRef>]) -> Reader {
+        write_store_within(&Budget::unlimited(), records, contexts)
+    }
+
+    fn write_store_within(
+        budget: &Arc<Budget>,
+        records: &[Record],
+        contexts: &[Option<ContextRef>],
+    ) -> Reader {
         let root = TempDir::new("records");
         let scratch = Scratch::create(root.join("scratch")).expect("scratch");
-        let mut writer = Writer::create(&scratch, &Budget::unlimited()).expect("writer");
+        let mut writer = Writer::create(&scratch, budget).expect("writer");
         for (index, record) in records.iter().enumerate() {
             let id = writer
                 .write(record, contexts.get(index).copied().flatten())
@@ -3520,19 +3472,30 @@ mod tests {
 
     fn detailed_poi(id: i64, details: Option<Box<PoiDetails>>) -> Record {
         Record::Poi(PoiRecord {
-            alt_names: Vec::new(),
-            name: "Queen Bakery".into(),
-            category: "shop:bakery".into(),
-            address: None,
-            geometry: point_geometry(-79.0, 43.0),
-            location_precision: LocationPrecision::Point,
-            source: SourceProvenance::osm(ObjectType::Node, id),
-            prominence: Default::default(),
-            wikidata: None,
-            brand: None,
             details,
-            gers_aliases: Vec::new(),
-            aliases: Vec::new(),
+            ..test_records::poi(id, "Queen Bakery", "shop:bakery", [-79.0, 43.0])
+        })
+    }
+
+    fn quay_street(id: i64, parts: Vec<Vec<[f64; 2]>>) -> Record {
+        Record::Street(StreetRecord {
+            name: "Quay Street".into(),
+            road_class: RoadClass::Residential,
+            alt_names: Vec::new(),
+            locality: Some("東京".into()),
+            representative_point: parts[0][0],
+            geometry: line_geometry(
+                parts
+                    .into_iter()
+                    .map(|part| {
+                        part.into_iter()
+                            .map(|[lon, lat]| vec![lon, lat].into())
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            source: SourceProvenance::osm(ObjectType::Way, id),
+            other_ways: Default::default(),
         })
     }
 
@@ -3540,27 +3503,6 @@ mod tests {
     fn a_poi_and_a_street_answer_with_the_box_around_them() {
         let text = |value: &str| Some(value.to_string());
         let hall = Extent::from_sides([-790_002_000, 429_999_000, -789_998_500, 430_001_250]);
-        let street = |id: i64, parts: Vec<Vec<[f64; 2]>>| {
-            Record::Street(StreetRecord {
-                name: "Quay Street".into(),
-                road_class: RoadClass::Residential,
-                alt_names: Vec::new(),
-                locality: None,
-                representative_point: parts[0][0],
-                geometry: line_geometry(
-                    parts
-                        .into_iter()
-                        .map(|part| {
-                            part.into_iter()
-                                .map(|[lon, lat]| vec![lon, lat].into())
-                                .collect()
-                        })
-                        .collect(),
-                ),
-                source: SourceProvenance::osm(ObjectType::Way, id),
-                other_ways: Default::default(),
-            })
-        };
         let records = [
             detailed_poi(
                 0,
@@ -3583,11 +3525,11 @@ mod tests {
             ),
             detailed_poi(2, PoiDetails::stated(None, text("24/7"))),
             detailed_poi(3, None),
-            street(
+            quay_street(
                 4,
                 vec![vec![[-79.2, 43.1], [-79.19, 43.12], [-79.21, 43.11]]],
             ),
-            street(
+            quay_street(
                 5,
                 vec![
                     vec![[179.9, -16.5], [180.0, -16.4]],
@@ -3622,26 +3564,13 @@ mod tests {
     }
 
     fn toronto_house(id: i64, number: &str, street: &str) -> AddressRecord {
+        let address = AddressComponents {
+            locality: Some("Toronto".into()),
+            ..test_records::address(number, street)
+        };
         AddressRecord {
-            building: None,
-            access: Vec::new(),
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address: AddressComponents {
-                block_number_len: None,
-                areas: Vec::new(),
-                number: number.into(),
-                street: Some(street.into()),
-                place: None,
-                unit: None,
-                locality: Some("Toronto".into()),
-                region: None,
-                postcode: None,
-                country: None,
-            },
-            geometry: point_geometry(-79.0 + id as f64 * 1e-4, 43.0),
-            location_precision: LocationPrecision::Point,
             source: SourceProvenance::osm(ObjectType::Way, id),
+            ..test_records::house(id, [-79.0 + id as f64 * 1e-4, 43.0], address)
         }
     }
 
@@ -3997,8 +3926,9 @@ mod tests {
                 address.address.number = (index % 7).to_string();
             }
             writer.write(&record, None).expect("write");
-            most_resident = most_resident.max(writer.resident_strings());
-            assert!(budget.used() >= writer.resident_strings() * DICTIONARY_ENTRY_OVERHEAD);
+            let resident = writer.strings.ids.len();
+            most_resident = most_resident.max(resident);
+            assert!(budget.used() >= resident * DICTIONARY_ENTRY_OVERHEAD);
             records.push(record);
         }
         assert!(
@@ -4197,16 +4127,6 @@ mod tests {
         );
     }
 
-    fn store_with_budget(records: &[Record], budget: &Arc<Budget>) -> Reader {
-        let root = TempDir::new("records-budget");
-        let scratch = Scratch::create(root.join("scratch")).expect("scratch");
-        let mut writer = Writer::create(&scratch, budget).expect("writer");
-        for record in records {
-            writer.write(record, None).expect("write");
-        }
-        finished(&root, writer)
-    }
-
     fn postcode(code: &str, count: u64) -> Record {
         Record::Postcode(PostcodeRecord {
             postcode: code.into(),
@@ -4296,27 +4216,6 @@ mod tests {
 
     #[test]
     fn lines_of_one_and_many_parts_read_back() {
-        let street = |id: i64, parts: Vec<Vec<[f64; 2]>>| {
-            Record::Street(StreetRecord {
-                name: String::new(),
-                road_class: RoadClass::Residential,
-                alt_names: Vec::new(),
-                locality: Some("東京".into()),
-                representative_point: parts[0][0],
-                geometry: line_geometry(
-                    parts
-                        .into_iter()
-                        .map(|part| {
-                            part.into_iter()
-                                .map(|[lon, lat]| vec![lon, lat].into())
-                                .collect()
-                        })
-                        .collect(),
-                ),
-                source: SourceProvenance::osm(ObjectType::Way, id),
-                other_ways: Default::default(),
-            })
-        };
         let long: Vec<[f64; 2]> = (0..500)
             .map(|index| {
                 [
@@ -4326,12 +4225,12 @@ mod tests {
             })
             .collect();
         let records = vec![
-            street(1, vec![vec![[0.0, 0.0], [0.0, 0.0]]]),
-            street(
+            quay_street(1, vec![vec![[0.0, 0.0], [0.0, 0.0]]]),
+            quay_street(
                 2,
                 vec![long.clone(), vec![[180.0, 90.0], [-180.0, -90.0]], long],
             ),
-            street(3, vec![vec![[-180.0, 0.0], [180.0, 0.0], [-180.0, 0.0]]]),
+            quay_street(3, vec![vec![[-180.0, 0.0], [180.0, 0.0], [-180.0, 0.0]]]),
         ];
         let reader = write_store(&records, &[]);
         for (id, record) in records.iter().enumerate() {
@@ -4351,7 +4250,7 @@ mod tests {
                 )
             })
             .collect();
-        let reader = store_with_budget(&records, &budget);
+        let reader = write_store_within(&budget, &records, &[]);
         for id in [0, 1, 63, 64, 9_999, 19_999] {
             assert_eq!(&reader.record(id).expect("record"), &records[id as usize]);
         }
@@ -4359,14 +4258,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_block_is_an_error_not_a_panic() {
-        let records = sample_records();
-        let root = TempDir::new("records-corrupt");
-        let scratch = Scratch::create(root.join("scratch")).expect("scratch");
-        let mut writer = Writer::create(&scratch, &Budget::unlimited()).expect("writer");
-        for record in &records {
-            writer.write(record, None).expect("write");
-        }
-        let reader = finished(&root, writer);
+        let reader = write_store(&sample_records(), &[]);
         let blocks = reader.blocks.as_slice().to_vec();
         for at in 0..blocks.len() {
             for flip in [0x01, 0x80, 0xff] {

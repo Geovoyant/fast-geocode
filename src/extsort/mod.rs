@@ -29,7 +29,7 @@ use block::{
     BLOCK_BYTES, Block, Cursor, Failure, Frame, MIN_BLOCK_BYTES, Prefetch, Run, RunWriter, Stream,
 };
 pub use merge::Merge;
-pub(crate) use scratch::{CheckpointDirectory, file_name, flushed};
+pub(crate) use scratch::{CheckpointDirectory, file_name, flushed, mapped, nanos, tree_bytes};
 pub use scratch::{
     IoTimes, Ledger, MANIFEST_FILE, Owner, Scratch, ScratchFile, Shortfall, Traffic,
 };
@@ -64,13 +64,6 @@ pub struct SortStats {
     pub runs: u64,
 }
 
-impl SortStats {
-    pub fn merge(&mut self, other: Self) {
-        self.items += other.items;
-        self.runs += other.runs;
-    }
-}
-
 fn buffer_bytes(share: usize) -> usize {
     (share / 8 * 3).max(1)
 }
@@ -93,10 +86,6 @@ impl SorterState {
         scratch: &'a Scratch,
     ) -> impl Iterator<Item = std::path::PathBuf> + 'a {
         self.runs.iter().flat_map(|run| run.files(scratch))
-    }
-
-    pub fn bytes(&self) -> u64 {
-        self.runs.iter().map(|run| run.bytes).sum()
     }
 }
 
@@ -887,10 +876,6 @@ impl<T: Spill> IndexedSpool<T> {
         Ok(())
     }
 
-    pub fn bytes(&self) -> u64 {
-        self.bytes
-    }
-
     pub fn finish(self) -> Result<IndexedSpoolFile<T>> {
         let file = flushed(self.file)?;
         IndexedSpoolFile::map(file, self.offsets, None)
@@ -1123,44 +1108,25 @@ fn indexed_item_len(input: &mut &[u8]) -> Result<usize> {
     usize::try_from(get_u64(input)?).map_err(|_| Error::Decode("scratch item too large"))
 }
 
-macro_rules! spill_tuple_of_unsigned {
-    ($first:ident: $first_ty:ty, $($name:ident: $ty:ty),+) => {
-        impl Spill for ($first_ty, $($ty,)+) {
-            fn encode(&self, out: &mut Vec<u8>) {
-                let ($first, $($name,)+) = *self;
-                put_u64(out, u64::from($first));
-                $(put_u64(out, u64::from($name));)+
-            }
+impl Spill for (u64, u64) {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_u64(out, self.0);
+        put_u64(out, self.1);
+    }
 
-            fn decode(input: &mut &[u8]) -> Result<Self> {
-                Ok((
-                    <$first_ty>::try_from(get_u64(input)?)
-                        .map_err(|_| Error::Decode("scratch value out of range"))?,
-                    $(<$ty>::try_from(get_u64(input)?)
-                        .map_err(|_| Error::Decode("scratch value out of range"))?,)+
-                ))
-            }
+    fn decode(input: &mut &[u8]) -> Result<Self> {
+        Ok((get_u64(input)?, get_u64(input)?))
+    }
 
-            fn encode_after(&self, delta: &mut Delta, out: &mut Vec<u8>) {
-                let ($first, $($name,)+) = *self;
-                put_delta(out, delta, u64::from($first) as i64);
-                $(put_u64(out, u64::from($name));)+
-            }
+    fn encode_after(&self, delta: &mut Delta, out: &mut Vec<u8>) {
+        put_delta(out, delta, self.0 as i64);
+        put_u64(out, self.1);
+    }
 
-            fn decode_after(delta: &mut Delta, input: &mut &[u8]) -> Result<Self> {
-                Ok((
-                    <$first_ty>::try_from(get_delta(input, delta)? as u64)
-                        .map_err(|_| Error::Decode("scratch value out of range"))?,
-                    $(<$ty>::try_from(get_u64(input)?)
-                        .map_err(|_| Error::Decode("scratch value out of range"))?,)+
-                ))
-            }
-        }
-    };
+    fn decode_after(delta: &mut Delta, input: &mut &[u8]) -> Result<Self> {
+        Ok((get_delta(input, delta)? as u64, get_u64(input)?))
+    }
 }
-
-spill_tuple_of_unsigned!(a: u64, b: u64);
-spill_tuple_of_unsigned!(a: u64, b: u8, c: u64);
 
 #[cfg(test)]
 mod tests {
@@ -1169,7 +1135,10 @@ mod tests {
     use super::*;
     use crate::{
         test_support::TempDir,
-        util::codec::{get_string, put_str},
+        util::{
+            codec::{get_string, put_str},
+            random::SplitMix64,
+        },
     };
 
     fn scratch(name: &str) -> (TempDir, Arc<Scratch>) {
@@ -1179,14 +1148,9 @@ mod tests {
     }
 
     fn pseudo_random(count: u64) -> Vec<(u64, u64)> {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = SplitMix64(1);
         (0..count)
-            .map(|index| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state % 1_000, index)
-            })
+            .map(|index| (random.below(1_000) as u64, index))
             .collect()
     }
 
@@ -1908,7 +1872,9 @@ mod tests {
         let state = sorter.checkpoint().expect("checkpoint");
         let files = state.files(&scratch).collect::<Vec<_>>();
         assert!(!files.is_empty());
-        scratch.commit(&files, b"{}").expect("commit");
+        scratch
+            .commit_with_directory(&files, None, b"{}")
+            .expect("commit");
         for item in &input[3_000..] {
             sorter.push(*item).expect("push");
         }
@@ -1935,7 +1901,9 @@ mod tests {
             scratch.retained_bytes() > 0,
             "read runs wait for a checkpoint"
         );
-        scratch.commit(&[], b"{}").expect("commit");
+        scratch
+            .commit_with_directory(&[], None, b"{}")
+            .expect("commit");
         assert_eq!(scratch.retained_bytes(), 0);
         assert!(files.iter().all(|file| !file.exists()));
         scratch.complete();
@@ -1954,10 +1922,15 @@ mod tests {
         }
         let state = sorter.checkpoint().expect("checkpoint");
         let files = state.files(&scratch).collect::<Vec<_>>();
-        scratch.commit(&files, b"{}").expect("commit");
+        scratch
+            .commit_with_directory(&files, None, b"{}")
+            .expect("commit");
         assert_eq!(sorted(sorter.finish().expect("finish")).len(), 20_000);
         let retained = scratch.retained_bytes();
-        assert_eq!(retained, state.bytes());
+        assert_eq!(
+            retained,
+            state.runs.iter().map(|run| run.bytes).sum::<u64>()
+        );
         assert_eq!(scratch.peak_retained_bytes(), retained);
         scratch.set_budget(Some(retained + scratch.live_bytes()));
         let owner = scratch.owner("pack-records");

@@ -239,12 +239,58 @@ impl TextSearcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pack::fixture::PackFixture;
     use crate::record::{ObjectType, PlaceLayer};
     use crate::search::test_corpus::*;
     use crate::test_support::TempDir;
     use std::sync::LazyLock;
 
     const IZUMI: [f64; 2] = [130.3527, 32.0888];
+
+    fn izumi_house(
+        writer: &mut PackFixture,
+        japan: RowIndex,
+        [region, town, house]: [i64; 3],
+        street: &str,
+    ) {
+        let kagoshima = boundary(
+            writer,
+            PlaceLayer::Region,
+            "鹿児島県",
+            region,
+            [130.55, 31.56],
+            chain(&[(PlaceLayer::Country, japan)]),
+        );
+        let izumi = boundary(
+            writer,
+            PlaceLayer::Locality,
+            "出水市",
+            town,
+            IZUMI,
+            chain(&[
+                (PlaceLayer::Country, japan),
+                (PlaceLayer::Region, kagoshima),
+            ]),
+        );
+        let mut record = address_record(
+            &format!("osm:node:{house}"),
+            "13-16",
+            street,
+            Some("出水市"),
+            None,
+        );
+        record.address.region = Some("鹿児島県".to_owned());
+        write_located(
+            writer,
+            record,
+            IZUMI,
+            chain(&[
+                (PlaceLayer::Country, japan),
+                (PlaceLayer::Region, kagoshima),
+                (PlaceLayer::Locality, izumi),
+            ]),
+        );
+    }
 
     static PREFECTURES: LazyLock<TempDir> = LazyLock::new(|| {
         corpus("search-japanese-prefectures", |writer| {
@@ -255,14 +301,6 @@ mod tests {
                     ("KR", "한국", 19802, [127.0, 37.5]),
                 ],
             );
-            let kagoshima = boundary(
-                writer,
-                PlaceLayer::Region,
-                "鹿児島県",
-                19810,
-                [130.55, 31.56],
-                chain(&[(PlaceLayer::Country, japan)]),
-            );
             let saitama = boundary(
                 writer,
                 PlaceLayer::Region,
@@ -270,17 +308,6 @@ mod tests {
                 19811,
                 [139.64, 35.86],
                 chain(&[(PlaceLayer::Country, japan)]),
-            );
-            let izumi = boundary(
-                writer,
-                PlaceLayer::Locality,
-                "出水市",
-                19812,
-                IZUMI,
-                chain(&[
-                    (PlaceLayer::Country, japan),
-                    (PlaceLayer::Region, kagoshima),
-                ]),
             );
             let kawagoe = boundary(
                 writer,
@@ -290,19 +317,7 @@ mod tests {
                 [139.48, 35.92],
                 chain(&[(PlaceLayer::Country, japan), (PlaceLayer::Region, saitama)]),
             );
-            let mut house =
-                address_record("osm:node:19803", "13-16", "昭和町", Some("出水市"), None);
-            house.address.region = Some("鹿児島県".to_owned());
-            write_located(
-                writer,
-                house,
-                IZUMI,
-                chain(&[
-                    (PlaceLayer::Country, japan),
-                    (PlaceLayer::Region, kagoshima),
-                    (PlaceLayer::Locality, izumi),
-                ]),
-            );
+            izumi_house(writer, japan, [19810, 19812, 19803], "昭和町");
             let mut other = address_record("osm:node:19804", "2-5", "昭和町", Some("川越市"), None);
             other.address.region = Some("埼玉県".to_owned());
             write_located(
@@ -361,43 +376,7 @@ mod tests {
                     ("BR", "Brasil", 19822, [-47.9, -15.8]),
                 ],
             );
-            let kagoshima = boundary(
-                writer,
-                PlaceLayer::Region,
-                "鹿児島県",
-                19823,
-                [130.55, 31.56],
-                chain(&[(PlaceLayer::Country, japan)]),
-            );
-            let izumi = boundary(
-                writer,
-                PlaceLayer::Locality,
-                "出水市",
-                19824,
-                IZUMI,
-                chain(&[
-                    (PlaceLayer::Country, japan),
-                    (PlaceLayer::Region, kagoshima),
-                ]),
-            );
-            let mut house = address_record(
-                "osm:node:19825",
-                "13-16",
-                "昭和町５丁目",
-                Some("出水市"),
-                None,
-            );
-            house.address.region = Some("鹿児島県".to_owned());
-            write_located(
-                writer,
-                house,
-                IZUMI,
-                chain(&[
-                    (PlaceLayer::Country, japan),
-                    (PlaceLayer::Region, kagoshima),
-                    (PlaceLayer::Locality, izumi),
-                ]),
-            );
+            izumi_house(writer, japan, [19823, 19824, 19825], "昭和町５丁目");
             for at in 0..64 {
                 let house = address_record(
                     &format!("osm:node:{}", 19_900 + at),

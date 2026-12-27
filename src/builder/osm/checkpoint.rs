@@ -127,15 +127,12 @@ pub(super) struct State {
     pub geometry: Vec<RunState>,
     pub input: Option<InputState>,
     pub boundaries: Option<RunState>,
-    #[serde(default)]
     pub atom_blocks: Option<AtomFiles>,
     pub imports: Option<Vec<AddressFile>>,
     pub contexts: Option<ContextState>,
     pub postcodes: Option<RunState>,
-    #[serde(default)]
     pub town_votes: Vec<RunState>,
     pub sample: Option<(String, u64)>,
-    #[serde(default)]
     pub atom_section: Option<u64>,
     pub sealing: Option<SealingState>,
     pub sealed: Option<SealedState>,
@@ -168,7 +165,7 @@ pub(super) struct InputState {
     pub kept_blobs: RunState,
     pub node_set: Option<RunState>,
     pub tag_ids: Option<RunState>,
-    pub members: Option<RunState>,
+    pub members: RunState,
     pub locations: Option<LocationsState>,
 }
 
@@ -177,7 +174,6 @@ pub(super) struct KeptWays {
     pub addresses: u64,
     pub streets: u64,
     pub records: u64,
-    pub all: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,25 +496,5 @@ mod tests {
             name: "M5V 1A1".into(),
             point: [-79.4, 43.6],
         }]);
-    }
-
-    #[test]
-    fn steps_run_every_pass_input_by_input_and_end_sealed() {
-        let input = |index, pass| Step::Input { index, pass };
-        let steps = Step::all(2);
-        assert_eq!(
-            steps[..8],
-            [
-                input(0, Pass::Scan),
-                input(0, Pass::PoiMembers),
-                input(0, Pass::Nodes),
-                input(0, Pass::Ways),
-                input(1, Pass::Scan),
-                input(1, Pass::PoiMembers),
-                input(1, Pass::Nodes),
-                input(1, Pass::Ways),
-            ]
-        );
-        assert_eq!(steps.last(), Some(&Step::Sealed));
     }
 }

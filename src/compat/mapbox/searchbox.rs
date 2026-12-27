@@ -11,10 +11,9 @@ use super::{
 use crate::{
     api::{Common, ForwardCollection, ReverseCollection},
     categories,
-    compat::{Args, VendorError, decode_id, native},
+    compat::{Args, VendorError, decode_id, first_language, native},
     http::server::AppState,
     pack::Reader,
-    record::Contact,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -74,10 +73,7 @@ struct Metadata {
 
 impl Metadata {
     fn of(common: &Common) -> Self {
-        let contact = common
-            .contact
-            .as_ref()
-            .map_or_else(Contact::default, Clone::clone);
+        let contact = common.contact.clone().unwrap_or_default();
         Self {
             phone: contact.phone,
             website: contact.website,
@@ -123,7 +119,7 @@ fn described(found: Found, pack: &Reader) -> (Described, Placed, Poi) {
             address: translated.address,
             full_address: translated.full_address,
             place_formatted: translated.place_formatted,
-            context: context.map(|area| {
+            context: context.map_named(|_, area| {
                 let (id, fields) = area.split();
                 Layer { id, fields }
             }),
@@ -238,12 +234,7 @@ impl Collection {
 pub(super) fn language(params: &Params) -> &str {
     params
         .get("language")
-        .and_then(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .find(|code| !code.is_empty())
-        })
+        .and_then(first_language)
         .unwrap_or("en")
 }
 

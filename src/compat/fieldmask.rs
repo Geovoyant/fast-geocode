@@ -5,18 +5,12 @@ use serde_json::Value;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FieldMask {
     All,
-    Paths(Node),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Node {
-    All,
-    Fields(BTreeMap<String, Node>),
+    Fields(BTreeMap<String, FieldMask>),
 }
 
 impl FieldMask {
     pub(crate) fn parse(mask: &str) -> Option<Self> {
-        let mut root = Node::Fields(BTreeMap::new());
+        let mut root = Self::Fields(BTreeMap::new());
         let mut any = false;
         for path in mask
             .split(',')
@@ -37,28 +31,27 @@ impl FieldMask {
             }
             let mut node = &mut root;
             for part in parts {
-                let Node::Fields(fields) = node else {
+                let Self::Fields(fields) = node else {
                     break;
                 };
                 node = fields
                     .entry(camel_case(part))
-                    .or_insert_with(|| Node::Fields(BTreeMap::new()));
+                    .or_insert_with(|| Self::Fields(BTreeMap::new()));
             }
-            *node = Node::All;
+            *node = Self::All;
         }
         match root {
-            Node::Fields(fields) if fields.is_empty() => any.then_some(Self::Paths(Node::All)),
-            _ => Some(Self::Paths(root)),
+            Self::Fields(fields) if fields.is_empty() => any.then_some(Self::All),
+            root => Some(root),
         }
     }
 
     pub(crate) fn asks(mask: Option<&Self>, path: &[&str]) -> bool {
-        let Some(Self::Paths(node)) = mask else {
+        let Some(mut node) = mask else {
             return true;
         };
-        let mut node = node;
         for part in path {
-            let Node::Fields(fields) = node else {
+            let Self::Fields(fields) = node else {
                 return true;
             };
             let Some(child) = fields.get(*part) else {
@@ -70,14 +63,6 @@ impl FieldMask {
     }
 
     pub(crate) fn apply(&self, value: &mut Value) {
-        if let Self::Paths(node) = self {
-            node.apply(value);
-        }
-    }
-}
-
-impl Node {
-    fn apply(&self, value: &mut Value) {
         let Self::Fields(fields) = self else {
             return;
         };

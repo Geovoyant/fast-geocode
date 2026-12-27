@@ -298,9 +298,6 @@ impl Estimator<'_> {
         higher: &[Neighbour],
         setback_m: f64,
     ) -> Result<Option<TextSearchHit>> {
-        if lower.is_empty() {
-            return Ok(None);
-        }
         let parity = |neighbour: &Neighbour| neighbour.number % 2 == number % 2;
         let mut pairs = lower
             .iter()
@@ -364,7 +361,7 @@ impl Estimator<'_> {
         let mut lower = Vec::new();
         let mut higher = Vec::new();
         for doc in docs {
-            let columns = segment_columns(self.columns, searcher, doc.segment_ord)?;
+            let columns = segment_columns(self.columns, searcher.segment_reader(doc.segment_ord))?;
             let postcode_agreement = columns.postcode_agreement(doc.doc_id, &ranking.postcode)?;
             let mut consider = |record_id: RowIndex, stated: &str| {
                 if !inside(record_id) {

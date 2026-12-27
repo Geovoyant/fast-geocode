@@ -62,7 +62,7 @@ impl TextSearcher {
                     .as_ref()
                     .is_some_and(|town| !town.ids.is_empty())
             {
-                areas.sort_by_key(|(area, _)| area.subject_part.0 != Some(Label::Locality));
+                areas.sort_by_key(|(area, _)| area.subject_part.label != Some(Label::Locality));
             }
             let spellings = self
                 .queries()

@@ -58,13 +58,12 @@ const LIBPOSTAL_UNIT_TYPES: &str = include_str!("data/unit_types.txt");
 const LIBPOSTAL_PO_BOXES: &str = include_str!("data/po_boxes.txt");
 const LIBPOSTAL_LEVEL_TYPES: &str = include_str!("data/level_types.txt");
 const LIBPOSTAL_BUILDING_TYPES: &str = include_str!("data/building_types.txt");
-const LIBPOSTAL_STREET_TYPES: &str = include_str!("data/street_types.txt");
-const LIBPOSTAL_DIRECTIONALS: &str = include_str!("data/directionals.txt");
+pub(super) const LIBPOSTAL_STREET_TYPES: &str = include_str!("data/street_types.txt");
+pub(super) const LIBPOSTAL_DIRECTIONALS: &str = include_str!("data/directionals.txt");
 const LIBPOSTAL_STAIRCASES: &str = include_str!("data/staircases.txt");
 const LIBPOSTAL_ENTRANCES: &str = include_str!("data/entrances.txt");
 const LIBPOSTAL_NEAR: &str = include_str!("data/near.txt");
 const LIBPOSTAL_CATEGORIES: &str = include_str!("data/categories.txt");
-const VOCABULARY_OVERRIDES: &str = include_str!("data/vocabulary_overrides.txt");
 const LIBPOSTAL_QUALIFIERS: &str = include_str!("data/qualifiers.txt");
 const ADMIN_TYPES: &str = include_str!("data/admin_types.txt");
 const LIBPOSTAL_ADMIN_AFFIXES: &str = include_str!("data/admin_affixes.txt");
@@ -332,7 +331,7 @@ impl Dictionaries {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_areas(mut self, areas: &[(&str, &[u32])], nesting: &[(u32, u32)]) -> Self {
+    pub(crate) fn with_areas(mut self, areas: &[(&str, &[u32])]) -> Self {
         let lists = areas
             .iter()
             .map(|(key, ids)| (key.to_string(), ids.to_vec()))
@@ -340,16 +339,6 @@ impl Dictionaries {
         let (map, ids) = area_sections(lists);
         self.areas = Map::new(Bytes::new(map)).expect("valid FST");
         self.area_ids = Bytes::new(ids);
-        self.nesting = Nesting::new(Bytes::new(
-            nesting_section(
-                nesting
-                    .iter()
-                    .map(|&(left, right)| nesting_pair(left, right))
-                    .collect(),
-            )
-            .expect("nesting section"),
-        ))
-        .expect("valid nesting");
         self
     }
 
@@ -443,14 +432,6 @@ impl Dictionaries {
         lists
     }
 
-    pub fn is_direction(&self, key: &str) -> bool {
-        self.contains(Field::Directional, key)
-    }
-
-    pub fn is_street_type(&self, key: &str) -> bool {
-        self.contains(Field::StreetType, key)
-    }
-
     pub fn region_groups(&self, region: u32) -> Vec<u32> {
         let pair_at = |index: usize| {
             u64::from_le_bytes(
@@ -474,15 +455,6 @@ impl Dictionaries {
             .take_while(|pair| (pair >> 32) as u32 == region)
             .map(|pair| pair as u32)
             .collect()
-    }
-
-    #[cfg(test)]
-    pub fn nest(&self, left: &[u32], right: &[u32]) -> bool {
-        left.iter().any(|left| {
-            right
-                .iter()
-                .any(|right| left != right && self.nesting.contains(nesting_pair(*left, *right)))
-        })
     }
 
     pub fn country_weight(&self, country: CountryCode) -> f32 {
@@ -916,12 +888,7 @@ impl Builder {
         let regions = tuple
             .into_iter()
             .flat_map(AdminContextTuple::entries)
-            .filter(|entry| {
-                entry
-                    .tiers
-                    .iter()
-                    .any(|tier| matches!(tier, PlaceLayer::Region | PlaceLayer::SubRegion))
-            })
+            .filter(|entry| entry.tiers.holds_region())
             .map(|entry| entry.record_id)
             .collect::<Vec<_>>();
         for (field, name, level) in names.names {
@@ -949,7 +916,7 @@ impl Builder {
         let tiers = tuple.entries().iter().flat_map(|entry| {
             entry.tiers.iter().map(move |tier| {
                 let (field, level) = field_and_level(tier);
-                (field, level, Some(entry.record_id))
+                (field, level, entry.record_id)
             })
         });
         for (field, level, area) in tuple
@@ -957,23 +924,21 @@ impl Builder {
             .and_then(|region| self.region_groups.get(&region))
             .into_iter()
             .flatten()
-            .map(|group| (Field::Region, level::REGION, Some(*group)))
+            .map(|group| (Field::Region, level::REGION, *group))
             .chain(tiers)
         {
-            if let Some(area) = area {
-                self.areas
-                    .entry(area)
-                    .or_insert_with(|| Area {
-                        field,
-                        level,
-                        stats: NameStats {
-                            levels: level,
-                            ..NameStats::default()
-                        },
-                    })
-                    .stats
-                    .add(1, country);
-            }
+            self.areas
+                .entry(area)
+                .or_insert_with(|| Area {
+                    field,
+                    level,
+                    stats: NameStats {
+                        levels: level,
+                        ..NameStats::default()
+                    },
+                })
+                .stats
+                .add(1, country);
         }
         Ok(())
     }
@@ -1103,7 +1068,7 @@ impl Builder {
         }
         fields[Field::Unit.index()] = with_glued_forms(units);
         let mut words = VOCABULARY
-            .pre_override_list_word_counts
+            .list_word_counts
             .iter()
             .map(|(word, count)| (word.clone(), Entry::counted(*count)))
             .collect::<BTreeMap<_, _>>();
@@ -1118,9 +1083,6 @@ impl Builder {
             }
         }
         fields[Field::Word.index()] = words;
-        for (field, phrase) in &VOCABULARY.overrides {
-            fields[field.index()].remove(phrase);
-        }
         for field in Field::ALL {
             if streamed.write(field, &fields[field.index()], pack)? {
                 continue;
@@ -1244,12 +1206,6 @@ enum Attach {
 fn admin_types() -> &'static FxHashMap<String, Vec<(usize, Attach)>> {
     static TYPES: OnceLock<FxHashMap<String, Vec<(usize, Attach)>>> = OnceLock::new();
     TYPES.get_or_init(|| {
-        let phrases = |list: &'static str| {
-            list.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                .flat_map(|line| line.split('|'))
-        };
         let mut types = Vec::new();
         for phrase in phrases(LIBPOSTAL_QUALIFIERS) {
             let attached = phrase
@@ -1409,28 +1365,6 @@ fn unit_designators(value: &str) -> Vec<String> {
     words
 }
 
-fn vocabulary_overrides() -> Vec<(Field, String)> {
-    VOCABULARY_OVERRIDES
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|line| {
-            let (field, phrase) = line.split_once('\t')?;
-            let field = match field {
-                "unit" => Field::Unit,
-                "po_box" => Field::PoBox,
-                "level" => Field::Level,
-                "building" => Field::Building,
-                "street_type" => Field::StreetType,
-                "directional" => Field::Directional,
-                "near" => Field::Near,
-                "category" => Field::Category,
-                _ => return None,
-            };
-            Some((field, dictionary_key(phrase)?))
-        })
-        .collect()
-}
-
 fn with_glued_forms(mut entries: BTreeMap<String, Entry>) -> BTreeMap<String, Entry> {
     let glued = entries
         .iter()
@@ -1456,8 +1390,7 @@ struct Vocabulary {
     units: BTreeMap<String, Entry>,
     street_types: BTreeMap<String, Entry>,
     list_fields: Vec<(Field, Vec<u8>)>,
-    pre_override_list_word_counts: BTreeMap<String, u64>,
-    overrides: Vec<(Field, String)>,
+    list_word_counts: BTreeMap<String, u64>,
 }
 
 static VOCABULARY: LazyLock<Vocabulary> = LazyLock::new(|| {
@@ -1471,25 +1404,17 @@ static VOCABULARY: LazyLock<Vocabulary> = LazyLock::new(|| {
     }
     let mut street_types = vocabulary(STREET_TYPE_WORDS);
     street_types.extend(vocabulary(LIBPOSTAL_STREET_TYPES));
-    let overrides = vocabulary_overrides();
-    let mut pre_override_list_word_counts = BTreeMap::<String, u64>::new();
+    let mut list_word_counts = BTreeMap::<String, u64>::new();
     let list_fields = LIST_FIELDS
         .into_iter()
         .map(|(field, list)| {
-            let mut entries = match field {
+            let entries = match field {
                 Field::PoBox | Field::Level => with_glued_forms(vocabulary(list)),
                 _ => vocabulary(list),
             };
             for name in entries.keys() {
                 for word in name.split_whitespace() {
-                    *pre_override_list_word_counts
-                        .entry(word.to_string())
-                        .or_default() += 1;
-                }
-            }
-            for (overridden, phrase) in &overrides {
-                if *overridden == field {
-                    entries.remove(phrase);
+                    *list_word_counts.entry(word.to_string()).or_default() += 1;
                 }
             }
             (field, build_fst(&entries).expect("in-memory FST"))
@@ -1499,16 +1424,19 @@ static VOCABULARY: LazyLock<Vocabulary> = LazyLock::new(|| {
         units,
         street_types,
         list_fields,
-        pre_override_list_word_counts,
-        overrides,
+        list_word_counts,
     }
 });
 
-pub(super) fn vocabulary(list: &str) -> BTreeMap<String, Entry> {
+fn phrases(list: &str) -> impl Iterator<Item = &str> {
     list.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .flat_map(|line| line.split('|'))
+}
+
+pub(super) fn vocabulary(list: &str) -> BTreeMap<String, Entry> {
+    phrases(list)
         .filter_map(dictionary_key)
         .map(|word| (word, Entry::counted(1)))
         .collect()
@@ -1531,20 +1459,22 @@ fn field_and_level(tier: PlaceLayer) -> (Field, u8) {
 mod tests {
     use std::sync::LazyLock;
 
+    use super::super::tests::entry;
     use super::*;
+    use crate::http::test_records::{address, house, place, poi};
     use crate::test_support::TempDir;
 
     #[test]
     fn type_words_are_dropped_only_on_the_side_they_are_written() {
-        let aliases = |key: &str| admin_aliases(key);
         assert!(
-            aliases("bundesland nordrhein westfalen").contains(&"nordrhein westfalen".to_string())
+            admin_aliases("bundesland nordrhein westfalen")
+                .contains(&"nordrhein westfalen".to_string())
         );
-        assert!(aliases("landkreis barnim").contains(&"barnim".to_string()));
-        assert!(aliases("nagoya shi").contains(&"nagoya".to_string()));
-        assert!(aliases("nagoyashi").contains(&"nagoya".to_string()));
-        assert!(!aliases("chome taitoku").contains(&"taitoku".to_string()));
-        assert!(!aliases("shi nagoya").contains(&"nagoya".to_string()));
+        assert!(admin_aliases("landkreis barnim").contains(&"barnim".to_string()));
+        assert!(admin_aliases("nagoya shi").contains(&"nagoya".to_string()));
+        assert!(admin_aliases("nagoyashi").contains(&"nagoya".to_string()));
+        assert!(!admin_aliases("chome taitoku").contains(&"taitoku".to_string()));
+        assert!(!admin_aliases("shi nagoya").contains(&"nagoya".to_string()));
     }
 
     #[test]
@@ -1564,25 +1494,13 @@ mod tests {
             .collect()
     }
 
-    fn entry(count: u64, country: Option<&str>) -> Entry {
-        Entry {
-            count,
-            country: country.and_then(CountryCode::parse),
-            levels: 0,
-        }
-    }
-
     #[test]
     fn entries_round_trip_count_and_country() {
-        for value in [
-            entry(0, None),
-            entry(7, Some("CA")),
-            entry(COUNT_MASK, Some("de")),
-        ] {
+        for value in [entry(0, ""), entry(7, "CA"), entry(COUNT_MASK, "de")] {
             assert_eq!(Entry::decode(value.encode()), value);
         }
         assert_eq!(
-            Entry::decode(entry(u64::MAX, None).encode()).count,
+            Entry::decode(entry(u64::MAX, "").encode()).count,
             COUNT_MASK
         );
     }
@@ -1590,9 +1508,9 @@ mod tests {
     #[test]
     fn fuzzy_lookup_finds_the_nearest_most_used_name() {
         let dictionaries = Dictionaries::from_entries([
-            (Field::Locality, "toronto", entry(900, Some("CA"))),
-            (Field::Locality, "torino", entry(50, Some("IT"))),
-            (Field::Locality, "trenton", entry(20, Some("CA"))),
+            (Field::Locality, "toronto", entry(900, "CA")),
+            (Field::Locality, "torino", entry(50, "IT")),
+            (Field::Locality, "trenton", entry(20, "CA")),
         ]);
         let one = levenshtein_automata::LevenshteinAutomatonBuilder::new(1, true);
         let two = levenshtein_automata::LevenshteinAutomatonBuilder::new(2, true);
@@ -1603,7 +1521,7 @@ mod tests {
         assert_eq!(
             hit,
             Match {
-                entry: entry(900, Some("CA")),
+                entry: entry(900, "CA"),
                 distance: 1
             }
         );
@@ -1634,8 +1552,8 @@ mod tests {
                 .is_none()
         );
         let tied = Dictionaries::from_entries([
-            (Field::Locality, "berm", entry(5, None)),
-            (Field::Locality, "bern", entry(5, None)),
+            (Field::Locality, "berm", entry(5, "")),
+            (Field::Locality, "bern", entry(5, "")),
         ]);
         let (name, _) = tied
             .fuzzy(Field::Locality, &one.build_dfa("berx"), "b")
@@ -1711,38 +1629,29 @@ mod tests {
         };
         assert_eq!(
             entries(Field::StreetBare),
-            [
-                ("pintor ribera", entry(2, Some("ES"))),
-                ("king", entry(10, Some("GB"))),
-            ],
+            [("pintor ribera", entry(2, "ES")), ("king", entry(10, "GB")),],
             "a street without a type word has no alias; one alias of two streets adds up, \
              and keeps the country of the first street when their counts tie"
         );
         assert_eq!(
             entries(Field::StreetTail),
-            [("ribera", entry(4, Some("ES")))],
+            [("ribera", entry(4, "ES"))],
             "the last words of a street of several name words"
         );
-        assert_eq!(
-            dictionaries.get(Field::Word, "pintor"),
-            Some(entry(3, None))
-        );
-        assert_eq!(dictionaries.get(Field::Word, "king"), Some(entry(3, None)));
+        assert_eq!(dictionaries.get(Field::Word, "pintor"), Some(entry(3, "")));
+        assert_eq!(dictionaries.get(Field::Word, "king"), Some(entry(3, "")));
         assert_eq!(
             dictionaries.get(Field::Word, "ribera"),
-            Some(entry(
-                4 + VOCABULARY.pre_override_list_word_counts["ribera"],
-                None
-            )),
+            Some(entry(4 + VOCABULARY.list_word_counts["ribera"], "")),
             "a listed word adds its list count to the streets'"
         );
         let (listed, count) = VOCABULARY
-            .pre_override_list_word_counts
+            .list_word_counts
             .first_key_value()
             .expect("listed words");
         assert_eq!(
             dictionaries.get(Field::Word, listed),
-            Some(entry(*count, None))
+            Some(entry(*count, ""))
         );
     }
 
@@ -1750,10 +1659,10 @@ mod tests {
     fn street_types_are_the_words_many_street_names_start_or_end_with() {
         let mut streets = BTreeMap::new();
         for index in 0..30 {
-            streets.insert(format!("name{index} street"), entry(1, None));
-            streets.insert(format!("rue name{index}"), entry(1, None));
+            streets.insert(format!("name{index} street"), entry(1, ""));
+            streets.insert(format!("rue name{index}"), entry(1, ""));
         }
-        streets.insert("king street west".to_string(), entry(1, None));
+        streets.insert("king street west".to_string(), entry(1, ""));
         let mut ends = HashMap::new();
         for name in streets.keys() {
             count_street_ends(&mut ends, name);
@@ -1788,16 +1697,8 @@ mod tests {
         let place = Record::Place(
             PlaceLayer::Locality,
             crate::record::PlaceRecord {
-                name: "横浜市".into(),
                 alt_names: vec!["よこはま し".into(), "Yokohama-shi".into()],
-                place_type: "admin_level:7".into(),
-                geometry: crate::geo::point_geometry(139.6, 35.4),
-                source: crate::record::SourceProvenance::osm(
-                    crate::record::ObjectType::Relation,
-                    1,
-                ),
-                prominence: Default::default(),
-                wikidata: None,
+                ..place(1, "横浜市", "admin_level:7", [139.6, 35.4])
             },
         );
         assert_eq!(
@@ -1813,19 +1714,8 @@ mod tests {
     #[test]
     fn pois_are_named_by_every_name() {
         let poi = Record::Poi(crate::record::PoiRecord {
-            name: "Cafe Uno".into(),
             alt_names: vec!["カフェ ウノ".into()],
-            category: "amenity:cafe".into(),
-            address: None,
-            geometry: crate::geo::point_geometry(0.0, 0.0),
-            location_precision: crate::record::LocationPrecision::Point,
-            source: crate::record::SourceProvenance::osm(crate::record::ObjectType::Node, 1),
-            prominence: Default::default(),
-            wikidata: None,
-            brand: None,
-            details: None,
-            gers_aliases: Vec::new(),
-            aliases: Vec::new(),
+            ..poi(1, "Cafe Uno", "amenity:cafe", [0.0, 0.0])
         });
         assert_eq!(
             named(&RecordNames::of(&poi)),
@@ -1838,28 +1728,15 @@ mod tests {
 
     static DICTIONARY_SECTIONS: LazyLock<TempDir> = LazyLock::new(|| {
         let dir = TempDir::new("dictionary-sections");
-        let address = |unit: &str| {
-            Record::Address(crate::record::AddressRecord {
-                building: None,
-                access: Vec::new(),
-                disputed: false,
-                street_postcodes: Vec::new(),
-                address: AddressComponents {
-                    block_number_len: None,
-                    areas: Vec::new(),
-                    number: "1".into(),
-                    street: Some("Main Street".into()),
-                    place: None,
+        let unit_address = |unit: &str| {
+            Record::Address(house(
+                1,
+                [0.0, 0.0],
+                AddressComponents {
                     unit: Some(unit.into()),
-                    locality: None,
-                    region: None,
-                    postcode: None,
-                    country: None,
+                    ..address("1", "Main Street")
                 },
-                geometry: crate::geo::point_geometry(0.0, 0.0),
-                location_precision: crate::record::LocationPrecision::Point,
-                source: crate::record::SourceProvenance::osm(crate::record::ObjectType::Node, 1),
-            })
+            ))
         };
         let context = |tiers: &[(PlaceLayer, RowIndex)]| RecordContext {
             admin_context: AdminContextTuple::from_tiers(tiers.iter().copied()),
@@ -1887,11 +1764,14 @@ mod tests {
         }
         for index in 0..MIN_UNIT_WORD_VALUES {
             builder
-                .add(RecordNames::of(&address(&format!("Bay {index}"))), None)
+                .add(
+                    RecordNames::of(&unit_address(&format!("Bay {index}"))),
+                    None,
+                )
                 .expect("add");
         }
         builder
-            .add(RecordNames::of(&address("Booth 1")), None)
+            .add(RecordNames::of(&unit_address("Booth 1")), None)
             .expect("add");
         let names = HashMap::from([
             (1, vec!["愛知県".to_string()]),
@@ -1934,18 +1814,17 @@ mod tests {
 
     #[test]
     fn admin_areas_are_also_named_without_their_type_word() {
-        let aliases = |key: &str| admin_aliases(key);
-        assert_eq!(aliases("愛知県"), ["愛知"]);
-        assert_eq!(aliases("東京都"), ["東京"]);
-        assert_eq!(aliases("とうきょうと"), ["とうきょう"]);
-        assert_eq!(aliases("freistaat bayern"), ["bayern"]);
-        assert!(aliases("comunidad de madrid").contains(&"madrid".to_string()));
-        assert_eq!(aliases("aichi prefecture"), ["aichi"]);
-        assert_eq!(aliases("경기도"), ["경기"]);
-        assert_eq!(aliases("จังหวัดเชียงใหม่"), ["เชียงใหม่"]);
-        assert!(aliases("北区").is_empty());
-        assert!(aliases("3丁目").is_empty());
-        assert!(aliases("statesville").is_empty());
+        assert_eq!(admin_aliases("愛知県"), ["愛知"]);
+        assert_eq!(admin_aliases("東京都"), ["東京"]);
+        assert_eq!(admin_aliases("とうきょうと"), ["とうきょう"]);
+        assert_eq!(admin_aliases("freistaat bayern"), ["bayern"]);
+        assert!(admin_aliases("comunidad de madrid").contains(&"madrid".to_string()));
+        assert_eq!(admin_aliases("aichi prefecture"), ["aichi"]);
+        assert_eq!(admin_aliases("경기도"), ["경기"]);
+        assert_eq!(admin_aliases("จังหวัดเชียงใหม่"), ["เชียงใหม่"]);
+        assert!(admin_aliases("北区").is_empty());
+        assert!(admin_aliases("3丁目").is_empty());
+        assert!(admin_aliases("statesville").is_empty());
     }
 
     #[test]
@@ -1957,24 +1836,21 @@ mod tests {
         assert!(!dictionaries.contains(Field::Locality, "京都"));
         assert_eq!(dictionaries.areas("愛知"), [1]);
         assert_eq!(dictionaries.areas("名古屋市"), [2]);
-        assert!(dictionaries.nest(&[1], &[2]));
-        assert!(dictionaries.nest(&[3], &[4]) && dictionaries.nest(&[5], &[3]));
-        assert!(!dictionaries.nest(&[1], &[4]), "Kyoto is not in Aichi");
-        assert!(!dictionaries.nest(&[4], &[5]), "two cities of one region");
+        let nest = |left, right| dictionaries.nesting.contains(nesting_pair(left, right));
+        assert!(nest(1, 2));
+        assert!(nest(3, 4) && nest(5, 3));
+        assert!(!nest(1, 4), "Kyoto is not in Aichi");
+        assert!(!nest(4, 5), "two cities of one region");
         assert!(dictionaries.areas("札幌").is_empty());
     }
 
     #[test]
     fn a_name_of_too_many_areas_lists_none() {
         let many = (0..=MAX_AREAS_PER_NAME as u32).collect::<Vec<_>>();
-        let dictionaries = Dictionaries::empty().with_areas(
-            &[("中央区", &many[..]), ("東京都", &[7]), ("銀座", &[9, 8])],
-            &[(8, 7)],
-        );
+        let dictionaries =
+            Dictionaries::empty().with_areas(&[("中央区", &many[..]), ("銀座", &[9, 8])]);
         assert!(dictionaries.areas("中央区").is_empty());
         assert_eq!(dictionaries.areas("銀座"), [8, 9]);
-        assert!(dictionaries.nest(&[7], &[9, 8]));
-        assert!(!dictionaries.nest(&[7], &[9]));
     }
 
     #[test]
@@ -1997,27 +1873,18 @@ mod tests {
 
     #[test]
     fn records_name_their_streets_areas_and_country() {
-        let names = RecordNames::of(&Record::Address(crate::record::AddressRecord {
-            building: None,
-            access: Vec::new(),
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address: AddressComponents {
-                block_number_len: None,
+        let names = RecordNames::of(&Record::Address(house(
+            1,
+            [-79.4, 43.6],
+            AddressComponents {
                 areas: vec!["Liberty Village".into()],
-                number: "670".into(),
-                street: Some("King Street West".into()),
-                place: None,
-                unit: None,
                 locality: Some("Toronto".into()),
                 region: Some("ON".into()),
                 postcode: Some("M5V 1M9".into()),
                 country: Some("CA".into()),
+                ..address("670", "King Street West")
             },
-            geometry: crate::geo::point_geometry(-79.4, 43.6),
-            location_precision: crate::record::LocationPrecision::Point,
-            source: crate::record::SourceProvenance::osm(crate::record::ObjectType::Node, 1),
-        }));
+        )));
         assert_eq!(
             names
                 .names
@@ -2092,10 +1959,7 @@ mod tests {
             assert!(set.contains(pairs[index]));
             assert!(!set.contains(pairs[index] + 1));
         }
-        let dictionaries =
-            Dictionaries::empty().with_areas(&[], &[(127, 1_000_127), (1_000_128, 128)]);
-        assert!(dictionaries.nest(&[127], &[1_000_127]) && dictionaries.nest(&[128], &[1_000_128]));
-        assert!(!dictionaries.nest(&[127], &[1_000_128]) && !dictionaries.nest(&[127], &[127]));
+        assert!(set.contains(nesting_pair(1_000_128, 128)));
     }
 
     #[test]

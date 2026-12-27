@@ -272,7 +272,13 @@ impl Container {
 
     pub fn advise_random_reads(&self, available_memory_bytes: u64) -> bool {
         let fits = self.file_size() <= available_memory_bytes / 2;
-        advise(&self.bytes.0, fits);
+        if fits {
+            prefault_ranges(&self.bytes.0, &[(0, self.bytes.len())]);
+        }
+        #[cfg(unix)]
+        if !fits {
+            let _ = self.bytes.0.advise(memmap2::Advice::Random);
+        }
         fits
     }
 
@@ -395,39 +401,6 @@ fn parse_toc(bytes: &[u8]) -> Result<BTreeMap<String, SectionInfo>> {
         return Err(Error::TrailingBytes);
     }
     Ok(sections)
-}
-
-#[cfg(unix)]
-fn advise(mmap: &Mmap, prefault: bool) {
-    use memmap2::Advice;
-    if !prefault {
-        let _ = mmap.advise(Advice::Random);
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    if mmap.advise(Advice::PopulateRead).is_ok() {
-        return;
-    }
-    let _ = mmap.advise(Advice::WillNeed);
-}
-
-#[cfg(windows)]
-fn advise(mmap: &Mmap, prefault: bool) {
-    use windows_sys::Win32::System::{
-        Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY},
-        Threading::GetCurrentProcess,
-    };
-    if !prefault || mmap.is_empty() {
-        return;
-    }
-    let range = WIN32_MEMORY_RANGE_ENTRY {
-        VirtualAddress: mmap.as_ptr().cast_mut().cast(),
-        NumberOfBytes: mmap.len(),
-    };
-    // SAFETY: the range is the live mapping, which the call only reads in.
-    unsafe {
-        PrefetchVirtualMemory(GetCurrentProcess(), 1, &raw const range, 0);
-    }
 }
 
 #[cfg(unix)]

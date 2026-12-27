@@ -160,7 +160,7 @@ pub struct Picked {
     pub left_out: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AddressFile {
     pub dataset: String,
     pub path: PathBuf,
@@ -203,9 +203,7 @@ pub fn address_file_meta(path: &Path) -> Result<Option<DatasetMeta>> {
         attribution: Option<String>,
         numbers: Option<String>,
     }
-    let mut beside = path.as_os_str().to_owned();
-    beside.push(".meta.json");
-    let beside = PathBuf::from(beside);
+    let beside = path.with_added_extension("meta.json");
     let text = match std::fs::read_to_string(&beside) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -356,15 +354,7 @@ pub fn read_file(
     file: &AddressFile,
     accept: impl FnMut(AddressRecord) -> Result<Option<&'static str>>,
 ) -> Result<ImportReport> {
-    read_rows(file, |record| Ok(Ok(record)), accept)
-}
-
-pub fn read_file_prepared<P: Send>(
-    file: &AddressFile,
-    prepare: impl Fn(AddressRecord) -> Result<std::result::Result<P, &'static str>> + Sync,
-    accept: impl FnMut(P) -> Result<Option<&'static str>>,
-) -> Result<ImportReport> {
-    read_rows(file, prepare, accept)
+    read_file_prepared(file, |record| Ok(Ok(record)), accept)
 }
 
 const ROW_BATCH: usize = 1 << 14;
@@ -374,7 +364,7 @@ enum Unparsed {
     Row(Box<std::result::Result<Row, &'static str>>),
 }
 
-fn read_rows<P: Send>(
+pub fn read_file_prepared<P: Send>(
     file: &AddressFile,
     prepare: impl Fn(AddressRecord) -> Result<std::result::Result<P, &'static str>> + Sync,
     mut accept: impl FnMut(P) -> Result<Option<&'static str>>,
@@ -562,23 +552,20 @@ fn open_entry(path: &Path, entry: &str) -> Result<Box<dyn BufRead + Send>> {
     })
 }
 
-fn open(path: &Path) -> Result<Box<dyn BufRead + Send>> {
-    let failed = |source| Error::io_path("failed to open", path, source);
-    let mut magic = [0; 2];
-    let gzipped = File::open(path)
-        .map_err(failed)?
-        .read(&mut magic)
-        .map_err(failed)?
-        == 2
-        && magic == [0x1f, 0x8b];
-    let file = File::open(path).map_err(failed)?;
+pub(super) fn open(path: &Path) -> Result<Box<dyn BufRead + Send>> {
+    let file = File::open(path).at("failed to open", path)?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let gzipped = reader
+        .fill_buf()
+        .at("failed to read", path)?
+        .starts_with(&[0x1f, 0x8b]);
     Ok(if gzipped {
         Box::new(BufReader::with_capacity(
             1 << 20,
-            flate2::read::MultiGzDecoder::new(BufReader::new(file)),
+            flate2::read::MultiGzDecoder::new(reader),
         ))
     } else {
-        Box::new(BufReader::with_capacity(1 << 20, file))
+        Box::new(reader)
     })
 }
 
@@ -645,11 +632,7 @@ mod tests {
         AddressFile {
             dataset: "openaddresses:test".into(),
             path,
-            entry: None,
-            area: None,
-            excluded: Vec::new(),
-            outlines: Vec::new(),
-            meta: None,
+            ..AddressFile::default()
         }
     }
 
@@ -787,21 +770,7 @@ mod tests {
         );
 
         let missing = temp_file(&dir, "addresses.csv", b"lon,lat,number\n1,2,3\n");
-        assert!(
-            read_file(
-                &AddressFile {
-                    dataset: "x".into(),
-                    path: missing,
-                    entry: None,
-                    area: None,
-                    excluded: Vec::new(),
-                    outlines: Vec::new(),
-                    meta: None,
-                },
-                |_| Ok(None)
-            )
-            .is_err()
-        );
+        assert!(read_file(&address_file(missing), |_| Ok(None)).is_err());
     }
 
     #[test]
@@ -816,15 +785,7 @@ mod tests {
         let path = temp_file(&dir, "addresses.csv", csv.as_bytes());
         let mut taken = Vec::new();
         let report = read_file_prepared(
-            &AddressFile {
-                dataset: "openaddresses:test".into(),
-                path: path.clone(),
-                entry: None,
-                area: None,
-                excluded: Vec::new(),
-                outlines: Vec::new(),
-                meta: None,
-            },
+            &address_file(path),
             |record| {
                 let number = record.address.number.parse::<usize>().expect("number");
                 Ok(if number % 3 == 0 {
@@ -839,7 +800,6 @@ mod tests {
             },
         )
         .expect("read");
-        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
 
         let expected = (1..=rows)
             .filter(|row| row % 7 != 0 && row % 3 != 0)

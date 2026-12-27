@@ -1,12 +1,7 @@
-use std::{
-    fs::File,
-    io::{BufRead, BufReader, Read},
-    path::Path,
-    sync::Arc,
-};
+use std::{io::BufRead, path::Path, sync::Arc};
 
 use crate::{
-    error::{Error, IoPathExt, Result},
+    error::{Error, Result},
     memory::{Budget, Reservation},
 };
 
@@ -22,15 +17,7 @@ pub struct QRank {
 
 impl QRank {
     pub fn load(path: &Path, budget: &Arc<Budget>) -> Result<Self> {
-        let file = File::open(path).at("failed to open", path)?;
-        let mut reader = BufReader::new(file);
-        let gzipped = reader.fill_buf()?.starts_with(&[0x1f, 0x8b]);
-        let reader: Box<dyn Read> = if gzipped {
-            Box::new(flate2::read::MultiGzDecoder::new(reader))
-        } else {
-            Box::new(reader)
-        };
-        Self::read(BufReader::new(reader), budget)
+        Self::read(super::addresses::open(path)?, budget)
     }
 
     fn read(reader: impl BufRead, budget: &Arc<Budget>) -> Result<Self> {

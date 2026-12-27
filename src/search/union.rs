@@ -1,8 +1,9 @@
 use tantivy::{
-    DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyError,
+    DocId, DocSet, Score, SegmentReader, TERMINATED,
     query::{EnableScoring, Explanation, Query, Scorer, Weight},
-    schema::Term,
 };
+
+use super::context::explain_match;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Combine {
@@ -56,12 +57,6 @@ impl Query for Union {
             combine: self.combine,
         }))
     }
-
-    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
-        for clause in &self.clauses {
-            clause.query_terms(visitor);
-        }
-    }
 }
 
 struct UnionWeight {
@@ -83,13 +78,7 @@ impl Weight for UnionWeight {
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.seek(doc) != doc {
-            return Err(TantivyError::InvalidArgument(format!(
-                "Document #({doc}) does not match"
-            )));
-        }
-        Ok(Explanation::new("Union", scorer.score()))
+        explain_match(self, reader, doc, "Union")
     }
 }
 
@@ -185,7 +174,7 @@ pub(super) mod tests {
         DocAddress, Index, IndexWriter, Searcher, TantivyDocument,
         collector::TopDocs,
         query::{BooleanQuery, DisjunctionMaxQuery, Occur, TermQuery},
-        schema::{Field, IndexRecordOption, Schema, TEXT},
+        schema::{Field, IndexRecordOption, Schema, TEXT, Term},
     };
 
     pub(in crate::search) fn index() -> (Searcher, Field, Field) {

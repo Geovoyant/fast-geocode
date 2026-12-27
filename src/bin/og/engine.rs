@@ -66,10 +66,6 @@ pub(crate) struct Answer {
     pub millis: f64,
 }
 
-pub(crate) struct Reading {
-    pub parts: Vec<(String, &'static str)>,
-}
-
 impl Engine {
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let pack = Arc::new(
@@ -92,14 +88,7 @@ impl Engine {
     pub(crate) fn search(&self, query: &str) -> Result<Answer> {
         let started = Instant::now();
         let query = query.trim().to_string();
-        let options = TextSearchOptions {
-            query: query.clone(),
-            limit: DEFAULT_SEARCH_LIMIT,
-            layer: None,
-            countries: Vec::new(),
-            focus: None,
-            bbox: None,
-        };
+        let options = TextSearchOptions::new(query.clone(), DEFAULT_SEARCH_LIMIT);
         let mut hits = self.searcher.search(&options)?;
         if hits.is_empty() {
             hits = self.places.search(&options)?;
@@ -151,7 +140,7 @@ impl Engine {
         })
     }
 
-    pub(crate) fn read(&self, query: &str) -> Reading {
+    pub(crate) fn read(&self, query: &str) -> Vec<(String, &'static str)> {
         let mut parts: Vec<(String, &'static str)> = Vec::new();
         if let Some(best) = self.searcher.tagger().parse(query).into_iter().next() {
             for tagged in best.pieces {
@@ -165,7 +154,7 @@ impl Engine {
                 }
             }
         }
-        Reading { parts }
+        parts
     }
 }
 

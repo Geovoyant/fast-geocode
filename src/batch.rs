@@ -270,12 +270,8 @@ pub fn run_batch_geocode(options: &GeocodeOptions) -> Result<GeocodeReport> {
         let path = options.pack.as_ref().ok_or_else(|| {
             Error::BadOptions("--pack is required when geocoding address fields".into())
         })?;
-        let open = || -> Result<(Arc<Reader>, TextSearcher)> {
-            let pack = Arc::new(Reader::open(path)?);
-            let searcher = TextSearcher::from_pack(Arc::clone(&pack))?;
-            Ok((pack, searcher))
-        };
-        let (pack, searcher) = open()?;
+        let pack = Arc::new(Reader::open(path)?);
+        let searcher = TextSearcher::from_pack(Arc::clone(&pack))?;
         Resolver::Pack {
             pack,
             searcher: Box::new(searcher),
@@ -794,9 +790,12 @@ pub(crate) fn cell(row: &ByteRecord, index: usize) -> Option<String> {
 }
 
 pub(crate) fn compose_query(row: &ByteRecord, columns: &[usize]) -> Option<String> {
-    let parts = columns
-        .iter()
-        .filter_map(|index| cell(row, *index))
+    join_cells(columns.iter().filter_map(|index| row.get(*index)).map(text))
+}
+
+pub fn join_cells(cells: impl Iterator<Item = impl AsRef<str>>) -> Option<String> {
+    let parts = cells
+        .filter_map(|cell| collapse_whitespace(cell.as_ref()))
         .collect::<Vec<_>>();
     (!parts.is_empty()).then(|| parts.join(", "))
 }

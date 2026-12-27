@@ -326,13 +326,6 @@ impl Weights {
         }
     }
 
-    pub(super) fn edge(&self, span: &Span, label: Label, country: Option<CountryCode>) -> f32 {
-        let label = label as usize;
-        span.features_in(country)
-            .map(|feature| self.edge[feature as usize * LABELS + label])
-            .sum()
-    }
-
     pub(super) fn edges(&self, span: &Span, country: Option<CountryCode>) -> [f32; LABELS] {
         let mut sums = [0.0; LABELS];
         for feature in span.features_in(country) {

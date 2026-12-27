@@ -11,6 +11,7 @@ use crate::{
     builder::addresses::{AddressFile, AddressSource, Coverage, Picked},
     error::{Error, IoPathExt, Result},
     licences::{self, OPENADDRESSES_PREFIX, Stated, Terms},
+    pinned::fetch_error,
 };
 
 pub const TOKEN_VARIABLE: &str = "OA_TOKEN";
@@ -51,8 +52,6 @@ pub struct Source {
     #[serde(default)]
     pub name: String,
     pub job: u64,
-    #[serde(default)]
-    pub size: Option<u64>,
 }
 
 impl OpenAddresses {
@@ -296,8 +295,6 @@ struct EntryMeta {
     name: String,
     id: u64,
     #[serde(default)]
-    size: Option<u64>,
-    #[serde(default)]
     license: Option<serde_json::Value>,
 }
 
@@ -346,7 +343,6 @@ impl Collection {
                     source: meta.source_name,
                     name: meta.name,
                     job: meta.id,
-                    size: meta.size,
                 },
                 entry,
                 job_licence(meta.license),
@@ -363,16 +359,11 @@ impl AddressSource for Collection {
             listed.iter().map(|(source, _, _)| source.clone()).collect(),
             &self.coverage,
         );
+        let key = |source: &Source| (source.source.clone(), source.name.clone(), source.job);
         let entries = listed
             .into_iter()
-            .map(|(source, entry, licence)| {
-                (
-                    (source.source.clone(), source.name.clone(), source.job),
-                    (entry, licence),
-                )
-            })
+            .map(|(source, entry, licence)| (key(&source), (entry, licence)))
             .collect::<std::collections::HashMap<_, _>>();
-        let key = |source: &Source| (source.source.clone(), source.name.clone(), source.job);
         let Licensed { kept, left_out } = licensed(&sources, self.non_commercial, |source| {
             Ok(entries
                 .get(&key(source))
@@ -437,13 +428,9 @@ fn select(mut listed: Vec<Source>, coverage: &Coverage) -> Vec<(Source, String)>
     listed.dedup_by(|later, earlier| later.source == earlier.source && later.name == earlier.name);
     listed
         .into_iter()
-        .filter_map(|source| Some((area_of(&source_code(&source.source), coverage)?, source)))
+        .filter_map(|source| Some((coverage.take(&source_code(&source.source))?, source)))
         .map(|(area, source)| (source, area))
         .collect()
-}
-
-fn area_of(code: &str, coverage: &Coverage) -> Option<String> {
-    coverage.take(code)
 }
 
 pub fn source_code(source: &str) -> String {
@@ -525,13 +512,6 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-fn fetch_error(url: &str, error: impl std::fmt::Display) -> Error {
-    Error::Fetch {
-        url: url.to_string(),
-        message: error.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::test_support::TempDir;
@@ -544,7 +524,6 @@ mod tests {
             source: name.to_string(),
             name: "addresses".to_string(),
             job,
-            size: None,
         }
     }
 
@@ -678,7 +657,7 @@ mod tests {
             assert_eq!(
                 codes
                     .iter()
-                    .filter(|code| area_of(code, &coverage).is_some())
+                    .filter(|code| coverage.take(code).is_some())
                     .count() as u64,
                 counted(block, "sources") + counted(block, "partial_sources"),
                 "{id}"

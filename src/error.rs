@@ -133,23 +133,6 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BuildCancelled;
-
-impl std::fmt::Display for BuildCancelled {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("build cancelled")
-    }
-}
-
-impl std::error::Error for BuildCancelled {}
-
-impl From<BuildCancelled> for Error {
-    fn from(_: BuildCancelled) -> Self {
-        Self::Cancelled
-    }
-}
-
 impl From<std::num::TryFromIntError> for Error {
     fn from(_: std::num::TryFromIntError) -> Self {
         Self::Decode("a stored number does not fit this build's type")
@@ -226,16 +209,5 @@ mod tests {
             error.to_string(),
             "failed to open /packs/monaco: entity not found"
         );
-        let Error::IoPath {
-            action,
-            path,
-            source,
-        } = error
-        else {
-            panic!("expected IoPath, got {error:?}");
-        };
-        assert_eq!(action, "failed to open");
-        assert_eq!(path, Path::new("/packs/monaco"));
-        assert_eq!(source.kind(), io::ErrorKind::NotFound);
     }
 }

@@ -14,7 +14,7 @@ use crate::{
 
 use super::{
     super::{containment::fixed, locations::degrees},
-    FORMAT_VERSION, Index, read_atom_block,
+    FORMAT_VERSION, Index, frame,
 };
 
 #[derive(Deserialize)]
@@ -110,12 +110,10 @@ pub fn sample_truth(index_path: &Path, fixture_path: &Path, output: impl Write) 
             .at("failed to seek", &part_path)?;
         part.read_exact(&mut compressed)
             .at("failed to read", &part_path)?;
-        let mut hash = super::Sha256::new(&super::SHA256);
-        hash.update(&compressed);
-        if pinned::hex(hash) != block.sha256 {
+        if pinned::sha256_hex(&compressed) != block.sha256 {
             return Err(Error::Decode("admin areas block checksum mismatch"));
         }
-        let atom = read_atom_block(&compressed, block.decoded_bytes)?;
+        let atom = frame::decode(&compressed, block.decoded_bytes)?;
         for (sample, &[lon, lat]) in matches {
             for area in atom.containing_areas(lon, lat).into_iter().flatten() {
                 let (name, aliases, tiers) = area.atom_names();

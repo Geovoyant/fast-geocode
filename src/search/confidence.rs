@@ -234,10 +234,6 @@ impl Model {
         Self { pooled, countries }
     }
 
-    pub fn countries(&self) -> impl Iterator<Item = CountryCode> + '_ {
-        self.countries.keys().copied()
-    }
-
     pub fn path(pack_file: &Path) -> PathBuf {
         pack_file.with_extension(SIDECAR_EXTENSION)
     }
@@ -408,17 +404,17 @@ mod tests {
             .collect()
     }
 
+    fn index(name: &str) -> usize {
+        FEATURE_NAMES
+            .iter()
+            .position(|field| *field == name)
+            .expect("feature")
+    }
+
     #[test]
     fn a_fit_recovers_a_monotone_law() {
         let model = Model::fit(&synthetic(4_000, None, 7));
-        let margin = FEATURE_NAMES
-            .iter()
-            .position(|name| *name == "margin")
-            .expect("margin");
-        let typo = FEATURE_NAMES
-            .iter()
-            .position(|name| *name == "one_edit")
-            .expect("one edit");
+        let (margin, typo) = (index("margin"), index("one_edit"));
         assert!(
             (model.pooled[margin] - 4.0).abs() < 0.8,
             "{:?}",
@@ -478,7 +474,7 @@ mod tests {
         );
         assert!((canada - pooled).abs() < 0.05, "{canada} {pooled}");
         assert_eq!(
-            model.countries().collect::<Vec<_>>(),
+            model.countries.keys().copied().collect::<Vec<_>>(),
             [ca.unwrap(), nz.unwrap()]
         );
     }
@@ -488,13 +484,7 @@ mod tests {
         let pack = pack::Reader::open(&*crate::search::test_corpus::RANKING).expect("pack");
         let mut hit = TextSearchHit::of_record(0, pack.record_summary(0).expect("address"));
         let mut other = TextSearchHit::of_record(1, pack.record_summary(1).expect("other"));
-        let value = |hit: &TextSearchHit, name: &str| {
-            let index = FEATURE_NAMES
-                .iter()
-                .position(|field| *field == name)
-                .expect("feature");
-            hit.features.inputs()[index]
-        };
+        let value = |hit: &TextSearchHit, name: &str| hit.features.inputs()[index(name)];
         observe(&mut hit, None);
         assert_eq!(value(&hit, "has_competitor"), 0.0);
         observe(&mut hit, Some(&other));
@@ -660,13 +650,6 @@ mod tests {
 
     #[test]
     fn a_reading_or_parse_gap_past_its_bound_rates_as_the_bound() {
-        let input = |features: &Features, name: &str| {
-            let index = FEATURE_NAMES
-                .iter()
-                .position(|field| *field == name)
-                .expect("feature");
-            features.inputs()[index]
-        };
         let last = f64::from(MAX_READING);
         for (reading, expected) in [
             (0, 0.0),
@@ -679,7 +662,7 @@ mod tests {
                 reading,
                 ..Features::default()
             };
-            assert_eq!(input(&features, "reading"), expected, "{reading}");
+            assert_eq!(features.inputs()[index("reading")], expected, "{reading}");
         }
         let least = f64::from(MIN_PARSE_GAP);
         for (parse_gap, expected) in [
@@ -697,13 +680,14 @@ mod tests {
                 parse_gap,
                 ..Features::default()
             };
-            assert_eq!(input(&features, "parse_gap"), expected, "{parse_gap}");
+            assert_eq!(
+                features.inputs()[index("parse_gap")],
+                expected,
+                "{parse_gap}"
+            );
         }
         let mut weights = [0.0; FEATURES];
-        weights[FEATURE_NAMES
-            .iter()
-            .position(|field| *field == "parse_gap")
-            .expect("feature")] = 0.25;
+        weights[index("parse_gap")] = 0.25;
         let model = Model::new(weights, BTreeMap::new());
         let unparsed = Features {
             parse_gap: f32::NAN,

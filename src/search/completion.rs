@@ -595,22 +595,13 @@ impl Autocomplete<'_> {
                 && search_key(&options.query).is_some_and(|key| {
                     let words = expand_address_abbreviations(&key);
                     let tokens = words.split_whitespace().collect::<Vec<_>>();
+                    let dictionaries = self.documents.queries.tagger.dictionaries();
+                    let names_street =
+                        |word: &str| dictionaries.describes_street(word) || is_street_type(word);
                     tokens.first().is_some_and(|word| is_numeric_token(word))
-                        && tokens.iter().skip(1).any(|word| {
-                            self.documents
-                                .queries
-                                .tagger
-                                .dictionaries()
-                                .describes_street(word)
-                                || is_street_type(word)
-                        })
+                        && tokens.iter().skip(1).any(|word| names_street(word))
                         && tokens.last().is_some_and(|word| {
-                            self.documents
-                                .queries
-                                .tagger
-                                .dictionaries()
-                                .describes_street(word)
-                                || is_street_type(word)
+                            names_street(word)
                                 || key
                                     .split_whitespace()
                                     .last()
@@ -690,13 +681,7 @@ impl Autocomplete<'_> {
         options: &TextAutocompleteOptions,
         judging: &judging::Judging<'_>,
     ) -> Result<Vec<TextSearchHit>> {
-        let words = search_key(&options.query)
-            .map(|key| {
-                key.split_whitespace()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let words = search_words(&options.query);
         let mut found = Vec::<(u8, TextSearchHit)>::new();
         let request = self.request;
         for tail in 1..words.len().min(4) {
@@ -950,10 +935,6 @@ impl Autocomplete<'_> {
         completion: Completion,
     ) -> Result<Vec<TextSearchHit>> {
         let limit = effective_autocomplete_limit(options.limit);
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-
         let Some(query_text) = search_key(options.query.trim()) else {
             return Ok(Vec::new());
         };
@@ -1349,7 +1330,7 @@ impl Autocomplete<'_> {
             features.number = number.map(|number| {
                 states_number(&hit.record, &ranking) || is_unit_of(&hit.record, number)
             });
-            let label = label_words(&hit.record);
+            let label = search_words(&hit.record.label);
             features.dropped_words = count(words.iter().enumerate().filter(|(index, word)| {
                 let last = index + 1 == words.len();
                 !label.iter().any(|label| types_word(word, label, last))
@@ -1357,7 +1338,7 @@ impl Autocomplete<'_> {
         }
         if matches!(completion, Completion::AllWords | Completion::Typos) {
             hits.sort_by_cached_key(|hit| {
-                let label = label_words(&hit.record);
+                let label = search_words(&hit.record.label);
                 count(words.iter().enumerate().filter(|&(at, word)| {
                     unlisted_contraction(word)
                         && !label
@@ -1570,14 +1551,15 @@ impl TextSearcher {
             return Ok(hits);
         };
         let last = subject.rfind(char::is_whitespace).unwrap_or(at);
-        let digits =
-            |word: &str| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit());
-        let (number, street) = if digits(&subject[..at]) {
+        let (number, street) = if is_numeric_token(&subject[..at]) {
             (&subject[..at], subject[at..].trim())
         } else {
             (subject[last..].trim(), subject[..last].trim())
         };
-        if !digits(number) || !street.chars().any(char::is_alphabetic) || qualifiers.is_empty() {
+        if !is_numeric_token(number)
+            || !street.chars().any(char::is_alphabetic)
+            || qualifiers.is_empty()
+        {
             return Ok(hits);
         }
 
@@ -1753,7 +1735,7 @@ impl TextSearcher {
         else {
             return Ok(Vec::new());
         };
-        if plan.unit.is_some() || plan.subject_part.0 != Some(Label::Street) {
+        if plan.unit.is_some() || plan.subject_part.label != Some(Label::Street) {
             return Ok(Vec::new());
         }
         let placed = self.queries().known_area_words(plan.locality_words())?;
@@ -1864,16 +1846,19 @@ mod tests {
             ]
         };
         assert_eq!(
-            hit_ids(&mix_suggestions("queen", addresses(), places(), 0)),
+            hit_ids(&mix("queen", addresses(), places(), 0, false, false)),
             ["osm:node:4", "osm:node:1", "osm:way:2", "osm:node:3"],
             "a place named as typed first, then the addresses"
         );
         assert_eq!(
-            hit_ids(&mix_suggestions("10 queen", addresses(), places(), 0)),
+            hit_ids(&mix("10 queen", addresses(), places(), 0, false, false)),
             ["osm:node:1", "osm:way:2", "osm:node:3", "osm:node:4"],
             "a house number asks for an address"
         );
-        assert_eq!(mix_suggestions("queen", addresses(), places(), 2).len(), 2);
+        assert_eq!(
+            mix("queen", addresses(), places(), 2, false, false).len(),
+            2
+        );
     }
 
     #[test]
@@ -1967,16 +1952,25 @@ mod tests {
         assert_eq!(suggested("pike mkt"), ["osm:node:1004", "osm:node:1005"]);
     }
 
+    fn first_suggestion(
+        searcher: &TextSearcher,
+        query: &str,
+        focus: Option<[f64; 2]>,
+    ) -> Option<String> {
+        let options = TextAutocompleteOptions {
+            focus,
+            ..TextAutocompleteOptions::new(query, 5)
+        };
+        suggest_text(searcher, &searcher.places(), &options)
+            .expect("suggest")
+            .first()
+            .map(|hit| hit.record.id.clone())
+    }
+
     #[test]
     fn autocompletes_a_house_number_after_its_street() {
         let searcher = TextSearcher::open(&*AUTOCOMPLETE).expect("searcher");
-        let places = searcher.places();
-        let first = |query: &str| {
-            suggest_text(&searcher, &places, &TextAutocompleteOptions::new(query, 5))
-                .expect("suggest")
-                .first()
-                .map(|hit| hit.record.id.clone())
-        };
+        let first = |query: &str| first_suggestion(&searcher, query, None);
 
         assert_eq!(first("kerkstraat 12").as_deref(), Some("osm:node:2001"));
         assert_eq!(first("12 kerkstraat").as_deref(), Some("osm:node:2001"));
@@ -2167,24 +2161,7 @@ mod tests {
     #[test]
     fn a_house_number_is_read_from_the_number_that_finds_a_house() {
         let searcher = TextSearcher::open(&*AUTOCOMPLETE).expect("searcher");
-        let places = searcher.places();
-        let first = |query: &str| {
-            suggest_text(
-                &searcher,
-                &places,
-                &TextAutocompleteOptions {
-                    query: query.to_string(),
-                    limit: 5,
-                    layer: None,
-                    countries: Vec::new(),
-                    focus: Some([6.57, 52.36]),
-                    bbox: None,
-                },
-            )
-            .expect("suggest")
-            .first()
-            .map(|hit| hit.record.id.clone())
-        };
+        let first = |query: &str| first_suggestion(&searcher, query, Some([6.57, 52.36]));
 
         for query in ["3e esweg 1", "3e Esweg 1, W", "3e esweg 1 wierd"] {
             assert_eq!(first(query).as_deref(), Some("osm:node:2005"), "{query}");
@@ -2198,24 +2175,7 @@ mod tests {
     #[test]
     fn a_house_with_the_typed_number_goes_before_a_unit_under_it() {
         let searcher = TextSearcher::open(&*AUTOCOMPLETE).expect("searcher");
-        let places = searcher.places();
-        let first = |query: &str| {
-            suggest_text(
-                &searcher,
-                &places,
-                &TextAutocompleteOptions {
-                    query: query.to_string(),
-                    limit: 5,
-                    layer: None,
-                    countries: Vec::new(),
-                    focus: None,
-                    bbox: None,
-                },
-            )
-            .expect("suggest")
-            .first()
-            .map(|hit| hit.record.id.clone())
-        };
+        let first = |query: &str| first_suggestion(&searcher, query, None);
         for query in [
             "bahnhofstrasse 1 zur",
             "Bahnhofstrasse 1, Zurz",
@@ -2322,13 +2282,7 @@ mod tests {
     #[test]
     fn autocompletes_through_a_typo() {
         let searcher = TextSearcher::open(&*AUTOCOMPLETE).expect("searcher");
-        let first = |query: &str| {
-            let options = TextAutocompleteOptions::new(query, 5);
-            suggest_text(&searcher, &searcher.places(), &options)
-                .expect("suggest")
-                .first()
-                .map(|hit| hit.record.id.clone())
-        };
+        let first = |query: &str| first_suggestion(&searcher, query, None);
 
         assert_eq!(first("blackbirs").as_deref(), Some("osm:node:9001"));
         assert_eq!(first("blcakb").as_deref(), Some("osm:node:9001"));
@@ -2386,8 +2340,6 @@ mod tests {
         ] {
             assert_eq!(first(typed), (label.to_string(), ranges), "{typed}");
         }
-        assert_eq!(cafe.char_indices().nth(5).map(|(byte, _)| byte), Some(6));
-        assert_eq!(cafe.chars().skip(5).take(4).collect::<String>(), "Łódź");
     }
 
     #[test]

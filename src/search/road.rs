@@ -1,8 +1,7 @@
-use crate::util::street_words::direction_word;
-use crate::util::street_words::is_street_type;
+use crate::util::street_words::{DIRECTIONS, is_street_type};
 use crate::{
     parse::lattice,
-    util::{fold::search_key, geo::longitude_delta},
+    util::{fold::search_key, geo::longitude_delta, unions::Unions},
 };
 
 pub(crate) const ROAD_LINK_M: f64 = 1_000.0;
@@ -15,19 +14,11 @@ pub(crate) struct RoadName {
     direction: Option<&'static str>,
 }
 
-const DIRECTIONS: [&str; 8] = [
-    "north",
-    "south",
-    "east",
-    "west",
-    "northeast",
-    "northwest",
-    "southeast",
-    "southwest",
-];
-
 pub(crate) fn direction_of(word: &str) -> Option<&'static str> {
-    direction_word(word).or_else(|| DIRECTIONS.iter().find(|full| **full == word).copied())
+    DIRECTIONS
+        .iter()
+        .find(|(short, full)| [*short, *full].contains(&word))
+        .map(|(_, full)| *full)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -155,21 +146,13 @@ pub(crate) fn planar_m(left: [f64; 2], right: [f64; 2]) -> f64 {
 }
 
 pub(crate) fn road_groups(pieces: &[(Option<RoadName>, Vec<[f64; 2]>)]) -> Vec<Vec<usize>> {
-    fn root(group: &mut [usize], mut at: usize) -> usize {
-        while group[at] != at {
-            group[at] = group[group[at]];
-            at = group[at];
-        }
-        at
-    }
-    let mut group = (0..pieces.len()).collect::<Vec<_>>();
+    let mut unions = Unions((0..pieces.len()).collect());
     for left in 0..pieces.len() {
         for right in left + 1..pieces.len() {
             let (Some(left_name), Some(right_name)) = (&pieces[left].0, &pieces[right].0) else {
                 continue;
             };
-            if root(&mut group, left) == root(&mut group, right) || !left_name.same_road(right_name)
-            {
+            if unions.root(left) == unions.root(right) || !left_name.same_road(right_name) {
                 continue;
             }
             let near = pieces[left].1.iter().any(|mine| {
@@ -179,15 +162,14 @@ pub(crate) fn road_groups(pieces: &[(Option<RoadName>, Vec<[f64; 2]>)]) -> Vec<V
                     .any(|theirs| planar_m(*mine, *theirs) <= ROAD_LINK_M)
             });
             if near {
-                let (left_root, right_root) = (root(&mut group, left), root(&mut group, right));
-                group[right_root.max(left_root)] = right_root.min(left_root);
+                unions.connect(left, right);
             }
         }
     }
     let mut groups = Vec::<Vec<usize>>::new();
     let mut heads = Vec::<usize>::new();
     for at in 0..pieces.len() {
-        let head = root(&mut group, at);
+        let head = unions.root(at);
         if let Some(index) = heads.iter().position(|held| *held == head) {
             groups[index].push(at);
         } else {

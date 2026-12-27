@@ -486,31 +486,24 @@ fn typed_prefix(row: &AddressRecord, rng: &mut SplitMix64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use crate::geo::point_geometry;
-    use crate::record::{AddressComponents, LocationPrecision, SourceProvenance};
+    use crate::http::test_records::{address, house};
+    use crate::record::{AddressComponents, SourceProvenance};
 
     use super::*;
 
     fn row() -> AddressRecord {
         AddressRecord {
-            building: None,
-            access: Vec::new(),
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address: AddressComponents {
-                block_number_len: None,
-                number: "10".into(),
-                street: Some("King Street West".into()),
-                place: None,
-                unit: None,
-                locality: Some("Toronto".into()),
-                areas: Vec::new(),
-                region: Some("ON".into()),
-                postcode: Some("M5V 1A1".into()),
-                country: None,
-            },
-            geometry: point_geometry(-79.0, 43.0),
-            location_precision: LocationPrecision::Point,
             source: SourceProvenance::imported("held-out", 1),
+            ..house(
+                1,
+                [-79.0, 43.0],
+                AddressComponents {
+                    locality: Some("Toronto".into()),
+                    region: Some("ON".into()),
+                    postcode: Some("M5V 1A1".into()),
+                    ..address("10", "King Street West")
+                },
+            )
         }
     }
 

@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BODY_NOT_VALID, DistanceUnit, Failure, INVALID_REQUEST, MAX_RESULTS_MESSAGE, country_code,
-    found_status, given, invalid_request, read_json,
+    found_status, invalid_request, read_json,
     result::{self, Feature, Product},
 };
-use crate::compat::{Args, VendorError};
+use crate::compat::{Args, VendorError, given};
 use crate::http::{
     problem::Problem,
     server::{self, AppState},
@@ -173,13 +173,10 @@ pub(super) async fn proximity_search(
     })
     .await
     .map_err(failed)?;
-    let features = collection
+    let results = collection
         .features
         .iter()
         .map(Feature::from)
-        .collect::<Vec<_>>();
-    let results = features
-        .iter()
         .filter_map(|feature| {
             let candidate = feature.candidate(Product::Geocode);
             let address = &candidate.address;

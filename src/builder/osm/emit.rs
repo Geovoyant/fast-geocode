@@ -54,16 +54,10 @@ fn resolve(
                     nodes.push(WayNode {
                         id: *id,
                         location,
-                        tags: if tags {
-                            locations.tags(*id).cloned()
-                        } else {
-                            None
-                        },
-                        entrance: if entrances {
-                            locations.entrance(*id).map(str::to_string)
-                        } else {
-                            None
-                        },
+                        tags: tags.then(|| locations.tags(*id).cloned()).flatten(),
+                        entrance: entrances
+                            .then(|| locations.entrance(*id).map(str::to_string))
+                            .flatten(),
                     });
                 }
             }

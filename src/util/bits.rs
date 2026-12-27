@@ -67,7 +67,7 @@ const ESCAPE_WIDTH_BITS: u32 = 6;
 const RICE_K_BITS: u32 = 6;
 const PACKED_WIDTH_BITS: u32 = 7;
 
-fn low_bits(value: u64, width: u32) -> u64 {
+pub(crate) fn low_bits(value: u64, width: u32) -> u64 {
     if width >= u64::BITS {
         value
     } else {
@@ -78,15 +78,6 @@ fn low_bits(value: u64, width: u32) -> u64 {
 impl BitWriter<'_> {
     pub(crate) fn put_low(&mut self, value: u64, width: u32) {
         self.put(low_bits(value, width), width);
-    }
-
-    fn put_ones(&mut self, count: u32) {
-        let mut remaining = count;
-        while remaining > 0 {
-            let take = remaining.min(u64::BITS);
-            self.put(low_bits(u64::MAX, take), take);
-            remaining -= take;
-        }
     }
 }
 
@@ -167,11 +158,11 @@ fn truncated() -> Error {
 pub(crate) fn put_rice(out: &mut BitWriter<'_>, value: u64, k: u32) {
     let quotient = value >> k;
     if quotient < u64::from(RICE_QUOTIENT_CAP) {
-        out.put_ones(quotient as u32);
+        out.put_low(u64::MAX, quotient as u32);
         out.put(0, 1);
         out.put_low(value, k);
     } else {
-        out.put_ones(RICE_QUOTIENT_CAP);
+        out.put_low(u64::MAX, RICE_QUOTIENT_CAP);
         let value_width = width(value);
         out.put(u64::from(value_width - 1), ESCAPE_WIDTH_BITS);
         out.put(value, value_width);

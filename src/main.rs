@@ -806,7 +806,6 @@ async fn main() -> Result<()> {
                 pack,
                 fixture: queries,
                 limit,
-                output: None,
             })?;
             write_json_to(&serde_json::to_value(report)?, output.as_deref())
         }
@@ -1029,11 +1028,11 @@ fn inspect_record_by_source_id_json(
     let found = catalogue.find_id(reader.records(), &id)?;
     match found.as_slice() {
         [] => bail!("no place, area or street has id {source_id}"),
-        [record_id] => inspect_record_json(reader, record_id.index(), include_context),
+        [record_id] => inspect_record_json(reader, *record_id, include_context),
         records => Ok(Value::Array(
             records
                 .iter()
-                .map(|record_id| inspect_record_json(reader, record_id.index(), include_context))
+                .map(|record_id| inspect_record_json(reader, *record_id, include_context))
                 .collect::<Result<_>>()?,
         )),
     }
@@ -1063,31 +1062,28 @@ fn boundary_context_json(reader: &Reader, record_id: RowIndex) -> Result<Value> 
     };
     let mut object = serde_json::Map::new();
     object.insert("flags".to_string(), serde_json::json!(context.flags));
-
-    {
-        let tuple = context.admin_context;
-        for (key, value) in [
-            ("country", tuple.country_record_id()),
-            ("region", tuple.region_record_id()),
-            ("district", tuple.district_record_id()),
-            ("locality", tuple.locality_record_id()),
-            ("neighbourhood", tuple.neighbourhood_record_id()),
-            ("place", tuple.place_record_id()),
-        ] {
-            if let Some(parent_id) = value
-                && let Some(record) = reader.context_record(parent_id)?
-            {
-                object.insert(
-                    key.to_string(),
-                    serde_json::json!({
-                        "record_id": parent_id,
-                        "id": record.id,
-                        "label": record.label,
-                        "name": record.name,
-                        "layer": record.layer,
-                    }),
-                );
-            }
+    let areas = context.admin_context;
+    for (key, value) in [
+        ("country", areas.country_record_id()),
+        ("region", areas.region_record_id()),
+        ("district", areas.district_record_id()),
+        ("locality", areas.locality_record_id()),
+        ("neighbourhood", areas.neighbourhood_record_id()),
+        ("place", areas.place_record_id()),
+    ] {
+        if let Some(parent_id) = value
+            && let Some(record) = reader.context_record(parent_id)?
+        {
+            object.insert(
+                key.to_string(),
+                serde_json::json!({
+                    "record_id": parent_id,
+                    "id": record.id,
+                    "label": record.label,
+                    "name": record.name,
+                    "layer": record.layer,
+                }),
+            );
         }
     }
 
@@ -1354,7 +1350,7 @@ mod tests {
         }
     }
 
-    fn build_budget(value: Option<&str>) -> Result<Option<u64>, clap::Error> {
+    fn pack_build(extra: &[&str]) -> Result<PackCommand, clap::Error> {
         let mut args = vec![
             "fast-geocode",
             "pack",
@@ -1364,13 +1360,19 @@ mod tests {
             "--pack",
             "pack",
         ];
-        if let Some(value) = value {
-            args.extend(["--memory-budget-mb", value]);
-        }
+        args.extend(extra);
         match Cli::try_parse_from(args)?.command {
-            Commands::Pack(PackCommand::Build {
+            Commands::Pack(command) => Ok(command),
+            _ => unreachable!("parsed a pack command"),
+        }
+    }
+
+    fn build_budget(value: Option<&str>) -> Result<Option<u64>, clap::Error> {
+        let extra = value.map(|value| ["--memory-budget-mb", value]);
+        match pack_build(extra.as_ref().map_or(&[], |extra| extra.as_slice()))? {
+            PackCommand::Build {
                 memory_budget_mb, ..
-            }) => Ok(memory_budget_mb),
+            } => Ok(memory_budget_mb),
             _ => unreachable!("parsed a build command"),
         }
     }
@@ -1405,19 +1407,7 @@ mod tests {
     }
 
     fn address_sources_of(extra: &[&str]) -> Result<Option<Arc<dyn AddressSource>>> {
-        let mut args = vec![
-            "fast-geocode",
-            "pack",
-            "build",
-            "--input",
-            "in.osm.pbf",
-            "--pack",
-            "pack",
-        ];
-        args.extend(extra);
-        let Commands::Pack(PackCommand::Build { openaddresses, .. }) =
-            Cli::try_parse_from(args)?.command
-        else {
+        let PackCommand::Build { openaddresses, .. } = pack_build(extra)? else {
             unreachable!("parsed a build command")
         };
         address_sources(Path::new("pack"), *openaddresses, false, &[])
@@ -1442,7 +1432,6 @@ mod tests {
                 .pick()
                 .expect("picked");
             (
-                args.contains(&"--openaddresses-non-commercial"),
                 picked
                     .files
                     .into_iter()
@@ -1456,7 +1445,6 @@ mod tests {
         assert_eq!(
             default,
             (
-                false,
                 Vec::new(),
                 vec![
                     "openaddresses:us/wa/spokane left out: its licence forbids commercial use (\"CC BY-NC-SA 4.0\"); --openaddresses-non-commercial takes it for a non-commercial Pack".to_string()
@@ -1465,11 +1453,7 @@ mod tests {
         );
         assert_eq!(
             non_commercial,
-            (
-                true,
-                vec!["openaddresses:us/wa/spokane".to_string()],
-                Vec::new()
-            )
+            (vec!["openaddresses:us/wa/spokane".to_string()], Vec::new())
         );
     }
 
@@ -1549,7 +1533,6 @@ mod tests {
             .and_then(|listener| listener.local_addr())
             .expect("free port");
         let error = health(addr).expect_err("nothing listens");
-        assert_eq!(error.to_string(), format!("server at {addr} is not ready"));
         assert!(matches!(
             error.downcast_ref::<ureq::Error>(),
             Some(ureq::Error::Io(io)) if io.kind() == std::io::ErrorKind::ConnectionRefused

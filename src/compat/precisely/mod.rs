@@ -24,63 +24,38 @@ pub(crate) use bulk::sweep;
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
-        .route("/v1/geocode", post(realtime::geocode).fallback(not_found))
-        .route(
-            "/v1/reverse-geocode",
-            post(realtime::reverse).fallback(not_found),
-        )
-        .route("/v1/lookup", post(realtime::lookup).fallback(not_found))
-        .route("/v1/verify", post(realtime::verify).fallback(not_found))
-        .route(
-            "/v1/autocomplete",
-            post(realtime::autocomplete).fallback(not_found),
-        )
-        .route(
-            "/v1/express-autocomplete",
-            post(realtime::autocomplete).fallback(not_found),
-        )
+        .route("/v1/geocode", post(realtime::geocode))
+        .route("/v1/reverse-geocode", post(realtime::reverse))
+        .route("/v1/lookup", post(realtime::lookup))
+        .route("/v1/verify", post(realtime::verify))
+        .route("/v1/autocomplete", post(realtime::autocomplete))
+        .route("/v1/express-autocomplete", post(realtime::autocomplete))
         .route(
             "/v2/express-autocomplete",
-            post(realtime::express_autocomplete_v2).fallback(not_found),
+            post(realtime::express_autocomplete_v2),
         )
         .route(
             "/v1/autocomplete/postal-city",
-            post(postal_city::postal_city).fallback(not_found),
+            post(postal_city::postal_city),
         )
         .route(
             "/v1/explain-addresscode",
-            post(explain::explain_addresscode).fallback(not_found),
+            post(explain::explain_addresscode),
         )
-        .route(
-            "/v1/proximity-search",
-            post(proximity::proximity_search).fallback(not_found),
-        )
-        .route(
-            "/v2/files/upload-url",
-            post(bulk::upload_url).fallback(not_found),
-        )
-        .route("/v2/files", get(bulk::list_files).fallback(not_found))
-        .route(
-            "/v2/files/{file_id}",
-            delete(bulk::delete_file).fallback(not_found),
-        )
-        .route(
-            "/v2/files/{file_id}/content",
-            put(bulk::put_content).fallback(not_found),
-        )
-        .route("/v2/bulk-geocode", post(bulk::geocode).fallback(not_found))
-        .route("/v2/bulk-verify", post(bulk::verify).fallback(not_found))
-        .route("/v2/bulk/jobs", get(bulk::list_jobs).fallback(not_found))
+        .route("/v1/proximity-search", post(proximity::proximity_search))
+        .route("/v2/files/upload-url", post(bulk::upload_url))
+        .route("/v2/files", get(bulk::list_files))
+        .route("/v2/files/{file_id}", delete(bulk::delete_file))
+        .route("/v2/files/{file_id}/content", put(bulk::put_content))
+        .route("/v2/bulk-geocode", post(bulk::geocode))
+        .route("/v2/bulk-verify", post(bulk::verify))
+        .route("/v2/bulk/jobs", get(bulk::list_jobs))
         .route(
             "/v2/bulk/jobs/{job_id}",
-            get(bulk::job_status)
-                .delete(bulk::cancel_job)
-                .fallback(not_found),
+            get(bulk::job_status).delete(bulk::cancel_job),
         )
-        .route(
-            "/v2/bulk/jobs/{job_id}/output",
-            get(bulk::output).fallback(not_found),
-        )
+        .route("/v2/bulk/jobs/{job_id}/output", get(bulk::output))
+        .method_not_allowed_fallback(not_found)
         .fallback(not_found)
 }
 
@@ -225,10 +200,6 @@ fn country_code(country: &str) -> String {
         }
     }
     country.to_string()
-}
-
-fn given(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 #[derive(Debug, Default, Deserialize)]

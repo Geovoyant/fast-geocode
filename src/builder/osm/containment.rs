@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     io::{BufWriter, Write},
     sync::Arc,
 };
@@ -9,8 +8,8 @@ use geo::MultiPolygon;
 use memmap2::Mmap;
 
 use crate::{
-    error::{IoPathExt, Result},
-    extsort::{Scratch, ScratchFile, flushed},
+    error::Result,
+    extsort::{Scratch, ScratchFile, flushed, mapped},
     geo::Extent,
     util::geo::{box_around, narrowest_box},
 };
@@ -290,21 +289,13 @@ pub(crate) fn intersects_box(shape: &[u8], bounds: [f64; 4]) -> bool {
 }
 
 pub(crate) fn extent(block: &[u8]) -> [f64; 4] {
-    let u32_at = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().expect("4 bytes"));
-    let f64_at = |at: usize| f64::from_le_bytes(block[at..at + 8].try_into().expect("8 bytes"));
-    let vertices = u32_at(0) as usize;
-    let coords_at = HEADER_BYTES + 8 * u32_at(4) as usize;
-    let (west, east) = (0..vertices)
-        .map(|index| {
-            let at = coords_at + 8 * index;
-            degrees(i32::from_le_bytes(
-                block[at..at + 4].try_into().expect("4 bytes"),
-            ))
-        })
+    let block = Block::of(block);
+    let (west, east) = (0..block.u32_at(0))
+        .map(|index| block.vertex(index)[0])
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), lon| {
             (lo.min(lon), hi.max(lon))
         });
-    [west, f64_at(16), east, f64_at(24)]
+    [west, block.lat_lo, east, block.lat_hi]
 }
 
 #[derive(Clone, Copy)]
@@ -423,14 +414,11 @@ pub(super) fn fixed_edges_between(
     bytes: &[u8],
     south: f64,
     north: f64,
-) -> impl Iterator<Item = (usize, [[i32; 2]; 2])> + '_ {
+) -> impl Iterator<Item = [[i32; 2]; 2]> + '_ {
     let block = Block::of(bytes);
-    block.edges_between(south, north).map(move |edge| {
-        (
-            edge,
-            [block.fixed_vertex(edge), block.fixed_vertex(edge + 1)],
-        )
-    })
+    block
+        .edges_between(south, north)
+        .map(move |edge| [block.fixed_vertex(edge), block.fixed_vertex(edge + 1)])
 }
 
 type SourceEdge = ((usize, usize), [[i32; 2]; 2]);
@@ -781,7 +769,10 @@ impl ShapeWriter {
 
     pub(crate) fn finish(self) -> Result<Shapes> {
         let file = flushed(self.file)?;
-        Shapes::map(file)
+        Ok(Shapes {
+            map: mapped(&file)?,
+            _file: file,
+        })
     }
 }
 
@@ -792,19 +783,6 @@ pub(crate) struct Shapes {
 }
 
 impl Shapes {
-    fn map(file: ScratchFile) -> Result<Self> {
-        let path = file.path().to_path_buf();
-        let map = if file.bytes() == 0 {
-            None
-        } else {
-            let read = File::open(&path).at("failed to open boundary shape file", &path)?;
-            // SAFETY: the file is this build's own scratch and is not
-            // written again while mapped.
-            Some(unsafe { Mmap::map(&read) }.at("failed to map boundary shape file", &path)?)
-        };
-        Ok(Self { map, _file: file })
-    }
-
     pub(crate) fn block(&self, shape: ShapeRef) -> Option<&[u8]> {
         let bytes = self.map.as_deref()?;
         let start = usize::try_from(shape.offset).ok()?;
@@ -814,12 +792,6 @@ impl Shapes {
     pub(crate) fn covers(&self, shape: ShapeRef, lon: f64, lat: f64) -> bool {
         self.block(shape)
             .is_some_and(|block| covers(block, lon, lat))
-    }
-}
-
-impl Drop for Shapes {
-    fn drop(&mut self) {
-        drop(self.map.take());
     }
 }
 

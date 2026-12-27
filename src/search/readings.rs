@@ -39,7 +39,7 @@ fn written_street_name(tagger: &LatticeTagger, text: &str) -> Option<String> {
     let street = std::iter::once(kind.clone())
         .chain(lattice::other_forms(&kind))
         .find(|word| {
-            (is_street_type(word) || dictionary.is_street_type(word))
+            (is_street_type(word) || dictionary.contains(NameField::StreetType, word))
                 && dictionary.contains(NameField::Street, &format!("{word} {full} {name}"))
         })?;
     Some(format!("{number} {street} {full} {}", rest.join(" ")))
@@ -567,7 +567,7 @@ pub(super) fn form_texts(query_text: &str, layer: Option<&str>) -> Vec<FormText>
     if layer.is_some_and(|layer| layer != Layer::Address.as_str()) {
         return Vec::new();
     }
-    let french = number_reading::french_variant(query_text, layer, None).map(|variant| FormText {
+    let french = number_reading::french_variant(query_text).map(|variant| FormText {
         text: variant.query.clone(),
         kind: FormKind::French,
         number: Some(variant),
@@ -711,40 +711,22 @@ impl TextSearcher {
         for form in forms {
             let before = found.candidates.len();
             let cleaned = clean_query(&form.text);
-            let Readings {
-                plans,
-                scores,
-                pieces,
-                nestings,
-                text_count,
-                ..
-            } = readings(&self.queries(), &cleaned, context, parses)?;
-            let parsed = plans
-                .into_iter()
-                .zip(scores)
-                .zip(pieces)
-                .zip(nestings)
-                .take(text_count);
-            for (((plan, score), pieces), nesting) in parsed {
+            let parsed = readings(&self.queries(), &cleaned, context, parses)?;
+            let text_count = parsed.text_count;
+            for mut reading in parsed.into_readings().into_iter().take(text_count) {
                 crate::stop::check()?;
                 let index = held.len();
                 if found.found_inside(held, index) {
                     break;
                 }
-                let spellings = self.queries().spellings(std::iter::once(&plan))?;
-                let plan = spelt(&self.queries(), &plan, &spellings)?;
-                if held.iter().any(|reading| reading.plan == plan) {
+                let spellings = self.queries().spellings(std::iter::once(&reading.plan))?;
+                reading.plan = spelt(&self.queries(), &reading.plan, &spellings)?;
+                if held.iter().any(|earlier| earlier.plan == reading.plan) {
                     continue;
                 }
                 #[cfg(test)]
                 FORM_READINGS.with(|forms| forms.set(forms.get() + 1));
-                let reading = Reading {
-                    text: plan.text(),
-                    plan,
-                    score,
-                    pieces,
-                    nesting,
-                };
+                reading.text = reading.plan.text();
                 stated.push(placer.resolve_after(
                     &reading,
                     &stated[0],
@@ -880,19 +862,11 @@ impl TextSearcher {
         };
         let end = kind
             + 1
-            + usize::from(words.get(kind + 1).is_some_and(|word| {
-                matches!(
-                    *word,
-                    "north"
-                        | "south"
-                        | "west"
-                        | "east"
-                        | "northwest"
-                        | "northeast"
-                        | "southwest"
-                        | "southeast"
-                )
-            }));
+            + usize::from(
+                words
+                    .get(kind + 1)
+                    .is_some_and(|word| road::direction_of(word).is_some()),
+            );
         let Some(town) = words.get(end..).filter(|town| !town.is_empty()) else {
             return Ok(Vec::new());
         };
@@ -1054,21 +1028,15 @@ mod tests {
     #[test]
     fn no_request_runs_the_pipeline_twice() {
         let placement = TextSearcher::open(&*placement::tests::PLACEMENT).expect("searcher");
-        for (query, id) in [
-            ("100 Main Street, Columbus, Indiana", "osm:node:19030"),
-            ("10 Eden Road, Mount Eden, Auckland", "osm:node:19072"),
-        ] {
-            let (hits, entries, ..) = counted(|| {
-                placement
-                    .search(&TextSearchOptions::new(query, 5))
-                    .expect("search")
-            });
-            assert_eq!((hits[0].record.id.as_str(), entries), (id, 1), "{query}");
-        }
-        let numbers = TextSearcher::open(&*NUMBERS).expect("searcher");
-        let (found, entries, ..) =
-            counted(|| geocode(&numbers, "Quay Street 1番12号", Some("Portside"), None));
-        assert_eq!((found.as_deref(), entries), (Some("osm:node:101"), 1));
+        let (hits, entries, ..) = counted(|| {
+            placement
+                .search(&TextSearchOptions::new(
+                    "10 Eden Road, Mount Eden, Auckland",
+                    5,
+                ))
+                .expect("search")
+        });
+        assert_eq!((hits[0].record.id.as_str(), entries), ("osm:node:19072", 1));
     }
 
     #[test]

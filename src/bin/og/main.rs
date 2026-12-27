@@ -277,7 +277,7 @@ fn build(
     };
     let pack = request.pack.clone();
     let mut job = BuildJob::start(request, Arc::new(home));
-    let interrupted = job.cancel_flag();
+    let interrupted = job.worker.cancel_flag();
     signal_hook::flag::register_conditional_shutdown(
         signal_hook::consts::SIGINT,
         130,
@@ -307,7 +307,7 @@ fn build(
                 printed += 1;
             }
         }
-        if let Some(outcome) = job.take() {
+        if let Some(outcome) = job.worker.take() {
             let built = match outcome {
                 Err(error) if job::cancelled(&error) => {
                     let resumable = resume::find(&pack)
@@ -686,8 +686,8 @@ mod tests {
             std::sync::Arc::clone(&progress),
         );
         while generations(&pack) == 0 {
-            if job.is_finished() {
-                let ended = job.take().map(|built| built.map(|_| ()));
+            if job.worker.is_finished() {
+                let ended = job.worker.take().map(|built| built.map(|_| ()));
                 panic!("the build ended before it made a generation: {ended:?}");
             }
             std::thread::yield_now();

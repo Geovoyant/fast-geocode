@@ -9,7 +9,7 @@ fn code(code: &str) -> CountryCode {
     CountryCode::parse(code).expect("country code")
 }
 
-fn entry(count: u64, country: &str) -> Entry {
+pub(super) fn entry(count: u64, country: &str) -> Entry {
     Entry {
         count,
         country: CountryCode::parse(country),
@@ -673,7 +673,7 @@ fn built_in_weights_read_common_address_shapes() {
         ),
         ("maximilianstr 5", vec![Street, HouseNumber]),
     ] {
-        assert_eq!(labels(&tagger.tag(query)), expected, "{query}");
+        assert_eq!(labels(&tagger.parse(query)[0].tokens), expected, "{query}");
     }
 }
 
@@ -696,14 +696,17 @@ fn a_query_ending_in_its_country_is_read_as_the_words_before_it_and_the_country(
         assert_eq!(reading.pieces.len(), reading.corrections.len());
         assert_eq!(reading.tokens.len(), 9);
     }
-    assert_eq!(
-        tagger.parse("canada"),
-        tagger.parse_tokens(&Tokens::new("canada"), N_BEST)
-    );
-    assert_eq!(
-        tagger.parse("670 king st w toronto"),
-        tagger.parse_tokens(&Tokens::new("670 king st w toronto"), N_BEST)
-    );
+    for query in ["canada", "670 king st w toronto"] {
+        assert_eq!(
+            tagger.parse(query),
+            tagger.parse_lattice(
+                &Tokens::new(query),
+                &lattice_of(&tagger, query),
+                N_BEST,
+                &[]
+            )
+        );
+    }
 }
 
 #[test]
@@ -750,10 +753,10 @@ fn a_number_after_the_number_sign_is_a_unit() {
 #[test]
 fn queries_without_words_tag_nothing() {
     let tagger = tagger();
-    assert!(tagger.tag("").is_empty());
+    assert!(tagger.parse("").is_empty());
     assert!(tagger.parse(" , ").is_empty());
     let empty = LatticeTagger::new(Dictionaries::empty(), Weights::built_in());
-    assert_eq!(empty.tag("670 king street").len(), 3);
+    assert_eq!(empty.parse("670 king street")[0].tokens.len(), 3);
 }
 
 #[test]
@@ -911,7 +914,7 @@ fn units_map_labels_back_to_tokens_and_written_words() {
         .map(|unit| (unit, unit + 1, Region))
         .collect::<Vec<_>>();
     segments.extend([(3, 7, Locality), (7, 8, HouseNumber)]);
-    let pieces = units.pieces(&segments);
+    let (pieces, _) = units.corrected_pieces(&segments, &[]);
     assert_eq!(
         pieces
             .iter()
@@ -931,7 +934,8 @@ fn units_map_labels_back_to_tokens_and_written_words() {
         (6, 7, Locality),
     ];
     let words = names
-        .pieces(&segments)
+        .corrected_pieces(&segments, &[])
+        .0
         .into_iter()
         .map(|piece| piece.token)
         .collect::<Vec<_>>();
@@ -939,7 +943,8 @@ fn units_map_labels_back_to_tokens_and_written_words() {
     let spaced = Units::of(&Tokens::new("100-0005 king st"));
     let segments = [(0, 2, Postcode), (2, 4, Street)];
     let words = spaced
-        .pieces(&segments)
+        .corrected_pieces(&segments, &[])
+        .0
         .into_iter()
         .map(|piece| piece.token)
         .collect::<Vec<_>>();
@@ -998,9 +1003,9 @@ fn every_token_of_the_normalized_query_gets_one_label_in_order() {
         "กรุงเทพมหานคร 10200",
     ] {
         let normalized = crate::util::fold::search_key(query).unwrap();
-        let tagged = tagger.tag(query);
         assert_eq!(
-            tagged
+            tagger.parse(query)[0]
+                .tokens
                 .iter()
                 .map(|tagged| tagged.token.as_str())
                 .collect::<String>(),

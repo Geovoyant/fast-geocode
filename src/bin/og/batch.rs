@@ -6,7 +6,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::Instant,
 };
 
@@ -14,12 +14,15 @@ use anyhow::Result;
 use fast_geocode::{
     api::Accuracy,
     batch::{
-        Column, GeocodeOptions, Observer, Row, cells, delimiter_of, detect_delimiter,
+        Column, GeocodeOptions, Observer, Row, cells, delimiter_of, detect_delimiter, join_cells,
         open_delimited, run_batch_geocode, unnamed_columns,
     },
 };
 
-use crate::engine::{Hit, name_of};
+use crate::{
+    engine::{Hit, name_of},
+    job::Worker,
+};
 
 pub(crate) const PREVIEW_ROWS: usize = 3;
 const LATEST_ROWS: usize = 8;
@@ -211,13 +214,8 @@ fn address_columns(headers: &[String]) -> Vec<bool> {
 }
 
 fn address(used: &[bool], row: &[String]) -> String {
-    used.iter()
-        .zip(row)
-        .filter(|(on, _)| **on)
-        .map(|(_, cell)| cell.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|cell| !cell.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ")
+    let cells = used.iter().zip(row).filter(|(on, _)| **on);
+    join_cells(cells.map(|(_, cell)| cell)).unwrap_or_default()
 }
 
 pub(crate) fn pasted_addresses(text: &str) -> (Vec<String>, String) {
@@ -529,39 +527,7 @@ pub(crate) struct Run {
     pub stats: Arc<RunStats>,
     pub started: Instant,
     pub output: PathBuf,
-    cancel: Arc<AtomicBool>,
-    handle: Option<JoinHandle<Result<()>>>,
-}
-
-impl Run {
-    pub(crate) fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-
-    pub(crate) fn is_finished(&self) -> bool {
-        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
-    }
-
-    pub(crate) fn take(&mut self) -> Option<Result<()>> {
-        if !self.is_finished() {
-            return None;
-        }
-        let handle = self.handle.take()?;
-        Some(
-            handle
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("the run stopped unexpectedly"))),
-        )
-    }
-}
-
-impl Drop for Run {
-    fn drop(&mut self) {
-        self.cancel();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
+    pub worker: Worker<()>,
 }
 
 pub(crate) struct BatchSession {
@@ -601,7 +567,6 @@ impl BatchSession {
         self.output = self.file.output_path();
         let output = self.output.clone();
         let stats = Arc::new(RunStats::default());
-        let cancel = Arc::new(AtomicBool::new(false));
         let options = GeocodeOptions {
             pack: Some(pack.to_path_buf()),
             input: self.file.path.clone(),
@@ -616,18 +581,21 @@ impl BatchSession {
                     .collect(),
             ],
             observer: Some(Arc::clone(&stats) as Arc<dyn Observer>),
-            cancel: Arc::clone(&cancel),
             ..GeocodeOptions::default()
         };
-        let handle =
-            thread::spawn(move || run_batch_geocode(&options).map(|_| ()).map_err(Into::into));
+        let worker = Worker::spawn("run", move |cancel| {
+            run_batch_geocode(&GeocodeOptions {
+                cancel: Arc::clone(cancel),
+                ..options
+            })?;
+            Ok(())
+        });
         self.summary = None;
         self.run = Some(Run {
             stats,
             started: Instant::now(),
             output,
-            cancel,
-            handle: Some(handle),
+            worker,
         });
     }
 

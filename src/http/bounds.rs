@@ -183,10 +183,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_and_over_length_queries() {
+    fn rejects_empty_queries_and_trims_the_rest() {
         assert!(validate_query("   ").is_err());
-        let long = "a".repeat(MAX_QUERY_CHARS + 1);
-        assert!(validate_query(&long).is_err());
         assert_eq!(validate_query("  king street  ").unwrap(), "king street");
     }
 

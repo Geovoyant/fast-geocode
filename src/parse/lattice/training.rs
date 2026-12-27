@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 use crate::{country::CountryCode, parse::types::Label};
 
 use super::{
-    FIELD_BREAKS, LatticeTagger, NUMERALS, Suppression, Tokens,
+    FIELD_BREAKS, NUMERALS,
     abbreviations::abbreviations,
     decode::{self, END, LABELS, Lattice, STATES, previous_states},
     forward_backward::{ForwardBackward, allowed, log_sum, span_edges, span_order},
@@ -15,14 +15,6 @@ use super::{
 pub(crate) use super::decode::Lattice as TrainingLattice;
 
 impl TrainingLattice {
-    pub(crate) fn for_training(
-        tagger: &LatticeTagger,
-        tokens: &Tokens,
-        suppression: &Suppression,
-    ) -> Self {
-        tagger.lattice(tokens, suppression)
-    }
-
     pub(crate) fn best_labels(&self, weights: &Weights) -> Vec<Label> {
         decode::best(self, weights, 1, None)
             .into_iter()
@@ -66,7 +58,6 @@ pub(crate) fn in_numerals(word: &str) -> String {
         .map(|character| {
             character
                 .to_digit(10)
-                .filter(|_| character.is_ascii_digit())
                 .and_then(|digit| digits[digit as usize])
                 .unwrap_or(character)
         })
@@ -330,7 +321,7 @@ impl ForwardBackward<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::dictionary::Dictionaries;
+    use super::super::{LatticeTagger, Suppression, Tokens, dictionary::Dictionaries};
     use super::*;
 
     #[test]

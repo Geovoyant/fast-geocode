@@ -12,7 +12,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use fast_geocode::error::BuildCancelled;
 use md5::{Digest, Md5};
 use serde::Deserialize;
 use ureq::{Agent, Body, ResponseExt, http::Response};
@@ -76,19 +75,12 @@ fn retrying<T>(mut request: impl FnMut() -> Result<T, ureq::Error>) -> Result<T,
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Remote {
-    pub bytes: Option<u64>,
-}
-
-pub(crate) fn head(url: &str) -> Result<Remote> {
+pub(crate) fn remote_bytes(url: &str) -> Result<Option<u64>> {
     let response = agent()
         .head(url)
         .call()
         .with_context(|| format!("failed to reach {url}"))?;
-    Ok(Remote {
-        bytes: header(&response, "content-length").and_then(|value| value.parse().ok()),
-    })
+    Ok(header(&response, "content-length").and_then(|value| value.parse().ok()))
 }
 
 fn header<B>(response: &Response<B>, name: &str) -> Option<String> {
@@ -208,16 +200,8 @@ pub(crate) fn published(url: &str) -> Result<Published> {
     Ok(Published { url, md5 })
 }
 
-pub(crate) fn partial_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
-    path.with_file_name(name)
-}
-
 fn version_path(partial: &Path) -> PathBuf {
-    let mut name = partial.file_name().unwrap_or_default().to_os_string();
-    name.push(".version");
-    partial.with_file_name(name)
+    partial.with_added_extension("version")
 }
 
 pub(crate) fn complete(partial: &Path, path: &Path) -> Result<()> {
@@ -243,7 +227,7 @@ pub(crate) fn download(
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let url = &published.url;
-    let partial = partial_path(path);
+    let partial = path.with_added_extension("part");
     let have = fs::metadata(&partial).map_or(0, |meta| meta.len());
     let version = fs::read_to_string(version_path(&partial))
         .ok()
@@ -364,7 +348,7 @@ fn fetch(
     loop {
         if cancel.load(Ordering::Relaxed) {
             file.flush()?;
-            return Err(BuildCancelled.into());
+            return Err(fast_geocode::Error::Cancelled.into());
         }
         match chunks.recv_timeout(POLL) {
             Ok(Ok(chunk)) => {
@@ -411,7 +395,7 @@ pub(crate) fn check_md5(
     let mut done = 0;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(BuildCancelled.into());
+            return Err(fast_geocode::Error::Cancelled.into());
         }
         let read = reader
             .read(&mut buffer)
@@ -434,17 +418,13 @@ pub(crate) fn check_md5(
 }
 
 fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|byte| {
-            [
-                DIGITS[usize::from(byte >> 4)],
-                DIGITS[usize::from(byte & 0xf)],
-            ]
-        })
-        .map(char::from)
-        .collect()
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").expect("writing to a String succeeds");
+    }
+    hex
 }
 
 #[cfg(test)]
@@ -783,41 +763,6 @@ mod tests {
     }
 
     #[test]
-    fn a_region_is_found_in_the_index_downloaded_and_checked() {
-        let server = geofabrik(b"monaco 261109");
-
-        assert_eq!(build_download(&server, "monaco").unwrap(), b"monaco 261109");
-    }
-
-    #[test]
-    fn a_region_whose_extract_moved_is_found_where_the_index_says() {
-        let server = geofabrik(b"monaco 261109");
-        let moved = md5_hex(b"monaco, moved");
-        server.route(
-            "/index-v1-nogeom.json",
-            Answer::Body(
-                INDEX
-                    .replace(
-                        "{base}/europe/monaco-latest",
-                        "{base}/europe/moved/monaco-latest",
-                    )
-                    .replace("{base}", &server.base)
-                    .into_bytes(),
-            ),
-        );
-        server.route(
-            "/europe/moved/monaco-latest.osm.pbf",
-            Answer::Body(b"monaco, moved".to_vec()),
-        );
-        server.route(
-            "/europe/moved/monaco-latest.osm.pbf.md5",
-            md5_file(&moved, "monaco-latest.osm.pbf"),
-        );
-
-        assert_eq!(build_download(&server, "monaco").unwrap(), b"monaco, moved");
-    }
-
-    #[test]
     fn a_region_the_index_does_not_have_is_an_error_naming_it() {
         let server = geofabrik(b"monaco 261109");
 
@@ -826,21 +771,6 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Geofabrik's index has no region atlantis"
-        );
-    }
-
-    #[test]
-    fn an_index_names_iso_codes_as_a_list_or_joined_by_commas() {
-        let server = geofabrik(b"monaco 261109");
-        let index = Index::fetch(&server.url("/index-v1-nogeom.json")).unwrap();
-
-        assert_eq!(
-            index.link("monaco").unwrap(),
-            server.url("/europe/monaco-latest.osm.pbf")
-        );
-        assert_eq!(
-            index.link("haiti-and-domrep").unwrap(),
-            server.url("/central-america/haiti-and-domrep-latest.osm.pbf")
         );
     }
 

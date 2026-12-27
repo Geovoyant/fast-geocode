@@ -403,32 +403,11 @@ fn preflight(
     plan
 }
 
-pub fn plan_build(
-    input_bytes: u64,
-    imported_rows: u64,
-    scratch: &Path,
-    output: &Path,
-    budget_override: Option<usize>,
-    scratch_budget: Option<u64>,
-    force: bool,
-) -> Result<BuildPlan> {
-    plan_build_holding(
-        input_bytes,
-        imported_rows,
-        scratch,
-        output,
-        budget_override,
-        scratch_budget,
-        force,
-        None,
-    )
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is a separate input to the plan"
 )]
-pub(crate) fn plan_build_holding(
+pub fn plan_build(
     input_bytes: u64,
     imported_rows: u64,
     scratch: &Path,
@@ -476,13 +455,22 @@ mod tests {
     fn a_build_that_cannot_fit_stops_unless_forced() {
         let scratch = std::env::temp_dir();
         let budget = Some(MIN_BUDGET_BYTES);
-        let error =
-            plan_build(u64::MAX / 8, 0, &scratch, &scratch, budget, None, false).unwrap_err();
-        let message = format!("{error:#}");
+        let plan = |force| {
+            plan_build(
+                u64::MAX / 8,
+                0,
+                &scratch,
+                &scratch,
+                budget,
+                None,
+                force,
+                None,
+            )
+        };
+        let message = format!("{:#}", plan(false).unwrap_err());
         assert!(message.contains("--force"), "{message}");
         assert!(message.contains("disk"), "{message}");
-        let plan =
-            plan_build(u64::MAX / 8, 0, &scratch, &scratch, budget, None, true).expect("forced");
+        let plan = plan(true).expect("forced");
         assert!(plan.forced);
         assert_eq!(plan.shortfalls.len(), 1, "{:?}", plan.shortfalls);
         assert!(
@@ -497,8 +485,8 @@ mod tests {
     #[test]
     fn a_scratch_budget_caps_the_disk_a_build_may_use() {
         let scratch = std::env::temp_dir();
-        let error =
-            plan_build(1 << 30, 0, &scratch, &scratch, None, Some(1 << 20), false).unwrap_err();
+        let cap = Some(1 << 20);
+        let error = plan_build(1 << 30, 0, &scratch, &scratch, None, cap, false, None).unwrap_err();
         assert!(
             format!("{error:#}").contains("--scratch-budget-mb"),
             "{error:#}"
@@ -508,13 +496,15 @@ mod tests {
     #[test]
     fn a_small_build_gets_a_derived_budget_and_every_cpu() {
         let scratch = std::env::temp_dir();
-        let plan = plan_build(1 << 20, 0, &scratch, &scratch, None, None, false).expect("plan");
+        let plan_with = |budget| {
+            plan_build(1 << 20, 0, &scratch, &scratch, budget, None, false, None).expect("plan")
+        };
+        let plan = plan_with(None);
         assert!(plan.memory_budget_derived);
         assert!(plan.memory_budget_bytes >= MIN_BUDGET_BYTES as u64);
         assert_eq!(plan.threads, worker_threads(&plan.resources));
         assert!(plan.sorter_bytes <= MAX_DERIVED_BUDGET_BYTES as u64);
-        let set =
-            plan_build(1 << 20, 0, &scratch, &scratch, Some(64 << 20), None, false).expect("plan");
+        let set = plan_with(Some(64 << 20));
         assert_eq!(set.memory_budget_bytes, 64 << 20);
         assert_eq!(set.sorter_bytes, 64 << 20);
         assert!(!set.memory_budget_derived);
@@ -574,34 +564,6 @@ mod tests {
     }
 
     #[test]
-    fn the_planet_is_estimated_at_its_own_counts_not_germanys_density() {
-        let planet = preflight(machine(28), 24, 95_631_115_419, 0, None);
-        let items = &planet.items;
-        assert_eq!(
-            (
-                items.needed_nodes,
-                items.kept_ways,
-                items.records,
-                items.addresses,
-                items.streets
-            ),
-            (
-                1_646_327_702,
-                156_619_174,
-                269_486_139,
-                173_821_696,
-                56_214_445
-            )
-        );
-        assert!(
-            planet.shared_disk_needed_bytes < 80_000_000_000,
-            "{} MiB",
-            planet.shared_disk_needed_bytes >> 20
-        );
-        assert_eq!(planet.output_disk_needed_bytes, 27_487_586_178);
-    }
-
-    #[test]
     fn a_small_input_is_estimated_at_germanys_density() {
         let items = preflight(machine(28), 24, 1_000_000_000, 0, None).items;
         assert_eq!(
@@ -618,7 +580,14 @@ mod tests {
 
     #[test]
     fn an_input_larger_than_the_planet_is_estimated_at_the_planets_density() {
-        let items = preflight(machine(28), 24, 2 * 95_631_115_419, 0, None).items;
+        let plan = preflight(machine(28), 24, 2 * 95_631_115_419, 0, None);
+        assert!(
+            plan.shared_disk_needed_bytes < 2 * 80_000_000_000,
+            "{} MiB",
+            plan.shared_disk_needed_bytes >> 20
+        );
+        assert_eq!(plan.output_disk_needed_bytes, 2 * 27_487_586_178);
+        let items = plan.items;
         assert_eq!(
             (
                 items.needed_nodes,

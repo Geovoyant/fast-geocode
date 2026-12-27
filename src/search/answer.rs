@@ -764,7 +764,7 @@ impl TextSearcher {
                 continue;
             }
             let precision = Precision::of(hit, asks_number);
-            let mut label = label_words(&hit.record);
+            let mut label = search_words(&hit.record.label);
             label.extend(own_codes(&self.pack, hit.record_id));
             let own = table.by_row(hit.record_id)?;
             let beyond = stand_ins.beyond(
@@ -877,7 +877,7 @@ fn mark_place(hit: &mut TextSearchHit) {
 }
 
 fn carried_words(pack: &pack::Reader, hit: &TextSearchHit) -> Result<Vec<String>> {
-    let mut words = label_words(&hit.record);
+    let mut words = search_words(&hit.record.label);
     words.extend(name_words(pack, hit.record_id)?);
     Ok(words)
 }
@@ -885,11 +885,7 @@ fn carried_words(pack: &pack::Reader, hit: &TextSearchHit) -> Result<Vec<String>
 fn name_words(pack: &pack::Reader, record: RowIndex) -> Result<Vec<String>> {
     let mut words = Vec::new();
     for name in pack.records().names(record)? {
-        words.extend(
-            search_key(&name)
-                .iter()
-                .flat_map(|name| name.split_whitespace().map(str::to_string)),
-        );
+        words.extend(search_words(&name));
     }
     Ok(words)
 }
@@ -898,7 +894,7 @@ fn place_as_written(plan: &QueryPlan) -> QueryPlan {
     let mut plan = plan.clone();
     if let Some(label) = plan
         .subject_part
-        .0
+        .label
         .filter(|label| *label == Label::Locality)
     {
         let words = std::mem::take(&mut plan.subject)
@@ -912,7 +908,7 @@ fn place_as_written(plan: &QueryPlan) -> QueryPlan {
                 words,
                 corrected: None,
                 respelt: false,
-                split: plan.subject_part.1.0,
+                split: plan.subject_part.split,
             },
         );
     }
@@ -925,7 +921,7 @@ fn asks_beyond(
     named: impl Fn(&String) -> bool,
 ) -> Vec<String> {
     let street_or_poi = matches!(
-        plan.subject_part.0,
+        plan.subject_part.label,
         Some(Label::Street | Label::Other) | None
     );
     let asked = plan

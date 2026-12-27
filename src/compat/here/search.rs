@@ -473,13 +473,6 @@ pub(super) fn shows(params: &Params, value: &str) -> bool {
         .is_some_and(|show| show.split(',').any(|shown| shown.trim() == value))
 }
 
-pub(super) fn first_language(list: &str) -> Option<String> {
-    list.split(',')
-        .map(str::trim)
-        .find(|code| !code.is_empty())
-        .map(str::to_string)
-}
-
 impl Reverse {
     fn read(params: &Params, max_limit: usize) -> Result<Self, Gs7Error> {
         let (center, radius_m) = location(params.get("at"), params.get("in"))?;

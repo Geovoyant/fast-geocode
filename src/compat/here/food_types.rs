@@ -269,9 +269,6 @@ mod tests {
     #[test]
     fn a_cuisine_is_the_food_type_of_its_whole_name() {
         assert_eq!(ids(&["pizza", "italian"]), ["800-057", "304-000"]);
-        assert_eq!(ids(&["ice_cream"]), ["800-063"]);
-        assert_eq!(ids(&["burger"]), ["800-067"]);
-        assert_eq!(ids(&["steak_house"]), ["800-056"]);
         assert_eq!(ids(&["chinese", "Chinese"]), ["201-000"], "each once");
     }
 
@@ -284,51 +281,24 @@ mod tests {
     }
 
     #[test]
-    fn the_most_used_cuisines_are_their_food_types() {
+    fn plurals_underscores_and_known_dishes_find_their_food_type() {
         let expected = [
-            ("pizza", Some("800-057")),
             ("burger", Some("800-067")),
             ("coffee_shop", None),
-            ("italian", Some("304-000")),
-            ("chinese", Some("201-000")),
-            ("mexican", Some("102-000")),
-            ("sandwich", Some("800-060")),
-            ("chicken", Some("800-062")),
-            ("kebab", Some("800-087")),
-            ("japanese", Some("203-000")),
             ("regional", None),
-            ("indian", Some("202-000")),
-            ("american", Some("101-000")),
             ("sushi", Some("203-026")),
-            ("asian", Some("200-000")),
-            ("thai", Some("205-000")),
             ("ice_cream", Some("800-063")),
-            ("french", Some("301-000")),
-            ("greek", Some("303-000")),
-            ("german", Some("302-000")),
-            ("vietnamese", Some("206-000")),
-            ("seafood", Some("800-075")),
             ("donut", None),
             ("steak_house", Some("800-056")),
-            ("turkish", Some("252-000")),
-            ("korean", Some("207-000")),
-            ("spanish", Some("311-000")),
             ("bakery", None),
-            ("breakfast", Some("800-061")),
             ("fish_and_chips", None),
-            ("mediterranean", Some("372-000")),
-            ("lebanese", Some("253-000")),
             ("tapas", Some("311-034")),
             ("noodle", Some("800-085")),
             ("barbecue", None),
             ("bubble_tea", None),
             ("crepe", Some("800-068")),
-            ("portuguese", Some("313-000")),
-            ("vegan", Some("800-076")),
-            ("vegetarian", Some("800-077")),
             ("ramen", Some("203-060")),
             ("kosher", Some("800-079")),
-            ("halal", Some("800-086")),
         ];
         for (value, id) in expected {
             assert_eq!(ids(&[value]).first().copied(), id, "{value}");

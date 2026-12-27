@@ -123,9 +123,6 @@ impl StructuredSearch<'_> {
             .into_iter()
             .flat_map(|street| structured.street_lists(&street, &countries))
             .collect::<Vec<_>>();
-        if !lists.is_empty() && lists.iter().all(|list| list.len() == 0) {
-            return Ok(Vec::new());
-        }
         let mut supported = Vec::new();
         for list in &lists {
             self.list_support(structured, list, &places, &mut supported);
@@ -426,9 +423,7 @@ impl StructuredSearch<'_> {
         ranking: &Ranking,
         docs: &[DocId],
     ) -> Result<Option<TextSearchHit>> {
-        let Some(number) = plan.house_number.as_ref().map(|number| number.base) else {
-            return Ok(None);
-        };
+        let number = plan.house_number.as_ref().expect("a numbered reading").base;
         let (lower, higher) =
             self.structured_neighbours(plan, ranking, docs, number, NEIGHBOUR_DOCUMENTS)?;
         let side = |neighbour: &Neighbour| neighbour.number % 2 == number % 2;
@@ -743,9 +738,7 @@ impl StructuredSearch<'_> {
         ranking: &Ranking,
         tied: &[DocId],
     ) -> Result<DocId> {
-        let Some(&first) = tied.first() else {
-            return Err(Error::Inconsistent("a spot with no document".into()));
-        };
+        let first = tied[0];
         if tied.len() < 2 {
             return Ok(first);
         }

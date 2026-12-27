@@ -342,10 +342,10 @@ pub(super) fn resolve_group(mut places: Vec<Place>) -> Vec<Place> {
 }
 
 fn one_place(leader: &Place, member: &Place, point: [f64; 2]) -> bool {
-    if conflict(leader, member) {
+    let (own, theirs) = (&leader.record, &member.record);
+    if conflicting_addresses(own, theirs) || conflicting_identifiers(leader, member) {
         return false;
     }
-    let (own, theirs) = (&leader.record, &member.record);
     let kind = own.category == theirs.category;
     let item = own.wikidata.is_some() && own.wikidata == theirs.wikidata;
     let covers = |outline: &Option<Vec<u8>>, [lon, lat]: [f64; 2]| {
@@ -391,14 +391,15 @@ pub(in crate::builder) fn same_imported_place(
     else {
         return false;
     };
-    let folded = crate::util::fold::search_key;
     let shared_brand = own
         .brand
         .as_ref()
         .zip(theirs.brand.as_ref())
         .is_some_and(|(a, b)| match (a.wikidata, b.wikidata) {
             (Some(a), Some(b)) => a == b,
-            _ => folded(&a.name).is_some_and(|brand| folded(&b.name).as_ref() == Some(&brand)),
+            _ => search_key(&a.name)
+                .zip(search_key(&b.name))
+                .is_some_and(|(a, b)| a == b),
         });
     let different_branch = own
         .address
@@ -409,19 +410,19 @@ pub(in crate::builder) fn same_imported_place(
                 || a.unit
                     .as_deref()
                     .zip(b.unit.as_deref())
-                    .is_some_and(|(a, b)| folded(a) != folded(b))
+                    .is_some_and(|(a, b)| search_key(a) != search_key(b))
         });
     if different_branch {
         return false;
     }
-    let same_name = folded(&own.name).is_some_and(|name| {
+    let same_name = search_key(&own.name).is_some_and(|name| {
         std::iter::once(&theirs.name)
             .chain(&theirs.alt_names)
-            .any(|other| folded(other).as_ref() == Some(&name))
-    }) || folded(&theirs.name).is_some_and(|name| {
+            .any(|other| search_key(other).as_ref() == Some(&name))
+    }) || search_key(&theirs.name).is_some_and(|name| {
         own.alt_names
             .iter()
-            .any(|other| folded(other).as_ref() == Some(&name))
+            .any(|other| search_key(other).as_ref() == Some(&name))
     });
     if same_name && shared_brand && distance <= 15.0 {
         return true;
@@ -451,10 +452,6 @@ pub(in crate::builder) fn same_imported_place(
     let shared_address = address_match == Some(true);
     ((same_phone || shared_address) && (same_name || shared_brand))
         || (same_phone && shared_address)
-}
-
-fn conflict(leader: &Place, member: &Place) -> bool {
-    conflicting_addresses(&leader.record, &member.record) || conflicting_identifiers(leader, member)
 }
 
 fn conflicting_addresses(own: &PoiRecord, theirs: &PoiRecord) -> bool {
@@ -731,11 +728,7 @@ pub(crate) fn emit_poi(candidate: &PoiCandidate, out: &mut Emitted) {
         brand: brand(tags),
         details: PoiDetails {
             contact: contact(tags),
-            opening_hours: tags
-                .get("opening_hours")
-                .map(|hours| hours.trim())
-                .filter(|hours| !hours.is_empty())
-                .map(str::to_string),
+            opening_hours: tags.get("opening_hours").cloned(),
             extent: candidate
                 .outline
                 .as_deref()
@@ -794,6 +787,7 @@ fn poi_name(tags: &BTreeMap<String, String>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::builder::osm::test_pbf::tag_map;
+    use crate::http::test_records;
 
     fn emit(pairs: &[(&str, &str)]) -> Emitted {
         let mut out = Emitted::default();
@@ -822,21 +816,7 @@ mod tests {
 
     fn place(id: i64, category: &str, lon: f64) -> Place {
         Place {
-            record: PoiRecord {
-                alt_names: Vec::new(),
-                name: "De Pindol".to_string(),
-                category: category.to_string(),
-                address: None,
-                geometry: point_geometry(lon, LAT),
-                location_precision: LocationPrecision::Point,
-                source: SourceProvenance::osm(ObjectType::Node, id),
-                prominence: Default::default(),
-                wikidata: None,
-                brand: None,
-                details: None,
-                gers_aliases: Vec::new(),
-                aliases: Vec::new(),
-            },
+            record: test_records::poi(id, "De Pindol", category, [lon, LAT]),
             identity: Identity {
                 nodes: vec![id],
                 ..Identity::default()
@@ -866,18 +846,7 @@ mod tests {
     }
 
     fn at(mut place: Place, number: &str, street: &str) -> Place {
-        place.record.address = Some(AddressComponents {
-            block_number_len: None,
-            number: number.to_string(),
-            street: Some(street.to_string()),
-            place: None,
-            unit: None,
-            locality: None,
-            areas: Vec::new(),
-            region: None,
-            postcode: None,
-            country: None,
-        });
+        place.record.address = Some(test_records::address(number, street));
         place
     }
 
@@ -1340,7 +1309,7 @@ mod tests {
                 ("phone", " +31 (0)50 123-4567 "),
                 ("website", "HTTP://www.Shell.nl/Stations/"),
                 ("email", "Peize@Shell.nl"),
-                ("opening_hours", " Mo-Fr 08:00-18:00;  Sa 09:00-13:00 "),
+                ("opening_hours", "Mo-Fr 08:00-18:00; Sa 09:00-13:00"),
             ]),
             Some(PoiDetails {
                 access: Vec::new(),
@@ -1350,7 +1319,7 @@ mod tests {
                     website: Some("HTTP://www.Shell.nl/Stations/".into()),
                     email: Some("Peize@Shell.nl".into()),
                 }),
-                opening_hours: Some("Mo-Fr 08:00-18:00;  Sa 09:00-13:00".into()),
+                opening_hours: Some("Mo-Fr 08:00-18:00; Sa 09:00-13:00".into()),
                 extent: None,
                 cuisine: Vec::new(),
             })
@@ -1407,7 +1376,6 @@ mod tests {
                 ("contact:website", "shell nl"),
                 ("email", "shell.nl"),
                 ("contact:email", "@"),
-                ("opening_hours", "  "),
             ]),
             None
         );

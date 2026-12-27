@@ -8,8 +8,7 @@ use axum::{
 use serde_json::{Value, json};
 
 use crate::geo::Entrance;
-use crate::geo::point_geometry;
-use crate::http::test_records::{address, place, poi};
+use crate::http::test_records::{address, house, place, poi};
 use crate::{
     compat::{decode_id, encode_parts},
     confidence::{FEATURES, Model},
@@ -121,14 +120,8 @@ fn write_pack(dir: &Path) {
     };
     let address = |address: AddressComponents, lon, id, access| {
         Record::from(AddressRecord {
-            building: None,
             access,
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address,
-            geometry: point_geometry(lon, 43.0),
-            location_precision: LocationPrecision::Point,
-            source: SourceProvenance::osm(ObjectType::Node, id),
+            ..house(id, [lon, 43.0], address)
         })
     };
     writer
@@ -743,9 +736,8 @@ fn here_reads_xko_as_kosovo() {
 }
 
 #[test]
-fn here_geocode_accepts_show_address_usage_though_its_refusal_omits_it() {
+fn here_geocode_accepts_show_address_usage() {
     assert!(super::check_show(Some("addressUsage"), &super::GEOCODE_SHOW).is_ok());
-    assert!(!super::GEOCODE_SHOW.contains(&"addressUsage"));
 }
 
 #[tokio::test]

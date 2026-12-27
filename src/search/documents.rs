@@ -35,7 +35,7 @@ impl<'a> Documents<'a> {
             }
             let ord = ord as u32;
             let segment = searcher.segment_reader(ord);
-            let columns = segment_columns(self.columns, searcher, ord)?;
+            let columns = segment_columns(self.columns, segment)?;
             let index = segment.inverted_index(self.queries.fields.address_number)?;
             let mut postings = Vec::new();
             for text in &terms {

@@ -11,12 +11,12 @@ use crate::{
     },
     iso,
     record::{Layer, labels::unit_label},
+    util::text,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Product {
-    #[default]
     Geocode,
     Verify,
 }
@@ -628,7 +628,7 @@ impl Feature {
             .or(properties.street_postcode.as_ref());
         let zip_plus_four = postcode.and_then(|postcode| {
             (self.country_code() == Some("US"))
-                .then(|| usps::zip_plus_four(postcode))
+                .then(|| text::zip_plus_four(postcode))
                 .flatten()
         });
         let (postal_code, postal_code_ext) = match zip_plus_four {
@@ -755,16 +755,12 @@ impl Feature {
         if style == Style::Postal {
             self.restate_postal(&mut candidate, us.as_ref());
         }
-        for (key, value) in [
-            ("BLOCK", &properties.tiger_block),
-            ("BLOCK_2010", &properties.tiger_block_2010),
-            ("BLOCK_LEFT", &properties.tiger_block_left),
-            ("BLOCK_RIGHT", &properties.tiger_block_right),
-        ] {
-            if let Some(value) = value {
-                candidate.custom_fields.insert(key, value.clone());
-            }
-        }
+        candidate.insert_present([
+            ("BLOCK", properties.tiger_block.clone()),
+            ("BLOCK_2010", properties.tiger_block_2010.clone()),
+            ("BLOCK_LEFT", properties.tiger_block_left.clone()),
+            ("BLOCK_RIGHT", properties.tiger_block_right.clone()),
+        ]);
         if let Some(range) = properties.tiger_range {
             let (low, high) = range.bounds();
             candidate.custom_fields.extend([
@@ -782,7 +778,6 @@ impl Feature {
                 candidate.custom_fields.insert("REC_TYPE", "T".into());
             }
         }
-        let context = &properties.context;
         if let Some(state) = context
             .region
             .as_ref()
@@ -849,10 +844,7 @@ impl Feature {
             .as_ref()
             .and_then(|city| city.short_name.clone().or_else(|| city.long_name.clone()));
         let (name, kind) = self.street_name_and_suffix_type(us).unzip();
-        let point = candidate
-            .location
-            .as_ref()
-            .map(|location| location.feature.geometry.coordinates);
+        let [lon, lat] = self.geometry.coordinates;
         let restated = [
             ("ADDRLINE_SHORT", address.formatted_street_address.clone()),
             ("LASTLINE_SHORT", address.formatted_location_address.clone()),
@@ -870,7 +862,7 @@ impl Feature {
             ),
             (
                 GEOHASH,
-                point.map(|[lon, lat]| crate::util::geo::geohash(lat, lon, GEOHASH_CHARS)),
+                Some(crate::util::geo::geohash(lat, lon, GEOHASH_CHARS)),
             ),
         ];
         candidate.insert_present(restated);
@@ -1238,11 +1230,7 @@ impl Candidate {
         .into_iter()
         .filter_map(|(key, name)| Some((name, self.custom_fields.get(key)?)))
         .collect::<BTreeMap<_, _>>();
-        let custom_fields = if custom_fields.is_empty() {
-            String::new()
-        } else {
-            serde_json::json!(custom_fields).to_string()
-        };
+        let custom_fields = serde_json::json!(custom_fields).to_string();
         let cells = vec![
             self.score
                 .map(|score| score.to_string())
@@ -1594,26 +1582,25 @@ mod tests {
 
     #[test]
     fn a_zip_plus_four_comes_apart() {
-        assert_eq!(usps::zip_plus_four("12180-8371"), Some(("12180", "8371")));
-        assert_eq!(usps::zip_plus_four("12180"), None);
-        assert_eq!(usps::zip_plus_four("1218-08371"), None);
-        assert_eq!(usps::zip_plus_four("12180-837"), None);
-        assert_eq!(usps::zip_plus_four("M5X 1A9"), None);
-        assert_eq!(usps::zip_plus_four("ABCDE-FGHI"), None);
+        assert_eq!(text::zip_plus_four("12180-8371"), Some(("12180", "8371")));
+        assert_eq!(text::zip_plus_four("12180"), None);
+        assert_eq!(text::zip_plus_four("1218-08371"), None);
+        assert_eq!(text::zip_plus_four("12180-837"), None);
+        assert_eq!(text::zip_plus_four("M5X 1A9"), None);
+        assert_eq!(text::zip_plus_four("ABCDE-FGHI"), None);
     }
 
     #[test]
     fn a_label_splits_into_street_and_location_lines() {
-        let split = |label, name, unit| split_label(label, name, unit);
         assert_eq!(
-            split("10 King Street, Toronto, M5V 1A1", "10 King Street", None),
+            split_label("10 King Street, Toronto, M5V 1A1", "10 King Street", None),
             (
                 "10 King Street".to_string(),
                 Some("Toronto, M5V 1A1".to_string())
             )
         );
         assert_eq!(
-            split(
+            split_label(
                 "100 King Street West, Unit 5, ON, M5X 1A9",
                 "100 King Street West",
                 Some("5")
@@ -1624,7 +1611,7 @@ mod tests {
             )
         );
         assert_eq!(
-            split(
+            split_label(
                 "100 King Street West, Unit 5",
                 "100 King Street West",
                 Some("5")
@@ -1632,7 +1619,7 @@ mod tests {
             ("100 King Street West, Unit 5".to_string(), None)
         );
         assert_eq!(
-            split(
+            split_label(
                 "10 King Street, Flat 2, London",
                 "10 King Street",
                 Some("Flat 2")
@@ -1643,7 +1630,7 @@ mod tests {
             )
         );
         assert_eq!(
-            split(
+            split_label(
                 "100 King Street West, Toronto 5",
                 "100 King Street West",
                 Some("7")
@@ -1654,7 +1641,7 @@ mod tests {
             )
         );
         assert_eq!(
-            split(
+            split_label(
                 "King Street West 200-298 even, Toronto",
                 "King Street West",
                 None
@@ -1662,7 +1649,7 @@ mod tests {
             ("King Street West".to_string(), None)
         );
         assert_eq!(
-            split("Main Street", "Main Street", None),
+            split_label("Main Street", "Main Street", None),
             ("Main Street".to_string(), None)
         );
     }

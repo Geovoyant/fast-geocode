@@ -142,8 +142,63 @@ pub(crate) struct BuildJob {
     pub progress: Arc<Progress>,
     pack: PathBuf,
     extracts: Vec<PathBuf>,
+    pub worker: Worker<Built>,
+}
+
+pub(crate) struct Worker<T> {
+    name: &'static str,
     cancel: Arc<AtomicBool>,
-    handle: Option<JoinHandle<Result<Built>>>,
+    handle: Option<JoinHandle<Result<T>>>,
+}
+
+impl<T: Send + 'static> Worker<T> {
+    pub(crate) fn spawn(
+        name: &'static str,
+        work: impl FnOnce(&Arc<AtomicBool>) -> Result<T> + Send + 'static,
+    ) -> Self {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        Self {
+            name,
+            cancel,
+            handle: Some(thread::spawn(move || work(&flag))),
+        }
+    }
+}
+
+impl<T> Worker<T> {
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub(crate) fn take(&mut self) -> Option<Result<T>> {
+        if !self.is_finished() {
+            return None;
+        }
+        let handle = self.handle.take()?;
+        Some(
+            handle
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the {} stopped unexpectedly", self.name))),
+        )
+    }
+}
+
+impl<T> Drop for Worker<T> {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Progress {
@@ -198,62 +253,28 @@ impl BuildJob {
     }
 
     pub(crate) fn spawn(request: BuildRequest, home: Arc<Home>, progress: Arc<Progress>) -> Self {
-        let cancel = Arc::new(AtomicBool::new(false));
         let pack = request.pack.clone();
         let extracts = request
             .inputs
             .iter()
             .map(|input| input.extract.clone())
             .collect();
-        let handle = {
+        let worker = {
             let progress = Arc::clone(&progress);
-            let cancel = Arc::clone(&cancel);
-            thread::spawn(move || run(&request, &home, &progress, &cancel))
+            Worker::spawn("build", move |cancel| {
+                run(&request, &home, &progress, cancel)
+            })
         };
         Self {
             progress,
             pack,
             extracts,
-            cancel,
-            handle: Some(handle),
+            worker,
         }
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-
-    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
     }
 
     pub(crate) fn touches(&self, pack: &Path, extract: &Path) -> bool {
         self.pack == pack || self.extracts.iter().any(|own| own == extract)
-    }
-
-    pub(crate) fn is_finished(&self) -> bool {
-        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
-    }
-
-    pub(crate) fn take(&mut self) -> Option<Result<Built>> {
-        if !self.is_finished() {
-            return None;
-        }
-        let handle = self.handle.take()?;
-        Some(
-            handle
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("the build stopped unexpectedly"))),
-        )
-    }
-}
-
-impl Drop for BuildJob {
-    fn drop(&mut self) {
-        self.cancel();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
     }
 }
 
@@ -541,8 +562,7 @@ fn run(
             Err(error) => return Err(error.into()),
         }
         net::complete(&partial, &input.extract)?;
-        let mut md5 = input.extract.clone().into_os_string();
-        md5.push(".md5");
+        let md5 = input.extract.with_added_extension("md5");
         let name = input
             .extract
             .file_name()

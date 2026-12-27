@@ -281,9 +281,8 @@ const WORDS: usize = NAMED + AFFIX_BLOCKS * AFFIX_BUCKETS;
 pub(super) const WORD_BUCKETS: usize = 1 << 15;
 pub(super) const COUNT: usize = WORDS + WORD_BUCKETS;
 
-pub(super) fn cover(field: Field, begins: bool) -> Option<u32> {
-    let index = field_index(field)?;
-    Some(id(Block::DictCover, index * 2 + usize::from(!begins)))
+pub(super) fn cover(field: Field, begins: bool) -> u32 {
+    id(Block::DictCover, field.index() * 2 + usize::from(!begins))
 }
 
 pub(super) const fn cover_base() -> u32 {
@@ -300,8 +299,7 @@ pub(super) fn chain_region() -> u32 {
 
 pub(super) fn ground(span: &mut Span) {
     let distance = |field: Field| {
-        let index = field_index(field).expect("a name field") as u32;
-        let first = offset(Block::DictDistance) + 3 * index;
+        let first = offset(Block::DictDistance) + 3 * field.index() as u32;
         first..first + 3
     };
     let chains = offset(Block::Chain)..offset(Block::Chain) + 3;
@@ -318,17 +316,6 @@ pub(super) fn ground(span: &mut Span) {
         if !explained {
             span.features.push(id(Block::Grounding, index));
         }
-    }
-}
-
-fn field_index(field: Field) -> Option<usize> {
-    match field {
-        Field::Locality => Some(0),
-        Field::Region => Some(1),
-        Field::Street => Some(2),
-        Field::Country => Some(3),
-        Field::Poi => Some(4),
-        _ => None,
     }
 }
 
@@ -597,9 +584,7 @@ impl FeatureSet {
     }
 
     pub(super) fn dictionary_hit(&mut self, field: Field, hit: &Match, key_chars: usize) {
-        let Some(field_index) = field_index(field) else {
-            return;
-        };
+        let field_index = field.index();
         self.push(
             Block::DictDistance,
             field_index * 3 + usize::from(hit.distance.min(2)),
@@ -636,22 +621,17 @@ impl FeatureSet {
     }
 
     pub(super) fn dictionary_share(&mut self, field: Field, count: u64, total: u64) {
-        let Some(field_index) = field_index(field) else {
-            return;
-        };
         let bucket = match count * 100 / total.max(1) {
             0..10 => 0,
             10..50 => 1,
             50..90 => 2,
             _ => 3,
         };
-        self.push(Block::DictShare, field_index * 4 + bucket);
+        self.push(Block::DictShare, field.index() * 4 + bucket);
     }
 
     pub(super) fn dictionary_prefix(&mut self, field: Field) {
-        if let Some(field_index) = field_index(field) {
-            self.push(Block::DictPrefix, field_index);
-        }
+        self.push(Block::DictPrefix, field.index());
     }
 
     pub(super) fn affixes(&mut self, word: &str) {
@@ -715,9 +695,7 @@ impl FeatureSet {
     }
 
     pub(super) fn dominant_field(&mut self, field: Field) {
-        if let Some(index) = field_index(field) {
-            self.push(Block::DictDominant, index);
-        }
+        self.push(Block::DictDominant, field.index());
     }
 
     pub(super) fn street_alias(&mut self, tail: bool) {

@@ -13,8 +13,8 @@ use crate::{
 
 use super::{
     address::{
-        AddressCandidate, collect_addr_tags_from_map, collect_clean_tags, emit_address,
-        validate_address_tags,
+        AddressCandidate, address_components, collect_addr_tags_from_map, collect_clean_tags,
+        emit_address,
     },
     boundary::{
         BoundaryRelationMember, PolygonRelation, has_area_tags, is_label_role, relation_member_role,
@@ -22,10 +22,11 @@ use super::{
     emitted::Emitted,
     footprint::Footprint,
     interpolation::has_interpolation_tag,
-    place::{emit_place_node, has_place_tag},
+    place::emit_place_node,
     poi::{Drawn, PoiCandidate, count_left_out, emit_poi, is_place_key, is_poi, poi_tags},
     spill::{WayFeature, WayKind},
     street::{has_highway_tag, is_street, missing_street_name_issue, street_name, street_tags},
+    tags::OsmTags,
 };
 
 pub(crate) fn may_matter<'a>(keys: impl Iterator<Item = &'a str>) -> bool {
@@ -120,11 +121,8 @@ fn scan_node(
     lon: f64,
     all_tags: &BTreeMap<String, String>,
 ) {
-    if all_tags.is_empty() {
-        return;
-    }
     let out = &mut output.emitted;
-    if has_place_tag(all_tags) {
+    if all_tags.has("place") {
         emit_place_node(object_id, lat, lon, all_tags, out);
     }
 
@@ -202,7 +200,7 @@ fn accepted_address(
     if tags.is_empty() {
         return None;
     }
-    let Err(issue) = validate_address_tags(&tags) else {
+    let Err(issue) = address_components(&tags) else {
         return Some(tags);
     };
     if let Some(out) = out {

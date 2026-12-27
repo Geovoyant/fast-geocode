@@ -8,7 +8,6 @@ use axum::{
 use serde_json::{Value, json};
 
 use crate::geo::Entrance;
-use crate::geo::point_geometry;
 use crate::http::test_records::{address, house, place, poi};
 use crate::{
     compat::encode_parts,
@@ -40,14 +39,6 @@ static US: LazyLock<TempDir> = LazyLock::new(|| {
 struct Fixture {
     _jobs: TempDir,
     router: Router,
-}
-
-fn address_vendor_id(og_id: &str) -> String {
-    let label = match og_id {
-        "osm:node:10" => "10 King Street, Unit 4B, City of Toronto, ON, M5V 1A1, Canada",
-        _ => panic!("{og_id} is no address of the fixture"),
-    };
-    encode_parts(og_id, Some(Layer::Address), label)
 }
 
 fn fixture_over(pack: &Path) -> Fixture {
@@ -128,7 +119,6 @@ fn write_pack(dir: &Path) {
     writer
         .add(
             &AddressRecord {
-                building: None,
                 access: vec![
                     Entrance {
                         at_e7: [-790_001_000, 430_001_000],
@@ -139,12 +129,7 @@ fn write_pack(dir: &Path) {
                         kind: "service".to_string(),
                     },
                 ],
-                disputed: false,
-                street_postcodes: Vec::new(),
-                address: address.clone(),
-                geometry: point_geometry(-79.0, 43.0),
-                location_precision: LocationPrecision::Point,
-                source: SourceProvenance::osm(ObjectType::Node, 10),
+                ..house(10, [-79.0, 43.0], address.clone())
             }
             .into(),
             context.clone(),
@@ -252,7 +237,11 @@ fn bakery_id() -> String {
 }
 
 fn address_id() -> String {
-    address_vendor_id("osm:node:10")
+    encode_parts(
+        "osm:node:10",
+        Some(Layer::Address),
+        "10 King Street, Unit 4B, City of Toronto, ON, M5V 1A1, Canada",
+    )
 }
 
 fn bakery_components() -> Value {
@@ -938,14 +927,11 @@ async fn place_geocoding_answers_one_bare_result() {
         &format!("/compat/google/v4/geocode/places/{unknown}"),
     )
     .await;
-    assert_eq!(missing.status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        missing.body,
-        google_error(
-            404,
-            "NOT_FOUND",
-            &format!("Place 'places/{unknown}' was not found.")
-        )
+    assert_google(
+        &missing,
+        404,
+        "NOT_FOUND",
+        &format!("Place 'places/{unknown}' was not found."),
     );
 }
 
@@ -1551,15 +1537,16 @@ async fn language_code_names_areas_og_holds_in_that_language() {
             "{uri}"
         );
     }
-    for body in [
-        json!({"textQuery": "Queen Bakery", "languageCode": "fr,de"}),
-        json!({"input": "Queen Bakery", "languageCode": "fr,de"}),
+    for (path, body) in [
+        (
+            SEARCH_TEXT,
+            json!({"textQuery": "Queen Bakery", "languageCode": "fr,de"}),
+        ),
+        (
+            AUTOCOMPLETE,
+            json!({"input": "Queen Bakery", "languageCode": "fr,de"}),
+        ),
     ] {
-        let path = if body.get("textQuery").is_some() {
-            SEARCH_TEXT
-        } else {
-            AUTOCOMPLETE
-        };
         let refused = post(router, path, body).await;
         assert_eq!(
             refused.body,
@@ -1584,26 +1571,20 @@ async fn photo_media_checks_the_size_then_finds_no_photo_og_holds() {
         |place: &str, query: &str| format!("/compat/google/v1/places/{place}/{PHOTO}{query}");
 
     let reply = get(router, &photo(&id, "?maxWidthPx=400&skipHttpRedirect=true")).await;
-    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        reply.body,
-        google_error(
-            400,
-            "INVALID_ARGUMENT",
-            &format!("The photo resource 'places/{id}/photos/AbC123' is invalid.")
-        )
+    assert_google(
+        &reply,
+        400,
+        "INVALID_ARGUMENT",
+        &format!("The photo resource 'places/{id}/photos/AbC123' is invalid."),
     );
 
     let unknown = encode_parts("osm:way:999", Some(Layer::Poi), "");
     let reply = get(router, &photo(&unknown, "?maxHeightPx=400")).await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        reply.body,
-        google_error(
-            404,
-            "NOT_FOUND",
-            &format!("Place 'places/{unknown}' was not found.")
-        )
+    assert_google(
+        &reply,
+        404,
+        "NOT_FOUND",
+        &format!("Place 'places/{unknown}' was not found."),
     );
 
     for (query, message) in [
@@ -1790,14 +1771,11 @@ async fn destinations_leave_out_areas_and_refuse_what_google_refuses() {
         json!({"place": format!("places/{unknown}")}),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        reply.body,
-        google_error(
-            404,
-            "NOT_FOUND",
-            &format!("Place 'places/{unknown}' was not found.")
-        )
+    assert_google(
+        &reply,
+        404,
+        "NOT_FOUND",
+        &format!("Place 'places/{unknown}' was not found."),
     );
 
     for (request, message) in [
@@ -1880,38 +1858,21 @@ async fn filters_og_holds_no_data_for_keep_no_place_and_the_rest_apply() {
         json!({"textQuery": "Queen", "priceLevels": ["PRICE_LEVEL_MODERATE"]}),
         json!({"textQuery": "Queen", "evOptions": {"minimumChargingRateKw": 10}}),
         json!({"textQuery": "Queen", "includedType": "chinese_restaurant", "strictTypeFiltering": true}),
+        json!({"textQuery": "King Street", "includedType": "cafe", "strictTypeFiltering": true}),
     ] {
         let reply = post(router, SEARCH_TEXT, body.clone()).await;
         assert_eq!(reply.status, StatusCode::OK, "{body}");
         assert_eq!(reply.body, json!({}), "{body}");
     }
-    let ids = |reply: &Value, list: &str| {
-        reply[list]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|item| item["id"].as_str().unwrap_or_default().to_string())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
-    let strict = post(
+    let strict = post_with(
         router,
         SEARCH_TEXT,
+        &[("x-goog-fieldmask", "places.id")],
         json!({"textQuery": "King Street", "includedType": "bakery", "strictTypeFiltering": true}),
     )
     .await
     .body;
-    assert_eq!(ids(&strict, "places"), [bakery_id()]);
-    let cafes = post(
-        router,
-        SEARCH_TEXT,
-        json!({"textQuery": "King Street", "includedType": "cafe", "strictTypeFiltering": true}),
-    )
-    .await
-    .body;
-    assert_eq!(cafes, json!({}));
+    assert_eq!(strict, json!({"places": [{"id": bakery_id()}]}));
 
     let autocomplete = |types: Value| {
         post(
@@ -1988,14 +1949,9 @@ fn write_us_pack(pack: &Path) {
     writer
         .add(
             &AddressRecord {
-                building: None,
-                access: Vec::new(),
-                disputed: false,
-                street_postcodes: Vec::new(),
-                address: address.clone(),
-                geometry: point_geometry(lon - 0.0013, lat),
                 location_precision: LocationPrecision::Centroid,
                 source: SourceProvenance::osm(ObjectType::Way, 13),
+                ..house(13, [lon - 0.0013, lat], address.clone())
             }
             .into(),
             context.clone(),
@@ -2004,17 +1960,16 @@ fn write_us_pack(pack: &Path) {
     writer
         .add(
             &AddressRecord {
-                building: None,
-                access: Vec::new(),
-                disputed: false,
-                street_postcodes: Vec::new(),
-                address: AddressComponents {
-                    number: "1601".to_string(),
-                    ..address.clone()
-                },
-                geometry: point_geometry(lon + 0.001, lat),
                 location_precision: LocationPrecision::Centroid,
                 source: SourceProvenance::osm(ObjectType::Way, 12),
+                ..house(
+                    12,
+                    [lon + 0.001, lat],
+                    AddressComponents {
+                        number: "1601".to_string(),
+                        ..address.clone()
+                    },
+                )
             }
             .into(),
             context.clone(),
@@ -2247,7 +2202,7 @@ fn write_landmarks(writer: &mut PackFixture) {
         linked: true,
         languages: 3,
     };
-    let mall = poi("Queen Mall", "shop:mall", -79.0015, 22, known);
+    poi("Queen Mall", "shop:mall", -79.0015, 22, known);
     poi(
         "Corner Shop",
         "shop:convenience",
@@ -2262,10 +2217,6 @@ fn write_landmarks(writer: &mut PackFixture) {
         24,
         Default::default(),
     );
-    writer.set_extents(vec![(
-        mall,
-        crate::geo::Extent::from_sides([-790_030_000, 429_990_000, -789_990_000, 430_010_000]),
-    )]);
 }
 
 #[tokio::test]
@@ -2293,8 +2244,6 @@ async fn a_place_is_described_by_its_best_known_neighbours() {
         "{}",
         reply.body
     );
-    assert!(landmarks[0].get("spatialRelationship").is_none());
-    assert!(landmarks[1].get("spatialRelationship").is_none());
     let distance = landmarks[1]["straightLineDistanceMeters"]
         .as_f64()
         .expect("a distance");
@@ -2318,7 +2267,7 @@ async fn a_place_is_described_by_its_best_known_neighbours() {
 }
 
 #[tokio::test]
-async fn a_destination_does_not_infer_containment_from_an_extent() {
+async fn a_destination_describes_its_landmarks_in_english_only() {
     let fixture = us_fixture();
     let router = &fixture.router;
     let cafe = encode_parts("osm:way:21", Some(Layer::Poi), "");
@@ -2329,7 +2278,6 @@ async fn a_destination_does_not_infer_containment_from_an_extent() {
     )
     .await;
     let destination = &reply.body["destinations"][0];
-    assert!(destination.get("containingPlaces").is_none());
     let landmarks = destination["landmarks"].as_array().expect("landmarks");
     assert_eq!(landmarks.len(), 2, "{}", reply.body);
     assert_eq!(landmarks[0]["place"]["displayName"]["text"], "Queen Mall");

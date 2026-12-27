@@ -199,7 +199,6 @@ pub(super) fn kinds(category: &str) -> Option<(Vec<String>, Vec<&'static str>)> 
         .map(|listed| (listed.name.to_lowercase(), listed.id))
         .collect::<Vec<_>>();
     listed.sort();
-    listed.dedup_by(|a, b| a.0 == b.0);
     (!listed.is_empty()).then(|| listed.into_iter().unzip())
 }
 

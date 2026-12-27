@@ -17,6 +17,10 @@ impl TierSet {
         self.0 & Self::of(tier).0 != 0
     }
 
+    pub(crate) fn holds_region(self) -> bool {
+        self.contains(PlaceLayer::Region) || self.contains(PlaceLayer::SubRegion)
+    }
+
     pub fn insert(&mut self, tier: PlaceLayer) {
         self.0 |= Self::of(tier).0;
     }
@@ -139,19 +143,6 @@ impl AdminContextTuple {
         self.entries
             .iter()
             .find(|entry| entry.tiers.contains(tier))
-            .map(|entry| entry.record_id)
-    }
-
-    pub fn get_or_finer(&self, tier: PlaceLayer) -> Option<RowIndex> {
-        let group = tier.record_layer();
-        self.entries
-            .iter()
-            .find(|entry| {
-                entry
-                    .tiers
-                    .iter()
-                    .any(|at| at >= tier && at.record_layer() == group)
-            })
             .map(|entry| entry.record_id)
     }
 

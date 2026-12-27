@@ -17,7 +17,7 @@ use crate::{
     format,
     home::PackInfo,
     job::{BuildInput, Step, Unit},
-    regions,
+    regions::{self, Region},
 };
 
 const ACCENT: Color = Color::Rgb(92, 184, 255);
@@ -478,11 +478,7 @@ fn pack_detail(pack: &PackInfo, update: Option<i64>, now: i64) -> Vec<Line<'stat
             match pack.regions.as_slice() {
                 [] => "not from the catalog".to_string(),
                 [region] => region.label.clone(),
-                many => many
-                    .iter()
-                    .map(|region| region.name.clone())
-                    .collect::<Vec<_>>()
-                    .join(" · "),
+                many => region_names(many, " · "),
             },
         ),
         detail_line(
@@ -604,11 +600,7 @@ fn region(frame: &mut Frame, area: Rect, app: &App) {
     }
     if !app.picked.is_empty() {
         let picked = app.build_regions();
-        let names = picked
-            .iter()
-            .map(|region| region.name.clone())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let names = region_names(&picked, ", ");
         let secs: Option<f64> = picked
             .iter()
             .map(|region| app.estimate_for(region).map(|estimate| estimate.secs))
@@ -755,10 +747,27 @@ fn button(label: &str, selected: bool, enabled: bool) -> Span<'static> {
     }
 }
 
+fn button_row(labels: &[&str], cursor: usize) -> Vec<Span<'static>> {
+    let mut row = vec![plain("  ")];
+    for (index, label) in labels.iter().enumerate() {
+        row.push(button(label, index == cursor, true));
+        row.push(plain("  "));
+    }
+    row
+}
+
+fn region_names(regions: &[&Region], separator: &str) -> String {
+    let names: Vec<&str> = regions.iter().map(|region| region.name.as_str()).collect();
+    names.join(separator)
+}
+
 fn confirm(frame: &mut Frame, area: Rect, app: &App) {
     let (newest, live_done, live_error) = match &*app.live.lock().expect("live lock") {
         Live::Checking => (None, false, None),
-        Live::Checked { remote, data_at } => (*data_at, true, remote.as_ref().err().cloned()),
+        Live::Checked {
+            remote_bytes,
+            data_at,
+        } => (*data_at, true, remote_bytes.as_ref().err().cloned()),
     };
     let picked = app.build_regions();
     let inputs = app.build_inputs();
@@ -845,11 +854,7 @@ fn confirm(frame: &mut Frame, area: Rect, app: &App) {
         field("Output", vec![plain(app.pack_dir().display().to_string())]),
     ]);
     if several {
-        let names = picked
-            .iter()
-            .map(|region| region.name.clone())
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let names = region_names(&picked, " · ");
         lines.push(field(
             "Regions",
             vec![plain(cut(&names, area.width.saturating_sub(20) as usize))],
@@ -1287,11 +1292,7 @@ fn done(frame: &mut Frame, area: Rect, app: &App) {
     };
     let more =
         |text: String, color: Color| Line::from(vec![plain(" ".repeat(20)), span(text, color)]);
-    let mut buttons = vec![plain("  ")];
-    for (index, label) in app::DONE_ITEMS.iter().enumerate() {
-        buttons.push(button(label, index == app.done_cursor, true));
-        buttons.push(plain("  "));
-    }
+    let buttons = button_row(&app::DONE_ITEMS, app.done_cursor);
     let lines = vec![
         Line::raw(""),
         Line::from(vec![
@@ -1813,19 +1814,18 @@ fn visible_columns(widths: &[usize], selected: usize, avail: usize) -> std::ops:
 const MATCH_WIDTH: usize = 20;
 const LAT_WIDTH: usize = 9;
 const LON_WIDTH: usize = 10;
-const LAST_WIDTH: usize = ACCURACY_WIDTH;
 const ACCURACY_WIDTH: usize = "interpolated".len();
 
 fn query_width(inner: usize) -> usize {
     inner
-        .saturating_sub(3 + 2 + MATCH_WIDTH + 2 + LAT_WIDTH + 2 + LON_WIDTH + 2 + LAST_WIDTH)
+        .saturating_sub(3 + 2 + MATCH_WIDTH + 2 + LAT_WIDTH + 2 + LON_WIDTH + 2 + ACCURACY_WIDTH)
         .clamp(14, 30)
 }
 
 fn result_header(inner: usize, title: &str, last: &str) -> Line<'static> {
     Line::from(span(
         format!(
-            "   {}  {}  {:>LAT_WIDTH$}  {:>LON_WIDTH$}  {last:>LAST_WIDTH$}",
+            "   {}  {}  {:>LAT_WIDTH$}  {:>LON_WIDTH$}  {last:>ACCURACY_WIDTH$}",
             pad(title, query_width(inner)),
             " ".repeat(MATCH_WIDTH),
             "lat",
@@ -1842,20 +1842,13 @@ fn result_line(
     last: Span<'static>,
 ) -> Line<'static> {
     let query_cells = query_width(inner);
+    let fitted = |text: &str| pad(&cut(text, query_cells), query_cells);
     let shown = if query.is_empty() {
-        "(no address)"
+        span(fitted("(no address)"), FAINT)
     } else {
-        query
+        plain(fitted(query))
     };
-    let mut spans = vec![
-        plain("   "),
-        if query.is_empty() {
-            span(pad(&cut(shown, query_cells), query_cells), FAINT)
-        } else {
-            plain(pad(&cut(shown, query_cells), query_cells))
-        },
-        plain("  "),
-    ];
+    let mut spans = vec![plain("   "), shown, plain("  ")];
     if let Some((name, lat, lon)) = hit {
         spans.push(plain(pad(&cut(name, MATCH_WIDTH), MATCH_WIDTH)));
         spans.push(plain(format!("  {lat:>LAT_WIDTH$.5}")));
@@ -1980,8 +1973,8 @@ fn batch_setup(frame: &mut Frame, area: Rect, app: &App) {
             continue;
         };
         let last = match &hit {
-            Some(hit) => span(format!("{:>LAST_WIDTH$}", measure(hit.measure)), DIM),
-            None => span(format!("{:>LAST_WIDTH$}", "–"), DIM),
+            Some(hit) => span(format!("{:>ACCURACY_WIDTH$}", measure(hit.measure)), DIM),
+            None => span(format!("{:>ACCURACY_WIDTH$}", "–"), DIM),
         };
         lines.push(result_line(
             inner,
@@ -2084,7 +2077,7 @@ fn batch_run(frame: &mut Frame, area: Rect, app: &App) {
                 .as_ref()
                 .map(|(name, lat, lon)| (name.as_str(), *lat, *lon)),
             span(
-                format!("{:>LAST_WIDTH$}", milliseconds(latest.millis)),
+                format!("{:>ACCURACY_WIDTH$}", milliseconds(latest.millis)),
                 color,
             ),
         ));
@@ -2212,12 +2205,8 @@ fn batch_done(frame: &mut Frame, area: Rect, app: &App) {
     ];
     lines.extend(output_table(&summary.output_head, inner));
     lines.push(Line::raw(""));
-    let mut buttons = vec![plain("  ")];
-    for (index, label) in ["Search in the shell", "Done"].iter().enumerate() {
-        buttons.push(button(label, index == app.batch_button, true));
-        buttons.push(plain("  "));
-    }
-    lines.push(Line::from(buttons));
+    let labels = ["Search in the shell", "Done"];
+    lines.push(Line::from(button_row(&labels, app.batch_button)));
     frame.render_widget(Paragraph::new(lines), area);
     footer(
         frame,

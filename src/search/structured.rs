@@ -30,8 +30,11 @@ use crate::{
     extsort::{ExternalSorter, Scratch, Sorted, Spill},
     memory::{Budget, Reservation},
     pack,
-    search::TextSearcher,
-    util::codec::{get_bytes, get_u32, put_bytes, put_u64},
+    search::{TextSearcher, road::direction_of},
+    util::{
+        codec::{get_bytes, get_u32, put_bytes, put_u64, read_u32_le},
+        street_words::DIRECTIONS,
+    },
 };
 
 pub(crate) const SEPARATOR: u8 = 0x1f;
@@ -176,10 +179,6 @@ pub(crate) const LAYER_ADDRESS: u8 = 1;
 pub(crate) const LAYER_INTERPOLATION: u8 = 2;
 pub(crate) const LAYER_STREET: u8 = 3;
 pub(crate) const LAYER_POI: u8 = 4;
-
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-}
 
 impl std::fmt::Debug for StructuredIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -750,14 +749,10 @@ struct Writers {
 
 impl Writers {
     fn cell_of(&self, doc: DocId) -> u32 {
-        let at = doc as usize * 4;
-        self.doc_cells
-            .get(at..at + 4)
-            .map_or(0, |bytes| u32_at(bytes, 0))
+        read_u32_le(&self.doc_cells, doc as usize * 4).unwrap_or(0)
     }
 
     fn flush(&mut self, key: &[u8], docs: &mut Vec<DocId>, meta: &mut Meta) -> Result<()> {
-        docs.dedup();
         let rest = &key[1..];
         match key[0] {
             STREET_TAG => {
@@ -921,9 +916,7 @@ fn finish_cell_streets(
             names.clear();
             cell = Some(at);
         }
-        if names.last() != Some(&name) {
-            names.push(name);
-        }
+        names.push(name);
     }
     if let Some(held) = cell {
         cell_streets.cell(held, &names)?;
@@ -931,28 +924,9 @@ fn finish_cell_streets(
     cell_streets.finish()
 }
 
-const DIRECTION_WORDS: [&str; 16] = [
-    "n",
-    "s",
-    "e",
-    "w",
-    "ne",
-    "nw",
-    "se",
-    "sw",
-    "north",
-    "south",
-    "east",
-    "west",
-    "northeast",
-    "northwest",
-    "southeast",
-    "southwest",
-];
-
 fn direction_spellings(street: &str) -> Vec<String> {
     let words = street.split_whitespace().collect::<Vec<_>>();
-    let is_direction = |word: &str| DIRECTION_WORDS.contains(&word);
+    let is_direction = |word: &str| direction_of(word).is_some();
     let mut out = Vec::new();
     match (words.first(), words.last()) {
         (Some(first), _) if words.len() > 2 && is_direction(first) => {
@@ -962,7 +936,8 @@ fn direction_spellings(street: &str) -> Vec<String> {
             out.push(words[..words.len() - 1].join(" "));
         }
         (Some(_), Some(_)) if !words.iter().any(|word| is_direction(word)) => {
-            for direction in DIRECTION_WORDS {
+            let short = DIRECTIONS.iter().map(|(short, _)| short);
+            for direction in short.chain(DIRECTIONS.iter().map(|(_, full)| full)) {
                 out.push(format!("{direction} {street}"));
                 out.push(format!("{street} {direction}"));
             }

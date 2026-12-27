@@ -14,7 +14,7 @@ const SUBDIVISIONS: &str = include_str!("../parse/lattice/data/area_subdivision_
 const DIGITS: &str = "[0-9０-９]{1,8}";
 const DASH: &str = "[-‐‑–－]";
 
-fn markers() -> impl Iterator<Item = (&'static str, &'static str)> {
+pub(crate) fn markers() -> impl Iterator<Item = (&'static str, &'static str)> {
     MARKERS.lines().map(|row| {
         row.split_once('\t')
             .expect("a marker row holds a position and a marker")
@@ -62,8 +62,6 @@ pub(super) struct AddressVariant {
     prefix: String,
     unit: Option<String>,
     french: bool,
-    witnessed: Option<WrittenAddress>,
-    ambiguous: bool,
     pub(super) partial: bool,
     pub(super) streets: Vec<String>,
 }
@@ -76,20 +74,15 @@ impl AddressVariant {
             prefix: prefix.to_owned(),
             unit: None,
             french: false,
-            witnessed: None,
-            ambiguous: false,
             partial: false,
             streets: Vec::new(),
         }
     }
 
     pub(super) fn unique_confirmed(&self, hits: Vec<TextSearchHit>) -> Option<TextSearchHit> {
-        if self.ambiguous {
-            return None;
-        }
         let mut confirmed = hits.into_iter().filter(|hit| self.confirms(hit));
         let mut first = confirmed.next()?;
-        let mut addresses = self.witnessed.iter().cloned().collect::<Vec<_>>();
+        let mut addresses = Vec::<WrittenAddress>::new();
         for address in std::iter::once(written_address(&first))
             .chain(confirmed.map(|hit| written_address(&hit)))
         {
@@ -121,7 +114,7 @@ impl AddressVariant {
     }
 
     pub(super) fn holds_written(&self, hits: &[TextSearchHit]) -> bool {
-        !self.partial && (self.ambiguous || hits.iter().any(|hit| self.confirms(hit)))
+        !self.partial && hits.iter().any(|hit| self.confirms(hit))
     }
 
     pub(super) fn recover_block(&self, plan: &mut super::QueryPlan) {
@@ -398,40 +391,13 @@ pub(super) fn is_french_suffix(letters: &[char]) -> bool {
     })
 }
 
-pub(super) fn french_variant(
-    query: &str,
-    layer: Option<&str>,
-    first: Option<&TextSearchHit>,
-) -> Option<AddressVariant> {
-    if layer.is_some_and(|layer| layer != Layer::Address.as_str())
-        || first.is_some_and(|hit| {
-            !hit.fallback
-                && hit.record.layer == Layer::Address.as_str()
-                && hit.matched.housenumber == Some(PartMatch::Matched)
-                && hit.matched.street == Some(PartMatch::Matched)
-                && ![
-                    hit.matched.locality,
-                    hit.matched.postcode,
-                    hit.matched.region,
-                    hit.matched.country,
-                ]
-                .contains(&Some(PartMatch::Unmatched))
-        })
-    {
-        return None;
-    }
+pub(super) fn french_variant(query: &str) -> Option<AddressVariant> {
     let captures = FRENCH_SUFFIX.captures(query)?;
     let number = format!("{}{}", &captures[1], captures[2].to_ascii_lowercase());
     Some(AddressVariant {
         query: format!("{number}{}", &captures[3]),
-        number,
-        prefix: String::new(),
-        unit: None,
         french: true,
-        witnessed: None,
-        ambiguous: false,
-        partial: false,
-        streets: Vec::new(),
+        ..AddressVariant::new("", number)
     })
 }
 
@@ -637,7 +603,6 @@ pub(super) fn named_small_area(query: &str, hits: Vec<TextSearchHit>) -> Vec<Tex
 
 const SAME_ADDRESS_M: f64 = 100.0;
 
-#[derive(Clone)]
 struct WrittenAddress {
     text: String,
     point: Option<[f64; 2]>,
@@ -764,15 +729,8 @@ fn ends_with_place(text: &str, name: &str) -> bool {
 }
 
 fn compact(text: &str) -> Option<String> {
-    search_key(&FIELD_NAME.replace_all(&numbered_area::in_digits(text), "")).map(|key| {
-        key.chars()
-            .filter(|character| *character != ' ')
-            .map(|character| match character {
-                'ヶ' => 'ケ',
-                other => other,
-            })
-            .collect()
-    })
+    search_key(&FIELD_NAME.replace_all(&numbered_area::in_digits(text), ""))
+        .map(|key| key.replace(' ', "").replace('ヶ', "ケ"))
 }
 
 pub(super) fn written_street(prefix: &str, street: &str) -> bool {
@@ -807,12 +765,10 @@ mod tests {
 
     #[test]
     fn french_retry_joins_only_a_leading_detached_house_suffix() {
-        let variant =
-            french_variant("  6 BIS Rue du Mont, Jouhe", None, None).expect("leading number");
+        let variant = french_variant("  6 BIS Rue du Mont, Jouhe").expect("leading number");
         assert_eq!(variant.query, "6bis Rue du Mont, Jouhe");
-        assert!(french_variant("6bis Rue du Mont", None, None).is_none());
-        assert!(french_variant("1 Rue du 8 bis Mars", None, None).is_none());
-        assert!(french_variant("6 bis Rue du Mont", Some("street"), None).is_none());
+        assert!(french_variant("6bis Rue du Mont").is_none());
+        assert!(french_variant("1 Rue du 8 bis Mars").is_none());
     }
 
     #[test]
@@ -932,10 +888,7 @@ mod tests {
     fn cuts_a_text_at_its_stated_places() {
         assert_eq!(
             place_texts("高知県佐川町乙"),
-            ["高知県佐川町", "高知県", "高知県佐川町乙", "佐川町", "乙"]
-                .into_iter()
-                .filter(|text| text.chars().count() >= 2)
-                .collect::<Vec<_>>()
+            ["高知県佐川町", "高知県", "高知県佐川町乙", "佐川町"]
         );
         assert_eq!(
             place_texts("石川県宝達志水町"),

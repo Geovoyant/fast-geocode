@@ -15,7 +15,10 @@ use crate::{
     error::{Error, Result},
     extsort::{Scratch, Spill, Spool},
     search::structured::{cell, cell_box},
-    util::codec::{get_bytes, put_bytes},
+    util::{
+        codec::{get_bytes, put_bytes},
+        unions::Unions,
+    },
 };
 
 use super::{
@@ -26,7 +29,7 @@ use super::{
     },
     atom_block_key as block_of,
     block::{Atom, AtomBlock, BLOCK_COLUMNS, BLOCK_ROWS, Cell, Edge, Span, quadrants},
-    faces::{self, Faces, Seam, Unions},
+    faces::{self, Faces, Seam},
     geometry::{Bounds, Point, Scalar, Segment, corner, edge_sides, integer, node},
 };
 
@@ -240,7 +243,7 @@ fn row_spans(index: &RTree<Area<'_>>, row: u32) -> Result<Vec<RowSpan>> {
     );
     let mut clipped = BTreeMap::<u32, Vec<Segment>>::new();
     for area in index.locate_in_envelope_intersecting(envelope) {
-        for (_, [a, b]) in fixed_edges_between(area.shape, degrees(south), degrees(north)) {
+        for [a, b] in fixed_edges_between(area.shape, degrees(south), degrees(north)) {
             if a == b || a[1].max(b[1]) < south || a[1].min(b[1]) > north {
                 continue;
             }
