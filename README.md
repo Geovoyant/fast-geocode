@@ -22,10 +22,14 @@ You need Rust and an [OpenStreetMap extract](https://download.geofabrik.de).
 
 ```sh
 cargo build --release
-./target/release/open-geocode pack build --input denmark-latest.osm.pbf --pack packs/denmark
+curl -O https://qrank.toolforge.org/download/qrank.csv.gz
+./target/release/open-geocode pack build --input denmark-latest.osm.pbf --pack packs/denmark --qrank qrank.csv.gz
 ./target/release/og serve packs/denmark --bind 127.0.0.1:8080
 curl "http://127.0.0.1:8080/autocomplete?q=Nyhavn+1"
 ```
+
+Always pass `--qrank`.
+It tells the search how well known each place is, so a city comes before a shop with the same name.
 
 ## License
 
