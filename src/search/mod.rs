@@ -40,7 +40,7 @@ use crate::util::street_words::is_street_type;
 use crate::{
     confidence::{Agreement, Features},
     context_postings::ContextPostings,
-    pack::{self, Point, PointPrecision, RowIndex, Summary},
+    pack::{self, Point, PointPrecision, RowIndex, Summary, candidates::Rows},
     parse::{
         lattice::{
             self, Explanation, LabelSet, LatticeTagger, PlaceNesting, Tokens, automaton_builder,
@@ -55,11 +55,10 @@ use crate::{
     spatial_index,
     text_index::{
         AREA_POSTCODE_FIELD, COUNTRY_CODE_FIELD, Fields, HOUSE_NUMBER_FIELD,
-        INTERPOLATION_END_FIELD, INTERPOLATION_START_FIELD, MAX_LAT_FIELD, MAX_LON_FIELD,
-        MIN_LAT_FIELD, MIN_LON_FIELD, NAME_WORDS_FIELD, PARCEL_LAYER, PLACE_RANK_FIELD,
-        POSTCODE_AREA_RADIUS_M, PROMINENCE_FIELD, RANK_POSTCODE_FIELD, RECORD_COUNT_FIELD,
-        address_number_terms, base_house_number, compact_postcode, open_text_index,
-        street_search_text, unique_parts,
+        INTERPOLATION_END_FIELD, INTERPOLATION_START_FIELD, NAME_WORDS_FIELD, PARCEL_LAYER,
+        PLACE_RANK_FIELD, POSTCODE_AREA_RADIUS_M, PROMINENCE_FIELD, RANK_POSTCODE_FIELD,
+        RECORD_COUNT_FIELD, address_number_terms, base_house_number, compact_postcode,
+        open_text_index, street_search_text, unique_parts,
     },
     util::fold::{exact_key, replaced_characters, search_key},
     util::geo::haversine_m,
@@ -143,7 +142,7 @@ impl fmt::Debug for TextSearcher {
 
 #[derive(Clone)]
 struct SegmentColumns {
-    record_id: Column<u64>,
+    rows: Rows,
     record_count: Column<u64>,
     house_number: Column<u64>,
     interpolation_start: Column<u64>,
@@ -151,17 +150,16 @@ struct SegmentColumns {
     rank_postcode: Option<StrColumn>,
     area_postcode: Option<StrColumn>,
     country_code: Option<StrColumn>,
-    extent: ExtentColumns,
     name_words: Column<u64>,
     place_rank: Column<u64>,
     prominence: Column<u64>,
 }
 
 impl SegmentColumns {
-    fn read(segment: &SegmentReader) -> tantivy::Result<Self> {
+    fn read(segment: &SegmentReader, rows: Rows) -> tantivy::Result<Self> {
         let fast_fields = segment.fast_fields();
         Ok(Self {
-            record_id: fast_fields.u64("record_id")?,
+            rows,
             record_count: fast_fields.u64(RECORD_COUNT_FIELD)?,
             house_number: fast_fields.u64(HOUSE_NUMBER_FIELD)?,
             interpolation_start: fast_fields.u64(INTERPOLATION_START_FIELD)?,
@@ -169,12 +167,6 @@ impl SegmentColumns {
             rank_postcode: fast_fields.str(RANK_POSTCODE_FIELD)?,
             area_postcode: fast_fields.str(AREA_POSTCODE_FIELD)?,
             country_code: fast_fields.str(COUNTRY_CODE_FIELD)?,
-            extent: ExtentColumns {
-                min_lon: fast_fields.i64(MIN_LON_FIELD)?,
-                min_lat: fast_fields.i64(MIN_LAT_FIELD)?,
-                max_lon: fast_fields.i64(MAX_LON_FIELD)?,
-                max_lat: fast_fields.i64(MAX_LAT_FIELD)?,
-            },
             name_words: fast_fields.u64(NAME_WORDS_FIELD)?,
             place_rank: fast_fields.u64(PLACE_RANK_FIELD)?,
             prominence: fast_fields.u64(PROMINENCE_FIELD)?,
@@ -198,26 +190,6 @@ impl SegmentColumns {
         let own = postcodes(&self.rank_postcode)?;
         let area = postcodes(&self.area_postcode)?;
         Ok(stated.rank_of(&own, area.first().map(String::as_str)))
-    }
-}
-
-#[derive(Clone)]
-struct ExtentColumns {
-    min_lon: Column<i64>,
-    min_lat: Column<i64>,
-    max_lon: Column<i64>,
-    max_lat: Column<i64>,
-}
-
-impl ExtentColumns {
-    fn extent(&self, doc: DocId) -> Option<[i32; 4]> {
-        let bound = |column: &Column<i64>| column.first(doc).map(|value| value as i32);
-        Some([
-            bound(&self.min_lon)?,
-            bound(&self.min_lat)?,
-            bound(&self.max_lon)?,
-            bound(&self.max_lat)?,
-        ])
     }
 }
 
@@ -447,19 +419,10 @@ impl TextSearcher {
         for segment in reader.searcher().segment_readers() {
             let base = segments.last().map_or(0, |(_, _, end)| *end);
             segments.push((segment.segment_id(), base, base + segment.max_doc()));
-            let held = SegmentColumns::read(segment)?;
+            let rows = Rows::open(pack.container(), segment.max_doc())?;
+            blocks.add(segment.segment_id(), rows.boxes());
+            let held = SegmentColumns::read(segment, rows)?;
             parcel_statistics.read(segment, fields.layer, held.country_code.as_ref())?;
-            let extent = &held.extent;
-            blocks.add(
-                segment.segment_id(),
-                segment.max_doc(),
-                [
-                    &extent.min_lon,
-                    &extent.min_lat,
-                    &extent.max_lon,
-                    &extent.max_lat,
-                ],
-            );
             columns.insert(segment.segment_id(), held);
         }
         let (confidence, ranker) = models(&pack)?;
@@ -826,9 +789,7 @@ impl TextSearcher {
         let Some((columns, doc)) = self.documents().doc_columns(doc) else {
             return Ok(keyed);
         };
-        let Some(record_id) = columns.record_id.first(doc) else {
-            return Ok(keyed);
-        };
+        let record_id = columns.rows.record_id(doc);
         let records = self.pack.records();
         let header_layer = records.header(record_id)?.layer;
         if header_layer == Layer::Country || records.is_parcel(record_id)? {
@@ -845,7 +806,7 @@ impl TextSearcher {
             Ok(text)
         };
         keyed.country = first(&columns.country_code)?;
-        let extent = columns.extent.extent(doc);
+        let extent = columns.rows.extent(doc);
         let record = records.record(record_id)?;
         if matches!(&record, Record::Poi(poi) if poi.source.gers().is_some()) {
             return Ok(structured::Keyed::default());

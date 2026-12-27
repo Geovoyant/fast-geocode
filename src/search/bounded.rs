@@ -11,7 +11,7 @@ use super::placement::{Area, Placer};
 use super::{
     SegmentColumns, context::explain_match, near::Ranges, rank_window::segment_columns, top,
 };
-use crate::pack::{self, RowIndex, places};
+use crate::pack::{self, RowIndex, candidates::Rows, places};
 
 type Columns = Arc<HashMap<SegmentId, SegmentColumns>>;
 
@@ -99,7 +99,7 @@ impl Weight for BoundedWeight {
 }
 
 struct Extents {
-    columns: [Column<i64>; 4],
+    rows: Rows,
     bounds: Arc<[[i64; 4]]>,
 }
 
@@ -109,29 +109,18 @@ impl Extents {
         reader: &SegmentReader,
         bounds: Arc<[[i64; 4]]>,
     ) -> tantivy::Result<Self> {
-        let columns = segment_columns(columns, reader)?;
         Ok(Self {
-            columns: [
-                columns.extent.min_lon.clone(),
-                columns.extent.min_lat.clone(),
-                columns.extent.max_lon.clone(),
-                columns.extent.max_lat.clone(),
-            ],
+            rows: segment_columns(columns, reader)?.rows.clone(),
             bounds,
         })
     }
 
     #[inline]
     fn overlaps(&self, doc: DocId) -> bool {
-        let [min_lon, min_lat, max_lon, max_lat] = &self.columns;
-        let (Some(min_lon), Some(min_lat), Some(max_lon), Some(max_lat)) = (
-            min_lon.first(doc),
-            min_lat.first(doc),
-            max_lon.first(doc),
-            max_lat.first(doc),
-        ) else {
+        let Some(extent) = self.rows.extent(doc) else {
             return false;
         };
+        let [min_lon, min_lat, max_lon, max_lat] = extent.map(i64::from);
         self.bounds
             .iter()
             .any(|&[low_lon, low_lat, high_lon, high_lat]| {
@@ -475,7 +464,7 @@ impl Weight for InScopeWeight {
         let mut scorer = InScopeScorer {
             scorer: self.weight.scorer(reader, boost)?,
             extents,
-            records: columns.record_id.clone(),
+            rows: columns.rows.clone(),
             counts: columns.record_count.clone(),
             scope: self.scope.clone(),
             held: HashMap::new(),
@@ -493,7 +482,7 @@ impl Weight for InScopeWeight {
 struct InScopeScorer {
     scorer: Box<dyn Scorer>,
     extents: Vec<Extents>,
-    records: Column<u64>,
+    rows: Rows,
     counts: Column<u64>,
     scope: Scope,
     held: HashMap<u32, bool>,
@@ -505,9 +494,7 @@ impl InScopeScorer {
         if !self.extents.iter().all(|extents| extents.overlaps(doc)) {
             return false;
         }
-        let Some(first) = self.records.first(doc) else {
-            return true;
-        };
+        let first = self.rows.record_id(doc);
         let last = first + self.counts.first(doc).unwrap_or(1).max(1) - 1;
         self.holds_record(first) || (last != first && self.holds_record(last))
     }

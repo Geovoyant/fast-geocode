@@ -5,7 +5,10 @@ use std::{
     io::{self, BufWriter, Seek, SeekFrom, Write},
     ops::Deref,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crate::error::{CONTAINER_VERSION, Error, IoPathExt, Result};
@@ -24,6 +27,7 @@ const HEADER_BYTES: u64 = 16;
 const TRAILER_BYTES: usize = 24;
 const SECTION_ALIGN: u64 = 64;
 const WRITE_BUFFER_BYTES: usize = 4 << 20;
+const PAGE_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SectionInfo {
@@ -239,6 +243,7 @@ impl Write for Writer {
 
 #[derive(Clone)]
 pub struct Container {
+    ahead: Ahead,
     bytes: SharedMmap,
     sections: Arc<BTreeMap<String, SectionInfo>>,
 }
@@ -261,6 +266,7 @@ impl Container {
         let mmap = unsafe { MmapOptions::new().map(&file) }.at("failed to mmap", path)?;
         let sections = parse_toc(&mmap)?;
         Ok(Self {
+            ahead: Ahead::default(),
             bytes: SharedMmap(Arc::new(mmap)),
             sections: Arc::new(sections),
         })
@@ -270,15 +276,38 @@ impl Container {
         self.bytes.len() as u64
     }
 
-    pub fn advise_random_reads(&self, available_memory_bytes: u64) -> bool {
+    pub fn advise_random_reads(&self, available_memory_bytes: u64, dense: &str) -> bool {
         let fits = self.file_size() <= available_memory_bytes / 2;
         if fits {
             prefault_ranges(&self.bytes.0, &[(0, self.bytes.len())]);
+        } else {
+            self.advise_sparse_reads(available_memory_bytes / 4, dense);
         }
-        if !fits {
-            let _ = self.bytes.0.advise(memmap2::Advice::Random);
-        }
+        self.ahead.0.store(!fits, Ordering::Relaxed);
         fits
+    }
+
+    fn advise_sparse_reads(&self, mut room: u64, dense: &str) {
+        let _ = self.bytes.0.advise(memmap2::Advice::Random);
+        let mut sections = self.sections.iter().collect::<Vec<_>>();
+        sections.sort_unstable_by_key(|(_, info)| info.len);
+        for (name, info) in sections {
+            if name != dense {
+                let Some(left) = room.checked_sub(info.len) else {
+                    continue;
+                };
+                room = left;
+            }
+            let _ = self.bytes.0.advise_range(
+                memmap2::Advice::Normal,
+                info.offset as usize,
+                info.len as usize,
+            );
+        }
+    }
+
+    pub(crate) fn ahead(&self) -> Ahead {
+        self.ahead.clone()
     }
 
     pub fn prefault_sections(&self, prefix: &str, available_memory_bytes: u64) -> u64 {
@@ -414,6 +443,28 @@ fn prefault_ranges(mmap: &Mmap, ranges: &[(usize, usize)]) {
             continue;
         }
         let _ = mmap.advise_range(Advice::WillNeed, offset, len);
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Ahead(Arc<AtomicBool>);
+
+impl Ahead {
+    pub(crate) fn read(&self, bytes: &[u8]) {
+        if bytes.is_empty() || !self.0.load(Ordering::Relaxed) {
+            return;
+        }
+        let start = bytes.as_ptr().addr() & !(PAGE_BYTES - 1);
+        let len = bytes.as_ptr().addr() + bytes.len() - start;
+        // SAFETY: MADV_WILLNEED changes no memory, and the range is the pages
+        // that hold a live slice. A refused hint only means a later read waits.
+        unsafe {
+            libc::madvise(
+                std::ptr::with_exposed_provenance_mut(start),
+                len,
+                libc::MADV_WILLNEED,
+            );
+        }
     }
 }
 

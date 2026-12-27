@@ -1,7 +1,10 @@
 use crate::util::street_words::{expand_address_abbreviations, expand_street_name};
 use std::{
     collections::{BTreeSet, HashMap},
-    fmt, fs, io,
+    fmt,
+    fs::{self, File},
+    io::{self, BufWriter, Write},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
@@ -9,7 +12,7 @@ use std::{
 use crate::error::{Error, IoPathExt, Result};
 use rstar::{RTree, primitives::GeomWithData};
 use tantivy::{
-    Index, IndexWriter, ReloadPolicy, TantivyDocument,
+    HasLen, Index, IndexWriter, ReloadPolicy, TantivyDocument,
     directory::{
         Directory, FileHandle, RamDirectory, WatchCallback, WatchHandle, WritePtr,
         error::{DeleteError, OpenReadError, OpenWriteError},
@@ -26,12 +29,12 @@ use tantivy::{
 };
 
 use crate::{
-    container::{self, Bytes, Container},
+    container::{self, Ahead, Bytes, Container},
     context_postings,
     extsort::Scratch,
     geo::{Extent, quantize},
     memory::{Budget, Reservation},
-    pack::RowIndex,
+    pack::{RowIndex, candidates},
     record::{
         AddressComponents, AddressRecord, InterpolationAddressComponents, InterpolationRecord,
         Layer, PlaceRecord, PoiRecord, PostcodeRecord, Record, StreetRecord, place_rank,
@@ -44,7 +47,8 @@ use crate::{
 };
 
 pub const TEXT_SECTION_PREFIX: &str = "text/";
-pub const TEXT_INDEX_SCHEMA_VERSION: u32 = 17;
+const READ_AHEAD_BYTES: usize = 64 << 10;
+pub const TEXT_INDEX_SCHEMA_VERSION: u32 = 18;
 pub(crate) const POSTCODE_AREA_RADIUS_M: f64 = 10_000.0;
 
 const MIN_INDEX_MEMORY_BYTES: usize = 16 << 20;
@@ -77,6 +81,7 @@ fn create_dir(path: &Path) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 const LABEL: &str = "pack-text";
+const CANDIDATE_ROWS_FILE: &str = "candidates.rows";
 const AUTOCOMPLETE_SUBJECT_FIELD: &str = "autocomplete_subject_text";
 const PLACE_NAME_FIELD: &str = "place_name_text";
 const PLACE_CONTENT_FIELD: &str = "place_content_text";
@@ -108,6 +113,7 @@ pub(crate) const MIN_LON_FIELD: &str = "min_lon";
 pub(crate) const MIN_LAT_FIELD: &str = "min_lat";
 pub(crate) const MAX_LON_FIELD: &str = "max_lon";
 pub(crate) const MAX_LAT_FIELD: &str = "max_lat";
+pub(crate) const RECORD_ID_FIELD: &str = "record_id";
 pub(crate) const RECORD_COUNT_FIELD: &str = "record_count";
 pub(crate) const NAME_WORDS_FIELD: &str = "name_words";
 pub(crate) const PLACE_RANK_FIELD: &str = "place_rank";
@@ -508,7 +514,7 @@ impl Writer {
             self.scratch.remove_dir(&compact)?;
         }
         let compact = create_dir(&compact)?;
-        let context = self.compact(&merged, &compact)?;
+        let (context, rows) = self.compact(&merged, &compact)?;
         let mut files = fs::read_dir(&merged)?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<io::Result<Vec<_>>>()?;
@@ -534,13 +540,39 @@ impl Writer {
             bytes += fs::metadata(&file)?.len();
             pack.add_file(&section, TEXT_INDEX_SCHEMA_VERSION, &file)?;
         }
-        for (section, data) in [
-            (context_postings::TERMS_SECTION, &context.terms),
-            (context_postings::POSTINGS_SECTION, &context.postings),
+        let context_version = context_postings::CONTEXT_POSTINGS_VERSION;
+        for (section, version, data) in [
+            (
+                context_postings::TERMS_SECTION,
+                context_version,
+                &context.terms,
+            ),
+            (
+                context_postings::POSTINGS_SECTION,
+                context_version,
+                &context.postings,
+            ),
+            (
+                candidates::WIDE_SECTION,
+                candidates::CANDIDATES_VERSION,
+                &rows.wide,
+            ),
+            (
+                candidates::BOXES_SECTION,
+                candidates::CANDIDATES_VERSION,
+                &rows.boxes,
+            ),
         ] {
             bytes += u64::try_from(data.len())?;
-            pack.add(section, context_postings::CONTEXT_POSTINGS_VERSION, data)?;
+            pack.add(section, version, data)?;
         }
+        let rows = compact.join(CANDIDATE_ROWS_FILE);
+        bytes += fs::metadata(&rows)?.len();
+        pack.add_file(
+            candidates::ROWS_SECTION,
+            candidates::CANDIDATES_VERSION,
+            &rows,
+        )?;
         let Self {
             parts,
             path,
@@ -557,7 +589,11 @@ impl Writer {
         })
     }
 
-    fn compact(&self, merged: &Path, compact: &Path) -> Result<context_postings::Built> {
+    fn compact(
+        &self,
+        merged: &Path,
+        compact: &Path,
+    ) -> Result<(context_postings::Built, candidates::Built)> {
         let index = Index::open_in_dir(merged)?;
         let reader = index
             .reader_builder()
@@ -589,16 +625,34 @@ impl Writer {
                             field,
                         )?;
                     }
+                    candidates::drop_columns(
+                        &source,
+                        &target,
+                        &segment.relative_path(SegmentComponent::FastFields),
+                    )?;
                 }
                 Ok(())
+            });
+            let rows = scope.spawn(|| -> Result<candidates::Built> {
+                let segment = segments.first().ok_or_else(|| {
+                    Error::Inconsistent("the merged text index has no segment".into())
+                })?;
+                let path = compact.join(CANDIDATE_ROWS_FILE);
+                let mut out = BufWriter::new(File::create(&path).at("failed to create", &path)?);
+                let built = candidates::write(segment, &mut out)?;
+                out.flush()?;
+                Ok(built)
             });
             let built = context_postings::build(segments.first(), field);
             let stripped = strip
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            let rows = rows
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             let built = built?;
             stripped?;
-            Ok(built)
+            Ok((built, rows?))
         })
     }
 
@@ -660,7 +714,7 @@ impl Fields {
 
     pub fn from_schema(schema: &Schema) -> Result<Self> {
         Ok(Self {
-            record_id: schema.get_field("record_id")?,
+            record_id: schema.get_field(RECORD_ID_FIELD)?,
             record_count: schema.get_field(RECORD_COUNT_FIELD)?,
             layer: schema.get_field("layer")?,
             content_text: schema.get_field("content_text")?,
@@ -1030,9 +1084,31 @@ pub fn open_text_index(container: &Container) -> Result<Index> {
     Ok(Index::open(PackDirectory::new(container)?)?)
 }
 
+#[derive(Debug, Clone)]
+struct PackFile {
+    bytes: Bytes,
+    ahead: Ahead,
+}
+
+impl HasLen for PackFile {
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+impl FileHandle for PackFile {
+    fn read_bytes(&self, range: Range<usize>) -> io::Result<Bytes> {
+        let head = range.start..range.end.min(range.start + READ_AHEAD_BYTES);
+        if let Some(head) = self.bytes.get(head) {
+            self.ahead.read(head);
+        }
+        self.bytes.read_bytes(range)
+    }
+}
+
 #[derive(Clone)]
 struct PackDirectory {
-    files: Arc<HashMap<PathBuf, Bytes>>,
+    files: Arc<HashMap<PathBuf, PackFile>>,
     scratch: RamDirectory,
 }
 
@@ -1059,7 +1135,13 @@ impl PackDirectory {
                     expected: TEXT_INDEX_SCHEMA_VERSION,
                 });
             }
-            files.insert(PathBuf::from(file), container.raw_section(name)?);
+            files.insert(
+                PathBuf::from(file),
+                PackFile {
+                    bytes: container.raw_section(name)?,
+                    ahead: container.ahead(),
+                },
+            );
         }
         if files.is_empty() {
             return Err(Error::MissingSection {
@@ -1076,7 +1158,7 @@ impl PackDirectory {
 impl Directory for PackDirectory {
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
         match self.files.get(path) {
-            Some(bytes) => Ok(Arc::new(bytes.clone())),
+            Some(file) => Ok(Arc::new(file.clone())),
             None => self.scratch.get_file_handle(path),
         }
     }
@@ -1095,7 +1177,7 @@ impl Directory for PackDirectory {
 
     fn atomic_read(&self, path: &Path) -> Result<Vec<u8>, OpenReadError> {
         match self.files.get(path) {
-            Some(bytes) => Ok(bytes.as_slice().to_vec()),
+            Some(file) => Ok(file.bytes.as_slice().to_vec()),
             None => self.scratch.atomic_read(path),
         }
     }
@@ -1136,7 +1218,7 @@ fn empty_store() -> Result<Vec<u8>> {
 
 fn build_schema() -> (Schema, Fields) {
     let mut builder = Schema::builder();
-    let record_id = builder.add_u64_field("record_id", FAST);
+    let record_id = builder.add_u64_field(RECORD_ID_FIELD, FAST);
     let record_count = builder.add_u64_field(RECORD_COUNT_FIELD, FAST);
     let exact_unstored = exact_string_options();
     let layer = builder.add_text_field("layer", exact_unstored.clone());
@@ -1672,12 +1754,10 @@ mod tests {
             "{count} documents keep no store of their own: {store_bytes} bytes"
         );
         assert_eq!(segments.len(), 1, "the parts are joined into one segment");
-        let ids = segments[0]
-            .fast_fields()
-            .u64("record_id")
-            .expect("record ids");
+        let rows =
+            candidates::Rows::open(pack.container(), segments[0].max_doc()).expect("record ids");
         let records = (0..segments[0].max_doc())
-            .map(|doc| ids.first(doc).expect("record id"))
+            .map(|doc| rows.record_id(doc))
             .collect::<Vec<_>>();
         let mut sorted = records.clone();
         sorted.sort_unstable();

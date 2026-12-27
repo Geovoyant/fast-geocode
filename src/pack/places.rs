@@ -19,6 +19,7 @@ use crate::{
     pack::{self, RowIndex},
     parse::lattice::{dictionary::admin_aliases, dictionary_key},
     record::{Layer, PlaceLayer, context::TierSet},
+    resources::Resources,
 };
 
 const TUPLES_PER_TASK: u32 = 4096;
@@ -611,6 +612,13 @@ pub fn load(pack: &pack::Reader) -> Result<Reader> {
     Reader::open(&path, fingerprint)
 }
 
+pub fn verify(pack: &pack::Reader) -> Result<()> {
+    match Reader::open_if_current(&sidecar_path(pack.path()), fingerprint(pack))? {
+        Some(table) => table.verify(),
+        None => Ok(()),
+    }
+}
+
 pub fn sidecar_path(pack: &Path) -> PathBuf {
     pack.with_added_extension("places")
 }
@@ -622,7 +630,19 @@ pub struct Reader {
     entries: usize,
     arena: usize,
     lists: usize,
-    names: Map<Vec<u8>>,
+    names: Map<Names>,
+}
+
+#[derive(Clone)]
+struct Names {
+    bytes: Arc<Mmap>,
+    start: usize,
+}
+
+impl AsRef<[u8]> for Names {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[self.start..]
+    }
 }
 
 impl std::fmt::Debug for Reader {
@@ -662,6 +682,9 @@ impl Reader {
         // SAFETY: the place table is written whole to a temporary name and
         // renamed into place, and nothing writes it while it is mapped.
         let bytes = unsafe { Mmap::map(&file) }.at("failed to map the place table", path)?;
+        if bytes.len() as u64 > Resources::probe().available_memory_bytes / 4 {
+            let _ = bytes.advise(memmap2::Advice::Random);
+        }
         Self::of(Arc::new(bytes))
     }
 
@@ -695,48 +718,37 @@ impl Reader {
                 bytes.len()
             )));
         }
-        let names = Map::new(bytes[bytes.len() - fst..].to_vec())?;
-        let reader = Self {
+        let names = Map::new(Names {
+            start: bytes.len() - fst,
+            bytes: Arc::clone(&bytes),
+        })?;
+        Ok(Self {
             bytes,
             built_for,
             entries,
             arena,
             lists,
             names,
-        };
-        reader.check()?;
-        Ok(reader)
+        })
     }
 
-    fn check(&self) -> Result<()> {
+    fn verify(&self) -> Result<()> {
         for id in 0..self.entries {
-            let (entry, (at, count)) = self.raw(id)?;
-            if u64::from(at) + u64::from(count) > self.arena as u64 {
-                return Err(corrupt(&format!("place {id} reaches past the tuple arena")));
-            }
-            if entry
-                .parent
-                .is_some_and(|parent| parent as usize >= self.entries)
-            {
-                return Err(corrupt(&format!("place {id} has a parent past the table")));
-            }
+            self.raw(id)?;
         }
         let mut stream = self.names.stream();
         while let Some((key, value)) = stream.next() {
             let (at, count) = list_span(value);
-            if at + count > self.lists {
+            if at + count > self.lists
+                || self
+                    .list(value)
+                    .iter()
+                    .any(|&place| place as usize >= self.entries)
+            {
                 return Err(corrupt(&format!(
                     "name {:?} lists places past the table",
                     String::from_utf8_lossy(key)
                 )));
-            }
-            for index in at..at + count {
-                if self.word(self.lists_start() + index) as usize >= self.entries {
-                    return Err(corrupt(&format!(
-                        "name {:?} names a place past the table",
-                        String::from_utf8_lossy(key)
-                    )));
-                }
             }
         }
         Ok(())
@@ -756,7 +768,17 @@ impl Reader {
     }
 
     fn raw(&self, id: usize) -> Result<(Entry, (u32, u32))> {
-        Entry::get(self.entry_bytes(id)?)
+        let (entry, (at, count)) = Entry::get(self.entry_bytes(id)?)?;
+        if u64::from(at) + u64::from(count) > self.arena as u64 {
+            return Err(corrupt(&format!("place {id} reaches past the tuple arena")));
+        }
+        if entry
+            .parent
+            .is_some_and(|parent| parent as usize >= self.entries)
+        {
+            return Err(corrupt(&format!("place {id} has a parent past the table")));
+        }
+        Ok((entry, (at, count)))
     }
 
     fn entry_bytes(&self, id: usize) -> Result<&[u8]> {
@@ -800,6 +822,10 @@ impl Reader {
 
     fn list(&self, value: u64) -> Vec<u32> {
         let (at, count) = list_span(value);
+        assert!(
+            at + count <= self.lists,
+            "a name lists places past the table"
+        );
         (at..at + count)
             .map(|index| self.word(self.lists_start() + index))
             .collect()
@@ -1038,7 +1064,8 @@ mod tests {
         far[extent_count..extent_count + 4].copy_from_slice(&100u32.to_le_bytes());
         let damaged = dir.join("far.places");
         fs::write(&damaged, &far).unwrap();
-        let error = Reader::open(&damaged, 7).expect_err("out of bounds");
+        let damage = |path| Reader::open(path, 7).and_then(|table| table.verify());
+        let error = damage(&damaged).expect_err("out of bounds");
         assert!(
             error.to_string().contains("past the tuple arena"),
             "{error}"
@@ -1049,7 +1076,7 @@ mod tests {
         parent[parent_at..parent_at + 4].copy_from_slice(&9u32.to_le_bytes());
         let damaged = dir.join("parent.places");
         fs::write(&damaged, &parent).unwrap();
-        let error = Reader::open(&damaged, 7).expect_err("parent");
+        let error = damage(&damaged).expect_err("parent");
         assert!(
             error.to_string().contains("parent past the table"),
             "{error}"

@@ -185,6 +185,7 @@ stable_deref_trait = "1.2"
 # refuses them.
 suppaftp = { version = "13.1.0", default-features = false }
 tantivy = "0.25.0"
+tantivy-sstable = "0.6"
 # The automaton trait Tantivy's term dictionaries walk, to find the terms a
 # query word may be a typo of. Tantivy's own fuzzy query has no prefix length.
 tantivy-fst = "0.5"
