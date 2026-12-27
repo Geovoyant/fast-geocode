@@ -25,6 +25,7 @@ use crate::{
     categories,
     http::{
         admission::{Class, Lookups},
+        answers::{self, Answers},
         batch::{self, Lookup},
         bounds, health, house,
         jobs::{self, JobStore},
@@ -70,6 +71,7 @@ pub(crate) struct AppState {
     hook_hosts: Arc<[String]>,
     public_url: Option<Arc<str>>,
     callers: Arc<CallerCache>,
+    answers: Arc<Answers>,
 }
 
 const CALLER_CACHE_ENTRIES: usize = 4_096;
@@ -144,6 +146,7 @@ impl AppState {
             hook_hosts: Arc::from([]),
             public_url: None,
             callers: Arc::default(),
+            answers: Answers::within(resources.available_memory_bytes),
         })
     }
 
@@ -357,6 +360,10 @@ pub(crate) fn native_router(state: &AppState) -> Router<AppState> {
         .route("/autocomplete", get_only(autocomplete))
         .route("/geocode", batchable(geocode, geocode_batch, max_body))
         .route("/reverse", batchable(reverse, reverse_batch, max_body))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state.answers),
+            answers::reuse,
+        ))
         .route("/jobs", only(MethodFilter::POST, "POST", jobs::create))
         .route(
             "/jobs/{id}",
