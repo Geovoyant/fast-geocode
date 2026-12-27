@@ -25,7 +25,7 @@ Options:
           The region's catalog id, for example `canada/ontario`. Repeat it to build one Pack covering several regions, served by one process
 
       --name <NAME>
-          What to call a Pack of several regions. Defaults to their ids joined; ignored when building one region
+          What to call the Pack. Defaults to the region ids joined
 
       --memory-budget-mb <MEMORY_BUDGET_MB>
           Memory the build may hold in MiB, on top of 512 MiB and 64 MiB per worker thread. Sized to this machine when not set

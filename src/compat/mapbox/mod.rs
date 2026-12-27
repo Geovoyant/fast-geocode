@@ -19,7 +19,7 @@ use crate::{
         Accuracy, Attribution, Common, ForwardCollection, ForwardFeature, PartMatch, QueryMatch,
         ReverseCollection, ReverseFeature,
     },
-    compat::{Args, VendorError, encode_area_id, encode_id, native},
+    compat::{Args, VendorError, encode_area_id, encode_id, native::Caller},
     http::problem::Problem,
     http::server::AppState,
     iso,
@@ -27,12 +27,12 @@ use crate::{
 };
 
 async fn autocomplete_with_interpolation(
-    state: &AppState,
+    caller: Caller<'_>,
     args: Args,
     types: Option<&Types>,
 ) -> Result<ForwardCollection, Problem> {
     address_then_interpolation(
-        |args| native::autocomplete(state, args),
+        |args| caller.autocomplete(args),
         args,
         types,
         |found| !found.features.is_empty(),
@@ -42,12 +42,12 @@ async fn autocomplete_with_interpolation(
 }
 
 async fn geocode_with_interpolation(
-    state: &AppState,
+    caller: Caller<'_>,
     args: Args,
     types: Option<&Types>,
 ) -> Result<ForwardCollection, Problem> {
     address_then_interpolation(
-        |args| native::geocode(state, args),
+        |args| caller.geocode(args),
         args,
         types,
         |found| found.features.first().is_some_and(matches_address),
@@ -329,6 +329,10 @@ impl Types {
             },
             _ => None,
         }
+    }
+
+    fn filters_answers(&self) -> bool {
+        self.og_layer().is_none()
     }
 
     fn reverse_layer(&self) -> Option<&'static str> {

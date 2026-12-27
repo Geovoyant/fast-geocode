@@ -164,7 +164,7 @@ pub(crate) fn state_form(country: &str) -> StateForm {
             .collect()
     });
     forms
-        .get(&country.to_ascii_uppercase())
+        .get(country)
         .or_else(|| forms.get("ZZ"))
         .copied()
         .unwrap_or(StateForm::Unwritten)

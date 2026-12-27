@@ -10,7 +10,7 @@ use crate::{
         usps::{self, Style, UsAddress},
     },
     iso,
-    record::Layer,
+    record::{Layer, labels::unit_label},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -65,6 +65,7 @@ struct Properties {
     highlights: Vec<Highlight>,
     building: Option<crate::record::Building>,
     door: Option<String>,
+    street_postcode: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -197,6 +198,7 @@ impl Feature {
                             && (access.lat - coordinates[1]).abs() < 1e-7
                     })
                     .map(|access| access.kind.clone()),
+                street_postcode: None,
             },
         }
     }
@@ -620,14 +622,18 @@ impl Feature {
         let accuracy = properties.accuracy.as_str();
         let is_street_line = matches!(layer, "address" | "interpolation" | "street");
         let area = |area: &Option<Area>| area.as_ref().map(|area| area.name.clone());
-        let zip_plus_four = address.postcode.as_deref().and_then(|postcode| {
+        let postcode = address
+            .postcode
+            .as_ref()
+            .or(properties.street_postcode.as_ref());
+        let zip_plus_four = postcode.and_then(|postcode| {
             (self.country_code() == Some("US"))
                 .then(|| usps::zip_plus_four(postcode))
                 .flatten()
         });
         let (postal_code, postal_code_ext) = match zip_plus_four {
             Some((zip, extension)) => (Some(zip.to_string()), Some(extension.to_string())),
-            None => (address.postcode.clone(), None),
+            None => (postcode.cloned(), None),
         };
         let region = self.region();
         let region_code = region
@@ -1117,8 +1123,7 @@ fn split_label(label: &str, name: &str, unit: Option<&str>) -> (String, Option<S
         Some((first, after)) => (first, Some(after)),
         None => (rest, None),
     };
-    let names_unit = unit.is_some_and(|unit| first.split_whitespace().any(|word| word == unit));
-    if names_unit {
+    if unit.is_some_and(|unit| first == unit_label(unit)) {
         (format!("{name}, {first}"), after.map(str::to_string))
     } else {
         (name.to_string(), Some(rest.to_string()))
@@ -1565,6 +1570,29 @@ mod tests {
     }
 
     #[test]
+    fn a_bulk_row_takes_the_postcode_of_its_street() {
+        let feature = serde_json::from_value::<Feature>(serde_json::json!({
+            "geometry": {"coordinates": [-79.0, 43.0]},
+            "properties": {
+                "id": "osm:node:1", "layer": "address", "accuracy": "rooftop",
+                "name": "7 Harbour Lane", "label": "7 Harbour Lane, Toronto",
+                "source": {"dataset": "osm"},
+                "address": {"housenumber": "7", "street": "Harbour Lane"},
+                "street_postcode": "M9Z 9Z9",
+            },
+        }))
+        .expect("an og feature");
+        assert_eq!(
+            feature
+                .candidate(Product::Geocode)
+                .address
+                .postal_code
+                .as_deref(),
+            Some("M9Z 9Z9")
+        );
+    }
+
+    #[test]
     fn a_zip_plus_four_comes_apart() {
         assert_eq!(usps::zip_plus_four("12180-8371"), Some(("12180", "8371")));
         assert_eq!(usps::zip_plus_four("12180"), None);
@@ -1602,6 +1630,17 @@ mod tests {
                 Some("5")
             ),
             ("100 King Street West, Unit 5".to_string(), None)
+        );
+        assert_eq!(
+            split(
+                "10 King Street, Flat 2, London",
+                "10 King Street",
+                Some("Flat 2")
+            ),
+            (
+                "10 King Street, Flat 2".to_string(),
+                Some("London".to_string())
+            )
         );
         assert_eq!(
             split(

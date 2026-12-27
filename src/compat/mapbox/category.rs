@@ -8,7 +8,8 @@ use super::{Api, Params, not_found, searchbox};
 use crate::{
     categories,
     compat::{Args, VendorError, native},
-    http::server::AppState,
+    http::{bounds::MAX_SEARCH_LIMIT, server::AppState},
+    search::DEFAULT_SEARCH_LIMIT,
     util::geo::METRES_PER_DEGREE,
 };
 
@@ -247,16 +248,21 @@ pub(super) async fn search(
 ) -> Result<Json<searchbox::Collection>, VendorError> {
     let params = Params::from_query(Api::SearchBox, query)?;
     let categories = og_categories(&id).ok_or_else(not_found)?;
-    if let Some(limit) = params.get("limit") {
-        let within = limit
-            .parse::<usize>()
-            .is_ok_and(|limit| (1..=MAX_LIMIT).contains(&limit));
-        if !within {
-            return Err(Api::SearchBox.invalid(format!(
-                "limit must be a whole number from 1 to {MAX_LIMIT}"
-            )));
-        }
-    }
+    let limit = params
+        .get("limit")
+        .map(|limit| {
+            limit
+                .parse::<usize>()
+                .ok()
+                .filter(|limit| (1..=MAX_LIMIT).contains(limit))
+                .ok_or_else(|| {
+                    Api::SearchBox.invalid(format!(
+                        "limit must be a whole number from 1 to {MAX_LIMIT}"
+                    ))
+                })
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_SEARCH_LIMIT);
     let radius = params.get("radius").map(radius_metres).transpose()?;
     if radius.is_some() && params.focus(Api::SearchBox)?.is_none() {
         return Err(Api::SearchBox.invalid("radius needs proximity"));
@@ -271,8 +277,13 @@ pub(super) async fn search(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let fetched = if excluded.is_empty() {
+        limit
+    } else {
+        MAX_SEARCH_LIMIT
+    };
     let args = Args::new()
-        .maybe("limit", params.get("limit"))
+        .set("limit", fetched.to_string())
         .maybe("country", params.get("country"))
         .maybe("focus", params.focus(Api::SearchBox)?)
         .maybe("radius", radius.map(|metres| metres.to_string()))
@@ -289,9 +300,9 @@ pub(super) async fn search(
             .as_deref()
             .is_some_and(|category| categories::holds(&excluded, category))
     });
+    collection.features.truncate(limit);
     Ok(Json(searchbox::Collection::forward(
         &collection,
-        None,
         state.pack(),
     )))
 }

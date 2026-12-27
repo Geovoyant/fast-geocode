@@ -72,6 +72,7 @@ use crate::{
         },
         resume::{self, FORMAT_VERSION, FileStamp, Fingerprint, Found, Leftover, Manifest},
     },
+    container::Container,
     enclosing::AreaTags,
     extsort::{
         AdmittedSort, ExternalSorter, IndexedSpool, MergeRange, RangeMemory, RangedSort, RunState,
@@ -226,7 +227,7 @@ pub fn plan_osm_build(options: &BuildOsmOptions) -> Result<BuildPlan> {
             )));
         }
     }
-    let held = settle_leftovers(options)?.map_or(0, |found| found.bytes);
+    let resumable = settle_leftovers(options)?;
     let scratch = options.scratch_dir.as_deref().unwrap_or(&options.pack);
     plan_build_holding(
         total_input_bytes(&options.inputs)?,
@@ -236,20 +237,20 @@ pub fn plan_osm_build(options: &BuildOsmOptions) -> Result<BuildPlan> {
         options.memory_budget_bytes,
         options.scratch_budget_bytes,
         options.force,
-        held,
+        resumable.first(),
     )
 }
 
-fn settle_leftovers(options: &BuildOsmOptions) -> Result<Option<Found>> {
+fn settle_leftovers(options: &BuildOsmOptions) -> Result<Vec<Found>> {
     let found = resume::find(&options.pack)?;
     match options.leftover {
         Leftover::Refuse if !found.is_empty() => Err(resume::refusal(&options.pack, &found)),
-        Leftover::Refuse => Ok(None),
+        Leftover::Refuse => Ok(Vec::new()),
         Leftover::Clear => {
             for found in &found {
                 resume::clear(found)?;
             }
-            Ok(None)
+            Ok(Vec::new())
         }
         Leftover::Resume => {
             let (resumable, unusable): (Vec<_>, Vec<_>) =
@@ -257,12 +258,7 @@ fn settle_leftovers(options: &BuildOsmOptions) -> Result<Option<Found>> {
             for found in &unusable {
                 resume::clear(found)?;
             }
-            for older in resumable.iter().skip(1) {
-                options.observer.warned(&format!(
-                    "{older} is left as it is: only the last checkpointed build is resumed"
-                ));
-            }
-            Ok(resumable.into_iter().next())
+            Ok(resumable)
         }
     }
 }
@@ -924,7 +920,13 @@ impl<'a> Run<'a> {
                 .as_ref()
                 .map(|source| format!("{source:?}")),
         )?;
-        let leftover = settle_leftovers(options)?;
+        let mut resumable = settle_leftovers(options)?.into_iter();
+        let leftover = resumable.next();
+        for older in resumable {
+            options.observer.warned(&format!(
+                "{older} is left as it is: only the last checkpointed build is resumed"
+            ));
+        }
         if options.cancel.load(Ordering::Relaxed) {
             return Err(crate::error::BuildCancelled.into());
         }
@@ -1699,11 +1701,13 @@ impl<'a> Run<'a> {
     }
 
     fn extracts(&self) -> Result<Option<Vec<[f64; 4]>>> {
-        self.options
+        let boxes = self
+            .options
             .inputs
             .iter()
-            .map(|input| pbf::header_bbox(input))
-            .collect()
+            .map(|input| Ok(pbf::header_bbox(input)?.map(pbf::split_at_antimeridian)))
+            .collect::<Result<Option<Vec<_>>>>()?;
+        Ok(boxes.map(|boxes| boxes.concat()))
     }
 
     fn address_files(&self) -> Result<Vec<AddressFile>> {
@@ -1965,7 +1969,8 @@ impl<'a> Run<'a> {
         } else {
             self.plan.scratch_disk_needed_bytes
         };
-        let disk_room = free.saturating_sub(plan_need.saturating_sub(self.plan.held_scratch_bytes));
+        let disk_room =
+            free.saturating_sub(plan_need.saturating_sub(self.plan.held_on_scratch_volume()));
         let cap_room = self.scratch.budget().map_or(disk_room, |cap| {
             let margin = cap / 100 * OVERTURE_SCRATCH_HEADROOM_PERCENT;
             cap.saturating_sub(self.plan.scratch_disk_needed_bytes.saturating_add(margin))
@@ -2431,9 +2436,6 @@ impl<'a> Run<'a> {
             areas::runtime::VERSION,
             atoms.path().to_path_buf(),
         )])?;
-        stats
-            .sections
-            .insert(areas::runtime::SECTION.to_string(), atoms.bytes());
         stats.bytes = sealed.bytes();
         self.progress.finish(BuildStage::Indexes);
         self.build.report.phases.pack_seal_ms += started.elapsed().as_millis();
@@ -2669,15 +2671,9 @@ impl<'a> Run<'a> {
         )?;
         if let Some(weights) = weights {
             let bytes = weights.to_bytes();
-            add_section(sealed, stats, WEIGHTS_SECTION, WEIGHTS_VERSION, &bytes)?;
+            sealed.add_section(WEIGHTS_SECTION, WEIGHTS_VERSION, &bytes)?;
             let typed = training.typed_queries.to_bytes();
-            add_section(
-                sealed,
-                stats,
-                TYPED_QUERIES_SECTION,
-                TYPED_QUERIES_VERSION,
-                &typed,
-            )?;
+            sealed.add_section(TYPED_QUERIES_SECTION, TYPED_QUERIES_VERSION, &typed)?;
         }
         let scratch = Arc::clone(&self.scratch);
         sample.saved = None;
@@ -2698,9 +2694,7 @@ impl<'a> Run<'a> {
             .as_ref()
             .is_some_and(|report| report.kept + report.duplicates > 0)
         {
-            add_section(
-                sealed,
-                stats,
+            sealed.add_section(
                 crate::pack::OVERTURE_NOTICES_SECTION,
                 1,
                 crate::licences::OVERTURE_NOTICES.as_bytes(),
@@ -2721,29 +2715,13 @@ impl<'a> Run<'a> {
                     .report
                     .datasets
                     .push(crate::tiger::DATASET.to_string());
-                if sections
-                    .iter()
-                    .any(|(name, _)| *name == crate::tiger::SIDE_BLOCKS_SECTION)
-                {
+                if sections.contains(&crate::tiger::SIDE_BLOCKS_SECTION) {
                     self.build.report.datasets.push("tiger:2026:faces".into());
                 }
-                stats.sections.extend(
-                    sections
-                        .into_iter()
-                        .map(|(name, len)| (name.to_string(), len)),
-                );
             }
-            for (historical, section, dataset) in [
-                (
-                    false,
-                    crate::tiger::BLOCKS_SECTION,
-                    crate::tiger::BLOCKS_DATASET,
-                ),
-                (
-                    true,
-                    crate::tiger::HISTORICAL_SECTION,
-                    "tiger:2010:tabblock10",
-                ),
+            for (historical, dataset) in [
+                (false, crate::tiger::BLOCKS_DATASET),
+                (true, "tiger:2010:tabblock10"),
             ] {
                 let bytes = tiger::add_blocks(
                     sealed,
@@ -2755,16 +2733,9 @@ impl<'a> Run<'a> {
                 )?;
                 if bytes > 0 {
                     self.build.report.datasets.push(dataset.to_string());
-                    stats.sections.insert(section.to_string(), bytes);
                 }
             }
-            let bytes =
-                tiger::add_zcta(sealed, &self.options.pack, &counties, &self.progress, &gate)?;
-            if bytes > 0 {
-                stats
-                    .sections
-                    .insert(crate::tiger::ZCTA_SECTION.into(), bytes);
-            }
+            tiger::add_zcta(sealed, &self.options.pack, &counties, &self.progress, &gate)?;
         }
         stats.bytes = sealed.bytes();
         self.progress.finish(BuildStage::StructuredIndex);
@@ -2781,7 +2752,11 @@ impl<'a> Run<'a> {
         report.output.pack_bytes = stats.bytes;
         report.output.record_count = sealed.manifest().record_count;
         report.output.text_index_bytes = stats.text_index_bytes;
-        report.output.sections = std::mem::take(&mut stats.sections);
+        report.output.sections = Container::open(sealed.path())?
+            .sections()
+            .iter()
+            .map(|(name, info)| (name.clone(), info.len))
+            .collect();
         report.output.rejection_count = self.build.audit.count;
         report.scratch.peak_heap_bytes = alloc::peak_bytes().unwrap_or_default() as u64;
         report.phases.total_ms = self.elapsed().as_millis();
@@ -3166,18 +3141,6 @@ fn sorter_report<T: Spill + Ord + Send + Sync + 'static>(
         items: stats.items,
         runs: stats.runs,
     }
-}
-
-fn add_section(
-    sealed: &mut SealedPack,
-    stats: &mut BuildStats,
-    name: &str,
-    version: u32,
-    bytes: &[u8],
-) -> Result<()> {
-    sealed.add_section(name, version, bytes)?;
-    stats.sections.insert(name.to_string(), bytes.len() as u64);
-    Ok(())
 }
 
 fn sorted<T: Spill + Ord + Send + Sync + 'static>(
@@ -4735,7 +4698,9 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::{
-        test_pbf::{TestElement, moved, node, relation, renumbered, way, write_pbf},
+        test_pbf::{
+            TestElement, moved, node, relation, renumbered, way, write_pbf, write_pbf_with_bounds,
+        },
         *,
     };
 
@@ -5300,6 +5265,57 @@ mod tests {
                 Some(crate::api::PartMatch::Matched)
             );
         }
+    }
+
+    #[test]
+    fn an_extract_across_the_antimeridian_takes_addresses_on_both_sides() {
+        let dir = temp_dir("antimeridian-extract");
+        let input = dir.join("fiji.osm.pbf");
+        write_pbf_with_bounds(
+            &input,
+            &[vec![node(
+                1,
+                -18.1,
+                178.4,
+                &[("place", "town"), ("name", "Suva")],
+            )]],
+            Some([177.0, -19.0, -178.0, -16.0]),
+        );
+        let path = dir.join("addresses.csv");
+        fs::write(
+            &path,
+            concat!(
+                "LON,LAT,NUMBER,STREET\n",
+                "178.4,-18.1,1,Victoria Parade\n",
+                "-179.9,-17.0,2,Lomaloma Road\n",
+                "170.0,-17.0,3,West Road\n",
+                "0.0,-17.0,4,Far Road\n",
+            ),
+        )
+        .expect("address fixture");
+        let report = build_osm_pack(&BuildOsmOptions {
+            inputs: vec![input],
+            pack: dir.join("pack"),
+            addresses: Some(Arc::new(addresses::AddressFiles(vec![
+                addresses::AddressFile {
+                    dataset: "openaddresses:fiji".to_owned(),
+                    path,
+                    entry: None,
+                    area: None,
+                    excluded: Vec::new(),
+                    outlines: Vec::new(),
+                    meta: None,
+                },
+            ]))),
+            ..Default::default()
+        })
+        .expect("build");
+        let import = &report.imports[0];
+        assert_eq!((import.rows, import.accepted), (4, 2));
+        assert_eq!(
+            import.rejected,
+            BTreeMap::from([("outside_extract".to_owned(), 2)])
+        );
     }
 
     struct Imported {
@@ -6078,6 +6094,7 @@ mod tests {
                 .any(|name| name.contains("reject"))
         );
         assert_eq!(report.output.rejection_count, rejections.len() as u64);
+        assert_eq!(report.output.sections, reader.section_sizes());
         let generation = reader.path().parent().expect("generation");
         assert!(generation.join(AUDIT_DIR).join(BUILD_REPORT_FILE).is_file());
 
@@ -6521,6 +6538,7 @@ mod tests {
                     moved(renumbered(buildings_with_entrances(), 8000), 6.0, 0.0),
                 ),
                 ("ranked", renumbered(ranked_cafes(), 9000)),
+                ("courtyard", renumbered(courtyard(), 10_000)),
             ]),
             |dir| {
                 let qrank = dir.join("qrank.csv");
@@ -6641,6 +6659,47 @@ mod tests {
         assert!(inside((4.930, 4.950), point.lon) && inside((52.300, 52.320), point.lat));
         assert!(
             !(inside((4.935, 4.945), point.lon) && inside((52.305, 52.315), point.lat)),
+            "its point is not in the hole: {point:?}"
+        );
+    }
+
+    fn courtyard() -> Vec<Vec<TestElement>> {
+        let nodes = vec![
+            node(1, 60.300, 4.930, &[]),
+            node(2, 60.300, 4.950, &[]),
+            node(3, 60.320, 4.950, &[]),
+            node(4, 60.320, 4.930, &[]),
+            node(5, 60.311, 4.930, &[]),
+            node(6, 60.301, 4.940, &[]),
+            node(7, 60.309, 4.949, &[]),
+            node(8, 60.319, 4.940, &[]),
+        ];
+        let ways = vec![
+            way(10, &[1, 2, 3, 4, 5, 1], &[]),
+            way(11, &[5, 6, 7, 8, 5], &[]),
+        ];
+        let relations = vec![relation(
+            100,
+            &[(10, "outer"), (11, "inner")],
+            &[
+                ("type", "multipolygon"),
+                ("leisure", "stadium"),
+                ("name", "Lerkendal Oval"),
+            ],
+        )];
+        vec![nodes, ways, relations]
+    }
+
+    #[test]
+    fn a_hole_that_starts_on_the_outline_is_still_a_hole() {
+        let hit = place_search("Lerkendal Oval")
+            .into_iter()
+            .next()
+            .expect("the oval");
+        assert_eq!(hit.record.id, "osm:relation:10100");
+        let point = hit.record.point.expect("point");
+        assert!(
+            !((4.936..4.944).contains(&point.lon) && (60.306..60.314).contains(&point.lat)),
             "its point is not in the hole: {point:?}"
         );
     }

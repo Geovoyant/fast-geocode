@@ -963,6 +963,9 @@ async fn search_nearby_answers_the_places_inside_the_circle() {
         json!({"locationRestriction": around(1000.0)}),
         json!({"locationRestriction": around(1000.0), "includedTypes": ["bakery"]}),
         json!({"locationRestriction": around(1000.0), "includedTypes": ["cafe", "establishment"]}),
+        json!({"locationRestriction": around(1000.0), "includedTypes": ["french_restaurant"]}),
+        json!({"locationRestriction": around(1000.0), "includedTypes": ["food"]}),
+        json!({"locationRestriction": around(1000.0), "includedTypes": ["store"]}),
         json!({
             "location_restriction": around(1000.0),
             "included_primary_types": ["bakery", "cafe"],
@@ -991,6 +994,7 @@ async fn search_nearby_answers_the_places_inside_the_circle() {
     for request in [
         json!({"locationRestriction": around(100.0)}),
         json!({"locationRestriction": around(1000.0), "includedTypes": ["cafe"]}),
+        json!({"locationRestriction": around(1000.0), "includedTypes": ["lodging"]}),
         json!({"locationRestriction": around(1000.0), "excludedTypes": ["bakery"]}),
         json!({"locationRestriction": around(1000.0), "excludedPrimaryTypes": ["bakery"]}),
         json!({

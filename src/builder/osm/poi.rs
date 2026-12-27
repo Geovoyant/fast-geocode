@@ -405,11 +405,11 @@ pub(in crate::builder) fn same_imported_place(
         .as_ref()
         .zip(theirs.address.as_ref())
         .is_some_and(|(a, b)| {
-            !a.number.eq_ignore_ascii_case(&b.number)
+            unspaced_key(&a.number) != unspaced_key(&b.number)
                 || a.unit
                     .as_deref()
                     .zip(b.unit.as_deref())
-                    .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+                    .is_some_and(|(a, b)| folded(a) != folded(b))
         });
     if different_branch {
         return false;
@@ -503,7 +503,7 @@ fn address_key(address: &AddressComponents) -> Option<AddressKey> {
         return None;
     }
     Some(AddressKey {
-        number: search_key(&address.number)?.replace(' ', ""),
+        number: unspaced_key(&address.number)?,
         street,
         place,
         unit: key(&address.unit),
@@ -524,15 +524,15 @@ fn branch_addresses_agree(own: &AddressComponents, theirs: &AddressComponents) -
     Some(a == b && localities_agree(own, theirs))
 }
 
-fn locality_key(value: &str) -> Option<String> {
+fn unspaced_key(value: &str) -> Option<String> {
     search_key(value).map(|value| value.replace(' ', ""))
 }
 
 fn localities_agree(own: &AddressComponents, theirs: &AddressComponents) -> bool {
     own.locality
         .as_deref()
-        .and_then(locality_key)
-        .zip(theirs.locality.as_deref().and_then(locality_key))
+        .and_then(unspaced_key)
+        .zip(theirs.locality.as_deref().and_then(unspaced_key))
         .is_none_or(|(a, b)| a == b)
 }
 
@@ -542,7 +542,7 @@ fn matching_postcode(place: &Place) -> Option<String> {
         .address
         .as_ref()
         .and_then(|address| address.postcode.as_deref())
-        .and_then(locality_key)
+        .and_then(unspaced_key)
         .or_else(|| place.identity.inherited_postcode.clone())
 }
 

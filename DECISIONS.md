@@ -1828,7 +1828,7 @@ Where. `cached_job`, `store_job` and `RETRY_WAITS` in `src/builder/addresses/ope
 
 A job record is written beside its final name and kept only once it reads as a job, so a cut-off or garbled reply is never cached.
 An unreadable cached record is removed so the next build asks again instead of failing on it.
-A download that fails on the way (dropped connection, busy server) is retried after waits, because one stalled connect should not cost the rest of the build.
+A listing, job or file request that fails on the way (dropped or silent connection, busy server) is retried after waits, because one stalled connect should not cost the rest of the build.
 
 Rejected.
 
@@ -2888,7 +2888,7 @@ Where. `field_mask` and `Viewport::bbox` in `src/compat/google/mod.rs`; `restric
 
 Google refuses a Places request without a field mask (X-Goog-FieldMask, else $fields, else fields). og answers every field instead.
 A viewport that crosses the antimeridian is refused, because og cannot search such a box and dropping the restriction would return places outside it.
-A circle restriction is searched as the box around it, results outside the circle are dropped afterwards, and the box is clamped at the poles and antimeridian, which loses only the part of the circle beyond them.
+A circle restriction is searched as the box around it, results outside the circle are dropped afterwards, and a circle that reaches a pole or crosses the antimeridian is searched at every longitude.
 A request keeping only places of a rating, price or EV charging options is answered as no places, because og holds none of these.
 Photo media is refused as Google refuses a name it never issued, because og holds no photos.
 Nearby search answers nearest first under either rankPreference, since og has no popularity measure.
@@ -2975,7 +2975,7 @@ A few hundred metres between sources on large buildings.
 Where. `Week` and `Span` in `src/compat/hours.rs`.
 
 Only 24/7 and rules of days and times are read, such as Mo-Fr 08:00-18:00; Sa 09:00-13:00,14:00-02:00; Su off.
-A rule after a semicolon replaces earlier rules for its days and one after a comma adds to them.
+A rule after a semicolon replaces earlier rules for its days and one after a comma adds to them, or closes them when it says off.
 A value with holidays, months, weeks, sunrise, comments or open ends states hours a week cannot hold, so it is not read at all and every vendor slot for it stays empty.
 A span whose close equals its open, or is more than a day after it, is not a span.
 
@@ -3305,7 +3305,7 @@ Rejected.
 
 ### A build runs at full speed but below normal priority
 
-Where. `main` in `src/bin/og/main.rs`; the `pack build` command in `src/main.rs`; `opt_out_of_power_throttling` and `yield_to_interactive_programs` in `src/resources.rs`.
+Where. `main` in `src/bin/og/main.rs`; `run` in `src/bin/og/job.rs`; the `pack build` command in `src/main.rs`; `opt_out_of_power_throttling` and `yield_to_interactive_programs` in `src/resources.rs`.
 
 A build is a long run that no user seems to wait on.
 On Windows it opts out of power throttling.

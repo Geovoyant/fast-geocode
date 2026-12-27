@@ -10,6 +10,7 @@ use crate::{
     memory::{Budget, Reservation},
 };
 
+const ROW_BYTES: usize = std::mem::size_of::<(u32, u8)>();
 const ITEM_BYTES: usize = std::mem::size_of::<u32>() + std::mem::size_of::<u8>();
 
 #[derive(Debug)]
@@ -34,7 +35,7 @@ impl QRank {
 
     fn read(reader: impl BufRead, budget: &Arc<Budget>) -> Result<Self> {
         let mut rows = Vec::new();
-        let mut memory = Reservation::empty(budget);
+        let mut row_memory = Reservation::empty(budget);
         for (number, line) in reader.lines().enumerate() {
             let line = line?;
             if number == 0 && line.starts_with("Entity") {
@@ -52,12 +53,13 @@ impl QRank {
                 return Err(Error::Decode("a QRank row is not Entity,QRank"));
             };
             if rows.len() == rows.capacity() {
-                memory.force_grow(rows.capacity().max(1024) * ITEM_BYTES);
+                row_memory.force_grow(rows.capacity().max(1024) * ROW_BYTES);
             }
             rows.push((item, importance(rank)));
         }
         rows.sort_unstable_by_key(|(item, _)| *item);
         rows.dedup_by_key(|(item, _)| *item);
+        let memory = Reservation::forced(budget, rows.len() * ITEM_BYTES);
         let (items, importance) = rows.into_iter().unzip();
         Ok(Self {
             items,

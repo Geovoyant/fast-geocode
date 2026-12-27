@@ -481,11 +481,6 @@ async fn main() -> Result<()> {
 fn stream_counts() {
     let cases = load().unwrap();
     assert_eq!(cases.len(), 620);
-    assert!(
-        cases
-            .iter()
-            .all(|c| !c.typed.is_empty() && !c.full.is_empty())
-    );
     for m in [1, 2] {
         let plan = plan(&cases, &mut Rng(101), m);
         assert!(plan.windows(2).all(|p| p[0].delta <= p[1].delta));

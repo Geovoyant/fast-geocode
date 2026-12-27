@@ -16,7 +16,6 @@ so every machine converts through the same grids.
 """
 
 import argparse
-import hashlib
 import importlib
 import json
 import subprocess
@@ -48,14 +47,6 @@ REASON = """
         when coalesce(city, town, village, suburb, hamlet, municipality) is null then 'no locality'
     end
 """
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def draw(rows):
@@ -159,7 +150,7 @@ def main():
     parser.add_argument("--cache", required=True, type=Path, help="where register downloads are kept")
     args = parser.parse_args()
 
-    from registers import standard
+    from registers import sha256, standard
 
     if not (HERE / "node_modules" / "@fragaria" / "address-formatter").is_dir():
         sys.exit("the formatter is not installed: npm ci --prefix scripts/fixtures")
@@ -213,5 +204,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(HERE))
     main()

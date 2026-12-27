@@ -6,6 +6,9 @@ const all = JSON.parse(
   await readFile(new URL('searches.json', import.meta.url), 'utf-8'),
 );
 const cases = all.filter((item) => item.group.startsWith(only));
+if (cases.length === 0) {
+  throw new Error(`no search in searches.json has a group starting with "${only}"`);
+}
 const radians = Math.PI / 180;
 const distanceKm = (a, b) => {
   const h =

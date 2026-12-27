@@ -13,6 +13,7 @@ since eligibility was decided in SQL.
 import email.utils
 import hashlib
 import io
+import re
 import shutil
 import urllib.request
 import zipfile
@@ -70,11 +71,14 @@ def unzip(archive: Path, out: Path, keep=lambda name: True, encoding=None):
     return out
 
 
+def sha256(path: Path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def derived_path(archive: Path, name: str):
     """Bind cached extracts to the source archive that the fixture hashes."""
-    with archive.open("rb") as handle:
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
-    return archive.parent / f"{digest}-{name}"
+    return archive.parent / f"{sha256(archive)}-{name}"
 
 
 def to_parquet(select, out: Path):
@@ -85,6 +89,12 @@ def to_parquet(select, out: Path):
         duckdb.sql(f"copy ({select}) to '{partial.as_posix()}' (format parquet, compression zstd)")
         partial.replace(out)
     return out
+
+
+def capitalised(text):
+    """Every word in lower case with a capital first letter, a part after an
+    apostrophe too (O'Brien), but not a possessive s (Peter's)."""
+    return re.sub(r"\b(?!(?<=['’])s\b)[^\W\d_]", lambda m: m[0].upper(), text.lower())
 
 
 def paths(directory: Path, pattern):

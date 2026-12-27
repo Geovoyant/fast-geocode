@@ -378,6 +378,7 @@ pub enum AreaEvidenceSource {
 pub struct ReverseAreaEvidence {
     pub source: AreaEvidenceSource,
     /// Distance in metres to the nearest edge in the surrounding cells where this level changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub margin_m: Option<f64>,
     pub ambiguous: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -658,7 +659,7 @@ impl<'a> Contexts<'a> {
         };
         let tuple = &context.admin_context;
         Ok(Context {
-            subneighbourhood: None,
+            subneighbourhood: self.area(tuple.get(PlaceLayer::SubNeighbourhood))?,
             neighbourhood: self.area(tuple.get(PlaceLayer::Neighbourhood))?,
             sublocality: self.area(tuple.get(PlaceLayer::SubLocality))?,
             locality: self.area(tuple.get(PlaceLayer::Locality))?,
@@ -1901,6 +1902,43 @@ mod tests {
                 }
             ])
         );
+    }
+
+    #[test]
+    fn a_context_names_the_subneighbourhood_a_record_lies_in() {
+        use crate::http::test_records::{place, poi};
+        use crate::record::{
+            Record,
+            context::{AdminContextTuple, RecordContext},
+        };
+
+        let dir = crate::test_support::TempDir::new("context-subneighbourhood");
+        let mut writer = crate::pack::fixture::PackFixture::create(&dir).expect("writer");
+        let at = [-79.0, 43.0];
+        let quarter = place(1, "Mill Quarter", "admin_level:11", at);
+        let quarter = writer
+            .add(&Record::Place(PlaceLayer::SubNeighbourhood, quarter), None)
+            .expect("quarter");
+        let context = RecordContext {
+            admin_context: AdminContextTuple::from_tiers([(PlaceLayer::SubNeighbourhood, quarter)]),
+            ..Default::default()
+        };
+        let cafe = writer
+            .add(
+                &poi(2, "Mill Cafe", "amenity:cafe", at).into(),
+                Some(context),
+            )
+            .expect("cafe");
+        writer.finish().expect("finish");
+
+        let pack = Reader::open(&dir).expect("pack");
+        let mut contexts = Contexts::new(&pack);
+        let named = [quarter, cafe]
+            .into_iter()
+            .filter_map(|row| contexts.of(row).expect("context").subneighbourhood)
+            .map(|area| area.name)
+            .collect::<Vec<_>>();
+        assert_eq!(named, ["Mill Quarter"]);
     }
 
     fn source(object_type: Option<ObjectType>) -> records::Source {

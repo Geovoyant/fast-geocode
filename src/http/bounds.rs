@@ -14,18 +14,18 @@ pub(crate) const MAX_BATCH_ID_CHARS: usize = 128;
 
 pub(crate) const UPLOAD_STALL_SECONDS: u64 = 30;
 
-pub(crate) fn validate_query_length(raw: &str) -> Result<String, Problem> {
-    let query = crate::util::text::collapse_whitespace(raw).unwrap_or_default();
-    if query.chars().count() > MAX_QUERY_CHARS {
+pub(crate) fn validate_text_length(name: &str, raw: &str) -> Result<String, Problem> {
+    let text = crate::util::text::collapse_whitespace(raw).unwrap_or_default();
+    if text.chars().count() > MAX_QUERY_CHARS {
         return Err(Problem::invalid_query(format!(
-            "q must be at most {MAX_QUERY_CHARS} characters"
+            "{name} must be at most {MAX_QUERY_CHARS} characters"
         )));
     }
-    Ok(query)
+    Ok(text)
 }
 
 pub(crate) fn validate_query(raw: &str) -> Result<String, Problem> {
-    let query = validate_query_length(raw)?;
+    let query = validate_text_length("q", raw)?;
     if query.is_empty() {
         return Err(empty_query());
     }

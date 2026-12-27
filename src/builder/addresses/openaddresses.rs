@@ -20,6 +20,11 @@ const RETRY_WAITS: [Duration; 3] = [
     Duration::from_secs(8),
     Duration::from_secs(30),
 ];
+const SILENT_READ_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(60)
+};
 
 #[derive(Clone)]
 pub struct OpenAddresses {
@@ -77,13 +82,8 @@ impl OpenAddresses {
 
     fn sources(&self) -> Result<Vec<(Source, String)>> {
         let url = format!("{API}/data?layer=addresses");
-        let listed: Vec<Source> = agent()
-            .get(&url)
-            .call()
-            .map_err(|error| fetch_error(&url, error))?
-            .body_mut()
-            .read_json()
-            .map_err(|error| fetch_error(&url, error))?;
+        let listed: Vec<Source> =
+            serde_json::from_str(&fetch_text(&url)?).map_err(|error| fetch_error(&url, error))?;
         Ok(select(listed, &self.coverage))
     }
 
@@ -102,17 +102,7 @@ impl OpenAddresses {
         fs::create_dir_all(parent).at("failed to create", parent)?;
         let url = format!("{API}/job/{}/output/source.geojson.gz", source.job);
         let partial = path.with_extension("gz.part");
-        let mut waits = RETRY_WAITS.iter();
-        loop {
-            match self.fetch(&url, &partial) {
-                Ok(()) => break,
-                Err(Attempt::Final(error)) => return Err(error),
-                Err(Attempt::Again(error)) => match waits.next() {
-                    Some(wait) => std::thread::sleep(*wait),
-                    None => return Err(error),
-                },
-            }
-        }
+        retrying(|| self.fetch(&url, &partial))?;
         fs::rename(&partial, &path).at("failed to move", &partial)?;
         Ok(path)
     }
@@ -130,10 +120,7 @@ impl OpenAddresses {
                          https://batch.openaddresses.io"
                     ),
                 }),
-                ureq::Error::StatusCode(status) if status != 429 && status < 500 => {
-                    Attempt::Final(fetch_error(url, error))
-                }
-                error => Attempt::Again(fetch_error(url, error)),
+                error => refused(url, error),
             })?;
         let mut file =
             BufWriter::new(File::create(partial).map_err(|error| {
@@ -159,14 +146,7 @@ impl OpenAddresses {
             return Ok(job_licence(job.license));
         }
         let url = format!("{API}/job/{}", source.job);
-        let text = agent()
-            .get(&url)
-            .call()
-            .map_err(|error| fetch_error(&url, error))?
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| fetch_error(&url, error))?;
-        let job = store_job(&path, &text).map_err(|error| match error {
+        let job = store_job(&path, &fetch_text(&url)?).map_err(|error| match error {
             Error::BadInput(detail) => Error::BadInput(format!("{url}: {detail}")),
             other => other,
         })?;
@@ -496,10 +476,46 @@ enum Attempt {
     Final(Error),
 }
 
+fn retrying<T>(mut attempt: impl FnMut() -> std::result::Result<T, Attempt>) -> Result<T> {
+    let mut waits = RETRY_WAITS.iter();
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(Attempt::Final(error)) => return Err(error),
+            Err(Attempt::Again(error)) => match waits.next() {
+                Some(wait) => std::thread::sleep(*wait),
+                None => return Err(error),
+            },
+        }
+    }
+}
+
+fn refused(url: &str, error: ureq::Error) -> Attempt {
+    match error {
+        ureq::Error::StatusCode(status) if status != 429 && status < 500 => {
+            Attempt::Final(fetch_error(url, error))
+        }
+        error => Attempt::Again(fetch_error(url, error)),
+    }
+}
+
+fn fetch_text(url: &str) -> Result<String> {
+    retrying(|| {
+        agent()
+            .get(url)
+            .call()
+            .map_err(|error| refused(url, error))?
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| Attempt::Again(fetch_error(url, error)))
+    })
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(SILENT_READ_TIMEOUT))
         .user_agent(concat!(
             "fast-geocode/",
             env!("CARGO_PKG_VERSION"),
@@ -1018,6 +1034,36 @@ mod tests {
         assert_eq!(read("false"), None, "a job of a source that states none");
         assert_eq!(read(r#"{"text":" ","attribution":false}"#), None);
         assert_eq!(job_licence(None), None);
+    }
+
+    #[test]
+    fn a_download_that_goes_silent_partway_is_tried_again() {
+        use std::io::Write;
+        let dir = TempDir::new("silent-download");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart")
+                .expect("reply");
+            io::copy(&mut stream, &mut io::sink())
+        });
+        let source = OpenAddresses {
+            token: "oa.test".to_string(),
+            cache: dir.to_path_buf(),
+            coverage: us(),
+            non_commercial: false,
+        };
+        let fetched = source.fetch(
+            &format!("http://{address}/source.geojson.gz"),
+            &dir.join("source.gz.part"),
+        );
+        let Err(Attempt::Again(Error::Fetch { message, .. })) = fetched else {
+            panic!("a silent download is worth another attempt");
+        };
+        assert_eq!(message, "timeout: per read");
+        drop(server.join().expect("server"));
     }
 
     #[test]

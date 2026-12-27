@@ -849,6 +849,19 @@ async fn autosuggest_autocomplete_and_discover() {
     assert_eq!(reply.json(), json!({"items": [bakery(Some(407))]}));
     let reply = get(&router, &discover("circle:43.0,-79.0;r=400")).await;
     assert_eq!(reply.json(), json!({"items": []}));
+    for bbox in ["NaN,0,1,1", "1,0,0,1", "0,1,1,0", "0,0,181,1"] {
+        let reply = get(&router, &discover(&format!("bbox:{bbox}"))).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{bbox}");
+        assert_eq!(
+            reply.json()["title"],
+            "Illegal input for parameter 'in'",
+            "{bbox}"
+        );
+    }
+
+    let round = "/compat/here/v1/autosuggest?q=Queen&in=circle:43.002,-79.002;r=300&limit=1";
+    let reply = get(&router, round).await.json();
+    assert_eq!(reply["items"][0]["id"], address_vendor_id("osm:node:20"));
 }
 
 #[tokio::test]
@@ -2050,6 +2063,22 @@ async fn a_short_line_and_an_unknown_show_are_the_errors_here_writes() {
     .await;
     assert_eq!(live.status, StatusCode::BAD_REQUEST);
     assert_eq!(live.json()["title"], "Illegal input for parameter 'show'");
+
+    let too_long = "a".repeat(300);
+    let input = format!("recId|q|show\n1|10 King Street|something\n2|{too_long}|tz");
+    let id = finished_job(&router, &input).await;
+    let errors = get(&router, &format!("/compat/here/v7/batch/jobs/{id}/errors"))
+        .await
+        .text();
+    let request_ids = errors
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let message = line.splitn(3, '|').nth(2).expect("a message");
+            serde_json::from_str::<Value>(message).expect("JSON")["requestId"].clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(request_ids, ["rid-1-1", "rid-1-2"], "{errors}");
 }
 
 #[tokio::test]
@@ -2837,6 +2866,22 @@ async fn a_search_along_a_route_keeps_what_lies_by_it() {
         )
         .await;
         assert_eq!(titles(&elsewhere), Vec::<Value>::new(), "{path}");
+        let at = if path == "browse" { "at=43,-79&" } else { "" };
+        for (area, found) in [
+            ("circle:43,-79.005;r=100", vec![json!("Queen Bakery")]),
+            ("circle:43,-79;r=100", vec![]),
+            (
+                "bbox:-79.006,42.99,-79.004,43.01",
+                vec![json!("Queen Bakery")],
+            ),
+        ] {
+            let within = get(
+                &router,
+                &format!("/compat/here/v1/{path}?{at}in={area}&route={near}{extra}"),
+            )
+            .await;
+            assert_eq!(titles(&within), found, "{path}: {area}");
+        }
         for bad in [
             format!("{near};w=50001"),
             "B".to_string(),

@@ -1,11 +1,10 @@
 import csv
 import io
-import re
 import shutil
 import xml.etree.ElementTree as ET
 import zipfile
 
-from . import fetch, paths, to_parquet, unzip
+from . import capitalised, fetch, paths, to_parquet, unzip
 
 BASE = "https://ftp.ibge.gov.br/Cadastro_Nacional_de_Enderecos_para_Fins_Estatisticos/Censo_Demografico_2022/Arquivos_CNEFE/CSV/UF/"
 STATES = (
@@ -108,7 +107,7 @@ def municipalities(path):
 def title(text):
     if not text:
         return text
-    words = re.sub(r"\b([^\W\d_])", lambda m: m[1].upper(), text.lower()).split()
+    words = capitalised(text).split()
     out = []
     for i, word in enumerate(words):
         upper = word.upper()

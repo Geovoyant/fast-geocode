@@ -23,8 +23,9 @@ use crate::engine::{Hit, name_of};
 
 pub(crate) const PREVIEW_ROWS: usize = 3;
 const LATEST_ROWS: usize = 8;
+const UNNAMED_WIDTH_ROWS: usize = 50_000;
 
-const ADDRESS_WORDS: &[&str] = &[
+const WHOLE_ADDRESS_WORDS: &[&str] = &[
     "address",
     "addr",
     "adresse",
@@ -32,6 +33,11 @@ const ADDRESS_WORDS: &[&str] = &[
     "indirizzo",
     "direccion",
     "endereco",
+];
+
+const COLUMN_NAME_WORDS: &[&str] = &["name", "label", "code", "com", "gem", "mun"];
+
+const ADDRESS_PART_WORDS: &[&str] = &[
     "street",
     "strasse",
     "straße",
@@ -151,7 +157,34 @@ fn names_address(header: &str) -> bool {
         && words
             .iter()
             .any(|word| matches!(word.as_str(), "name" | "label"));
-    place || has(ADDRESS_WORDS)
+    place || has(WHOLE_ADDRESS_WORDS) || has(ADDRESS_PART_WORDS)
+}
+
+fn is_phrase(cell: &str) -> bool {
+    cell.split_whitespace().nth(1).is_some()
+}
+
+fn starts_with_digit(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_digit())
+}
+
+fn is_numbered_phrase(cell: &str) -> bool {
+    is_phrase(cell) && words(cell).iter().any(|word| starts_with_digit(word))
+}
+
+fn is_address_heading(cell: &str) -> bool {
+    let words = words(cell);
+    let country_code_of_norway = words == ["no"];
+    if country_code_of_norway || !names_address(cell) {
+        return false;
+    }
+    let known = |list: &[&str], word: &String| list.contains(&word.as_str());
+    !is_phrase(cell)
+        || words.iter().any(|word| known(WHOLE_ADDRESS_WORDS, word))
+            && !starts_with_digit(&words[0])
+        || words
+            .iter()
+            .all(|word| known(ADDRESS_PART_WORDS, word) || known(COLUMN_NAME_WORDS, word))
 }
 
 fn is_number(cell: &str) -> bool {
@@ -161,12 +194,11 @@ fn is_number(cell: &str) -> bool {
 
 fn looks_like_header(first: &[String], second: Option<&Vec<String>>) -> bool {
     let typed = second.is_some_and(|second| {
-        first
-            .iter()
-            .zip(second)
-            .any(|(name, value)| !is_number(name) && !name.is_empty() && is_number(value))
+        first.iter().zip(second).any(|(name, value)| {
+            !is_number(name) && !name.is_empty() && !is_numbered_phrase(name) && is_number(value)
+        })
     });
-    typed || first.iter().any(|cell| names_address(cell))
+    typed || first.iter().any(|cell| is_address_heading(cell))
 }
 
 fn address_columns(headers: &[String]) -> Vec<bool> {
@@ -263,7 +295,7 @@ impl BatchFile {
         let headers = if header_found {
             first.remove(0)
         } else {
-            unnamed_columns(path).ok()?
+            unnamed_columns(path, UNNAMED_WIDTH_ROWS).ok()?
         };
         first.truncate(PREVIEW_ROWS);
         let rows = Arc::new(AtomicU64::new(0));
@@ -707,6 +739,29 @@ mod tests {
             &addresses,
             Some(&row(&["24 sussex dr", "ottawa"]))
         ));
+        for address in [
+            &["100 Queen Street"][..],
+            &["Queen Street", "Toronto"],
+            &["12 rue de Rivoli", "Paris"],
+            &["Via Roma 5", "Milano"],
+            &["1 State Street"],
+            &["Karl Johans gate 1", "Oslo", " NO"],
+        ] {
+            assert!(!looks_like_header(&row(address), None), "{address:?}");
+        }
+        assert!(!looks_like_header(
+            &row(&["24 Sussex Drive", "K1M 1M4"]),
+            Some(&row(&["5 Main St", "90210"]))
+        ));
+        for header in [
+            &["Street Address"][..],
+            &["Customer Address"],
+            &["Address Line 1", "Address Line 2"],
+            &["Name", "Postal Code"],
+            &["SHIPTO_STREET", "SHIPTO_CITY"],
+        ] {
+            assert!(looks_like_header(&row(header), None), "{header:?}");
+        }
     }
 
     #[test]
@@ -717,6 +772,9 @@ mod tests {
         assert_eq!(note, "address from street, city");
         let (addresses, note) = pasted_addresses("100 queen st w\n24 sussex dr");
         assert_eq!(addresses, ["100 queen st w", "24 sussex dr"]);
+        assert_eq!(note, "one address per row");
+        let (addresses, note) = pasted_addresses("100 Queen Street\n24 Sussex Drive");
+        assert_eq!(addresses, ["100 Queen Street", "24 Sussex Drive"]);
         assert_eq!(note, "one address per row");
     }
 

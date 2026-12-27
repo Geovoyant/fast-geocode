@@ -2022,6 +2022,11 @@ async fn proximity_search_finds_the_nearest_address() {
             "Request Body is not valid (DIS-LI-1018)",
         ),
         (
+            json!({"preferences": {"dataset": "osm", "distance": {"value": -1}},
+                   "location": {"latitude": 1, "longitude": 1, "country": "CA"}}),
+            "Invalid value for distance (DIS-LI-1018)",
+        ),
+        (
             json!({"preferences": {"dataset": "osm", "maxResults": 0},
                    "location": {"latitude": 1, "longitude": 1, "country": "CA"}}),
             "Invalid value for maxResults (DIS-LI-1036)",
@@ -2200,6 +2205,16 @@ async fn express_autocomplete_v2_filters_and_biases_by_city_and_postcode() {
         ask(json!({"type": "filter", "fields": {"include": {"postalCode": {"value": "M5"}}}}))
             .await;
     assert_eq!(cities(&by_postcode.json()), found, "{}", by_postcode.json());
+    let folded = ask(json!({"type": "filter", "fields": {"include": {
+        "city": {"value": "Torontó"},
+        "postalCode": {"value": "zz"},
+    }}}))
+    .await;
+    assert_eq!(cities(&folded.json()), found, "{}", folded.json());
+    let lowercase =
+        ask(json!({"type": "filter", "fields": {"include": {"postalCode": {"value": "m5"}}}}))
+            .await;
+    assert_eq!(cities(&lowercase.json()), found, "{}", lowercase.json());
     let dropped =
         ask(json!({"type": "filter", "fields": {"exclude": {"city": {"value": "Toronto"}}}})).await;
     assert_eq!(

@@ -37,7 +37,7 @@ impl PlusCode {
             let town = context.locality.as_ref()?;
             let country = context.country.as_ref()?;
             let (town_lon, town_lat) = language.reference_point(town.record_id)?;
-            let lon_delta = crate::compat::route::longitude_delta(town_lon, lon);
+            let lon_delta = crate::util::geo::longitude_delta(town_lon, lon);
             if lon_delta.abs().max((lat - town_lat).abs()) >= SHORT_CODE_MAX_DEGREES_FROM_TOWN {
                 return None;
             }
@@ -339,6 +339,7 @@ impl Place {
                 .filter(|short| !short.is_empty())
                 .map(str::to_owned)
         });
+        let (national_phone_number, international_phone_number) = phones(common);
         Self {
             name: format!("places/{id}"),
             id,
@@ -353,8 +354,8 @@ impl Place {
             location: LatLng::of(coordinates),
             plus_code: PlusCode::of(coordinates, Some(&common.context), language),
             viewport: Viewport::of(common.bbox),
-            national_phone_number: phones(common).0,
-            international_phone_number: phones(common).1,
+            national_phone_number,
+            international_phone_number,
             website_uri: common
                 .contact
                 .as_ref()
@@ -1159,12 +1160,20 @@ pub(super) fn categories_of<'a>(types: impl IntoIterator<Item = &'a str>) -> Vec
         if ANY_PLACE.contains(&named) {
             return crate::categories::keys();
         }
-        categories.extend(
-            CATEGORY_TYPES
-                .iter()
-                .filter(|(_, google)| *google == named)
-                .map(|(category, _)| *category),
-        );
+        if named == "store" {
+            categories.push("shop");
+        }
+        let by_cuisine = RESTAURANT_TYPES.contains(&named)
+            && CATEGORY_TYPES.iter().all(|(_, google)| *google != named);
+        for (category, google) in CATEGORY_TYPES {
+            let groups = groups_of(google);
+            let holds = *google == named
+                || groups.contains(&named)
+                || (by_cuisine && groups.contains(&"food"));
+            if holds && !categories.contains(category) {
+                categories.push(category);
+            }
+        }
     }
     categories
 }

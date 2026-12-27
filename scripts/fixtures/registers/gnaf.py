@@ -1,6 +1,4 @@
-import zipfile
-
-from . import fetch
+from . import fetch, unzip
 
 SOURCE = {
     "register": "G-NAF",
@@ -15,24 +13,14 @@ RELEASE = "AUG 2026, GDA2020"
 # Gap-geocoded, street-locality and locality points: G-NAF's estimates.
 ESTIMATED = {"GG", "STL", "LOC"}
 TABLES = ("ADDRESS_DETAIL", "ADDRESS_DEFAULT_GEOCODE", "STREET_LOCALITY", "LOCALITY", "STATE")
-AUTHORITY = ("STREET_SUFFIX_AUT",)
 
 
 def download(cache):
     archive, _ = fetch(SOURCE["url"], cache / SOURCE["url"].rsplit("/", 1)[1])
-    standard = cache / "standard"
-    authority = cache / "authority"
-    if not (standard.is_dir() and authority.is_dir()):
-        with zipfile.ZipFile(archive) as zipped:
-            for name in zipped.namelist():
-                if "/Standard/" in name and any(name.endswith(f"_{table}_psv.psv") for table in TABLES):
-                    out = standard
-                elif "/Authority Code/" in name and any(name.endswith(f"_{table}_psv.psv") for table in AUTHORITY):
-                    out = authority
-                else:
-                    continue
-                out.mkdir(exist_ok=True)
-                (out / name.rsplit("/", 1)[1]).write_bytes(zipped.read(name))
+    tables = tuple(f"_{table}_psv.psv" for table in TABLES)
+    unzip(archive, cache / "standard", keep=lambda name: "/Standard/" in name and name.endswith(tables))
+    unzip(archive, cache / "authority",
+          keep=lambda name: "/Authority Code/" in name and name.endswith("_STREET_SUFFIX_AUT_psv.psv"))
     return [archive], RELEASE
 
 

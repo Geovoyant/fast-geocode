@@ -115,12 +115,15 @@ mod tests {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let held = Arc::clone(&cancel);
+        let (started, start) = std::sync::mpsc::channel();
         let app = axum::Router::new().route(
             "/",
             axum::routing::get(move || {
                 let held = Arc::clone(&held);
+                let started = started.clone();
                 async move {
                     let _cancel = CancelOnDrop(held);
+                    started.send(()).expect("the client waits for the start");
                     std::future::pending::<()>().await;
                 }
             }),
@@ -135,7 +138,9 @@ mod tests {
             client
                 .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
                 .expect("request");
-            std::thread::sleep(Duration::from_millis(200));
+            start
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the handler starts");
         })
         .await
         .expect("client");

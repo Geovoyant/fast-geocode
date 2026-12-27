@@ -143,7 +143,8 @@ pub(crate) enum ErrorCode {
     /// A parameter was the wrong type, or named a value that does not exist
     /// — an unknown `layer`, for instance.
     MalformedParameter,
-    /// A batch body was not a JSON array of objects.
+    /// A batch body was not a JSON array of objects, or a job's upload broke
+    /// off or was a CSV without a header row.
     MalformedBody,
     /// No such route.
     NotFound,
@@ -152,9 +153,10 @@ pub(crate) enum ErrorCode {
     MethodNotAllowed,
     /// A batch held more items than the server allows.
     TooManyItems,
-    /// A batch body was over its cap.
+    /// A batch body or a job's upload was over its cap.
     BodyTooLarge,
-    /// A batch body was not sent as `application/json`.
+    /// A batch body was not sent as `application/json`, or a job's upload as
+    /// `text/csv` or `application/jsonl`.
     UnsupportedMediaType,
     /// Something failed inside the server. The cause is in the logs under
     /// `request_id`, never in the body.

@@ -412,6 +412,11 @@ mod tests {
                     "98102",
                 ),
             ),
+            cafe(19, "Spaced Coffee", -79.5301, "12 A", None, "6475550116"),
+            imported(
+                109,
+                cafe(0, "Spaced Coffee", -79.5299, "12A", None, "6475550116"),
+            ),
             cafe(15, "Meridian Coffee", 179.9999, "52", None, "6475550113"),
             imported(
                 104,
@@ -437,7 +442,7 @@ mod tests {
                 report.ambiguous_matches,
                 report.kept
             ),
-            (5, 4, 3, 5)
+            (6, 5, 3, 5)
         );
         let leader = records
             .iter()
@@ -497,6 +502,7 @@ mod tests {
             (106, None),
             (107, Some(17)),
             (108, None),
+            (109, Some(19)),
         ] {
             let gers = format!("overture:places:{}", uuid::Uuid::from_u128(id));
             let id = ids::parse(&gers).unwrap().unwrap();

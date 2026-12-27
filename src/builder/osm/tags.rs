@@ -96,7 +96,7 @@ pub(crate) fn item(tags: &BTreeMap<String, String>, key: &str) -> Option<u32> {
 pub(crate) fn prominence(tags: &BTreeMap<String, String>) -> Prominence {
     let mut languages = tags
         .iter()
-        .filter(|(_, value)| collapse_whitespace(value).is_some())
+        .filter(|(key, _)| tags.has(key))
         .filter_map(|(key, _)| key.strip_prefix("name:"))
         .filter(|language| is_language_tag(language))
         .map(|language| language.split(['-', '_']).next().unwrap_or_default())
@@ -122,6 +122,12 @@ fn is_language_tag(value: &str) -> bool {
         })
 }
 
+fn listed_names(value: &str) -> impl Iterator<Item = String> {
+    without_pasted_tags(value)
+        .split(';')
+        .filter_map(collapse_whitespace)
+}
+
 pub(crate) fn alternate_names(tags: &BTreeMap<String, String>, primary: &str) -> Vec<String> {
     let mut seen = vec![primary.to_lowercase()];
     let mut names = Vec::new();
@@ -136,7 +142,7 @@ pub(crate) fn alternate_names(tags: &BTreeMap<String, String>, primary: &str) ->
         if key == "name" || !is_name_key(key) {
             continue;
         }
-        for name in value.split(';').filter_map(collapse_whitespace) {
+        for name in listed_names(value) {
             add(name, &mut names);
         }
     }
@@ -158,7 +164,7 @@ pub(crate) fn language_names(tags: &BTreeMap<String, String>) -> Vec<(String, St
             if !is_language_tag(language) {
                 return None;
             }
-            let name = value.split(';').find_map(collapse_whitespace)?;
+            let name = listed_names(value).next()?;
             Some((language.to_string(), name))
         })
         .collect()
@@ -213,6 +219,18 @@ mod tests {
             .into_iter()
             .collect::<BTreeMap<_, _>>();
         assert_eq!(pasted.cleaned("name"), None);
+        let named = tag_map(&[
+            ("name:en", "Evansvilleaddr:state=IN"),
+            ("old_name", "Main Street; addr:postcode=47708"),
+        ]);
+        assert_eq!(
+            alternate_names(&named, "Lamasco"),
+            ["Evansville", "Main Street"]
+        );
+        assert_eq!(
+            language_names(&named),
+            [("en".to_string(), "Evansville".to_string())]
+        );
     }
 
     #[test]

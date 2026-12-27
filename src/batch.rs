@@ -142,12 +142,6 @@ impl AuditFields {
     }
 }
 
-#[derive(Debug, Clone)]
-struct CsvTable {
-    headers: Vec<String>,
-    rows: Vec<Vec<String>>,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct CoordinateColumns {
     lat_index: usize,
@@ -225,7 +219,7 @@ pub fn run_batch_geocode(options: &GeocodeOptions) -> Result<GeocodeReport> {
             "provide either --address-fields or --join-coordinates-from, but not both".into(),
         ));
     }
-    ensure_distinct_paths(&options.input, &options.output, options.audit.as_deref())?;
+    ensure_distinct_paths(options)?;
     if let Some(code) = options
         .countries
         .iter()
@@ -242,7 +236,9 @@ pub fn run_batch_geocode(options: &GeocodeOptions) -> Result<GeocodeReport> {
     let header = if options.header_row {
         records.next().transpose()?.unwrap_or_default()
     } else {
-        unnamed_columns(&options.input)?.iter().collect()
+        unnamed_columns(&options.input, usize::MAX)?
+            .iter()
+            .collect()
     };
     let original_headers = cells(&header);
     let fields = Fields::resolve(options, &original_headers)?;
@@ -315,6 +311,7 @@ pub fn run_batch_geocode(options: &GeocodeOptions) -> Result<GeocodeReport> {
             let resolved = !row_audit.lat.trim().is_empty() && !row_audit.lon.trim().is_empty();
             output.write_record(&output_record(
                 row,
+                original_headers.len(),
                 output_headers.len(),
                 resolved.then_some((coordinate_columns, &row_audit)),
             ))?;
@@ -402,14 +399,14 @@ pub fn cells(record: &ByteRecord) -> Vec<String> {
     record.iter().map(|cell| text(cell).into_owned()).collect()
 }
 
-pub fn unnamed_columns(path: &Path) -> Result<Vec<String>> {
-    let width = open_delimited(path, detect_delimiter(path)?)?
+pub fn unnamed_columns(path: &Path, rows_read: usize) -> Result<Vec<String>> {
+    let mut width = 0;
+    for record in open_delimited(path, detect_delimiter(path)?)?
         .byte_records()
-        .take(BATCH_CHUNK_ROWS)
-        .filter_map(Result::ok)
-        .map(|record| record.len())
-        .max()
-        .unwrap_or(0);
+        .take(rows_read)
+    {
+        width = width.max(record?.len());
+    }
     Ok((1..=width)
         .map(|number| format!("column_{number}"))
         .collect())
@@ -421,7 +418,7 @@ enum Resolver {
         searcher: Box<TextSearcher>,
     },
     Join {
-        lookup: HashMap<String, JoinedCoordinate>,
+        lookup: HashMap<Vec<u8>, JoinedCoordinate>,
         key_index: usize,
     },
 }
@@ -438,8 +435,8 @@ impl Resolver {
             Resolver::Join { lookup, key_index } => Ok(rows
                 .iter()
                 .map(|row| {
-                    let key = row.get(*key_index).map(text).unwrap_or_default();
-                    match lookup.get(key.as_ref()).filter(|joined| {
+                    let key = row.get(*key_index).unwrap_or_default();
+                    match lookup.get(key).filter(|joined| {
                         !joined.lat.trim().is_empty() && !joined.lon.trim().is_empty()
                     }) {
                         Some(joined) => audit_from_joined(joined),
@@ -600,23 +597,6 @@ fn geocode_row(
     Ok((audit, None))
 }
 
-fn read_csv(path: &Path) -> Result<CsvTable> {
-    let mut reader = ReaderBuilder::new()
-        .flexible(true)
-        .from_path(path)
-        .map_err(Error::from)?;
-    let headers = reader
-        .headers()?
-        .iter()
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    let mut rows = Vec::new();
-    for record in reader.records() {
-        rows.push(record?.iter().map(str::to_string).collect::<Vec<_>>());
-    }
-    Ok(CsvTable { headers, rows })
-}
-
 fn create_csv(
     path: &Path,
     header: &ByteRecord,
@@ -675,7 +655,7 @@ impl Drop for PendingCsv {
     }
 }
 
-fn ensure_distinct_paths(input: &Path, output: &Path, audit: Option<&Path>) -> Result<()> {
+fn ensure_distinct_paths(options: &GeocodeOptions) -> Result<()> {
     let resolve = |path: &Path| -> Result<PathBuf> {
         if path.exists() {
             return path.canonicalize().at("failed to resolve", path);
@@ -687,56 +667,52 @@ fn ensure_distinct_paths(input: &Path, output: &Path, audit: Option<&Path>) -> R
         let parent = parent.canonicalize().unwrap_or(parent);
         Ok(parent.join(path.file_name().unwrap_or_default()))
     };
-    let (input, output_path) = (resolve(input)?, resolve(output)?);
-    let audit_path = audit.map(resolve).transpose()?;
-    let mut pairs = vec![(&output_path, &input, "--output", "--input")];
-    if let Some(audit_path) = &audit_path {
-        pairs.push((audit_path, &input, "--audit", "--input"));
-        pairs.push((&output_path, audit_path, "--output", "--audit"));
+    let mut written = vec![("--output", resolve(&options.output)?)];
+    if let Some(audit) = &options.audit {
+        written.push(("--audit", resolve(audit)?));
     }
-    for (first, second, first_name, second_name) in pairs {
-        if first == second {
+    let mut others = vec![("--input", resolve(&options.input)?)];
+    if let Some(join) = &options.join {
+        others.push(("--join-coordinates-from", resolve(&join.path)?));
+    }
+    while let Some((name, path)) = written.pop() {
+        if let Some((other, _)) = others.iter().find(|(_, other)| *other == path) {
             return Err(Error::BadOptions(
                 format!(
-                    "{first_name} and {second_name} name the same file ({}); choose a different path",
-                    first.display()
+                    "{name} and {other} name the same file ({}); choose a different path",
+                    path.display()
                 )
                 .into(),
             ));
         }
+        others.push((name, path));
     }
     Ok(())
 }
 
-fn read_join_lookup(join: &CoordinateJoinOptions) -> Result<HashMap<String, JoinedCoordinate>> {
-    let table = read_csv(&join.path)?;
-    let lookup = header_lookup(&table.headers);
+fn read_join_lookup(join: &CoordinateJoinOptions) -> Result<HashMap<Vec<u8>, JoinedCoordinate>> {
+    let mut reader = open_delimited(&join.path, detect_delimiter(&join.path)?)?;
+    let mut records = reader.byte_records();
+    let headers = cells(&records.next().transpose()?.unwrap_or_default());
+    let lookup = header_lookup(&headers);
     let key_index = required_header(&lookup, &join.path, &join.key_column)?;
     let lat_index = required_header(&lookup, &join.path, &join.lat_column)?;
     let lon_index = required_header(&lookup, &join.path, &join.lon_column)?;
     let mut coordinates = HashMap::new();
-    for row in table.rows {
-        let key = row.get(key_index).cloned().unwrap_or_default();
-        if key.trim().is_empty() {
+    for record in records {
+        let record = record?;
+        let key = record.get(key_index).unwrap_or_default();
+        if text(key).trim().is_empty() {
             continue;
         }
-        let lat = row.get(lat_index).cloned().unwrap_or_default();
-        let lon = row.get(lon_index).cloned().unwrap_or_default();
-        let audit_fields = table
-            .headers
-            .iter()
-            .enumerate()
-            .filter_map(|(index, header)| {
-                row.get(index).map(|value| (header.clone(), value.clone()))
-            })
-            .collect::<HashMap<_, _>>();
+        let row = cells(&record);
         let candidate = JoinedCoordinate {
-            lat,
-            lon,
-            audit_fields,
+            lat: row.get(lat_index).cloned().unwrap_or_default(),
+            lon: row.get(lon_index).cloned().unwrap_or_default(),
+            audit_fields: headers.iter().cloned().zip(row).collect(),
         };
         coordinates
-            .entry(key)
+            .entry(key.to_vec())
             .and_modify(|existing: &mut JoinedCoordinate| {
                 if existing.lat.trim().is_empty() || existing.lon.trim().is_empty() {
                     *existing = candidate.clone();
@@ -790,6 +766,7 @@ fn ensure_coordinate_columns(
 
 fn output_record(
     row: &ByteRecord,
+    input_width: usize,
     width: usize,
     resolved: Option<(CoordinateColumns, &AuditFields)>,
 ) -> ByteRecord {
@@ -798,7 +775,8 @@ fn output_record(
         let cell = match resolved {
             Some((columns, audit)) if index == columns.lat_index => audit.lat.as_bytes(),
             Some((columns, audit)) if index == columns.lon_index => audit.lon.as_bytes(),
-            _ => row.get(index).unwrap_or_default(),
+            _ if index < input_width => row.get(index).unwrap_or_default(),
+            _ => &[],
         };
         record.push_field(cell);
     }
@@ -824,7 +802,7 @@ pub(crate) fn compose_query(row: &ByteRecord, columns: &[usize]) -> Option<Strin
 }
 
 fn audit_record(width: usize, row: &ByteRecord, audit: &AuditFields) -> ByteRecord {
-    let mut record = output_record(row, width, None);
+    let mut record = output_record(row, width, width, None);
     record.push_field(audit.status.as_bytes());
     record.push_field(audit.query.as_bytes());
     for value in &audit.result {
@@ -876,6 +854,22 @@ fn format_coordinate(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct CsvTable {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+    }
+
+    fn read_csv(path: &Path) -> Result<CsvTable> {
+        let mut rows = open_delimited(path, b',')?
+            .byte_records()
+            .map(|record| Ok(cells(&record?)))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(CsvTable {
+            headers: rows.remove(0),
+            rows,
+        })
+    }
 
     #[test]
     fn engine_answers_every_item_once_in_input_order() {
@@ -1047,6 +1041,25 @@ mod tests {
         assert!(matches!(error, Error::Cancelled));
         assert!(!root.join("stopped.csv").exists());
 
+        let wide = root.join("wide.csv");
+        std::fs::write(
+            &wide,
+            "id,street\na,nowhere at all,43.5,-79.5\nb,10 King Street,1,2\n",
+        )
+        .expect("input");
+        run_batch_geocode(&GeocodeOptions {
+            pack: Some(pack.to_path_buf()),
+            input: wide,
+            output: root.join("wide-out.csv"),
+            address_field_groups: vec![vec![Column::Named("street".into())]],
+            ..GeocodeOptions::default()
+        })
+        .expect("batch of rows wider than the header");
+        assert_eq!(
+            std::fs::read_to_string(root.join("wide-out.csv")).expect("output"),
+            "id,street,lat,lon\na,nowhere at all,,\nb,10 King Street,43.0000000,-79.0000000\n"
+        );
+
         let messy = root.join("messy.csv");
         let mut bytes = b"\xef\xbb\xbfID;STRASSE;ORT\n".to_vec();
         bytes.extend_from_slice(b"1;20 Queen St;Z\xfcrich\n2;10 King Street\n");
@@ -1099,7 +1112,36 @@ mod tests {
     }
 
     #[test]
-    fn refuses_to_overwrite_the_input() {
+    fn joins_coordinates_from_a_semicolon_file_that_is_not_utf_8() {
+        let root = crate::test_support::TempDir::new("batch-join");
+        let input = root.join("in.csv");
+        std::fs::write(&input, b"id;ort\nZ\xfcrich;a\nZ\xe4rich;b\n").expect("input");
+        let coordinates = root.join("coordinates.csv");
+        std::fs::write(
+            &coordinates,
+            b"id;lat;lon\nZ\xfcrich;47.4;8.5\nZ\xe4rich;1.5;2.5\n",
+        )
+        .expect("coordinates");
+        run_batch_geocode(&GeocodeOptions {
+            input,
+            output: root.join("out.csv"),
+            join: Some(CoordinateJoinOptions {
+                path: coordinates,
+                key_column: "id".into(),
+                lat_column: "lat".into(),
+                lon_column: "lon".into(),
+            }),
+            ..GeocodeOptions::default()
+        })
+        .expect("join");
+        assert_eq!(
+            std::fs::read(root.join("out.csv")).expect("output"),
+            b"id;ort;lat;lon\nZ\xfcrich;a;47.4;8.5\nZ\xe4rich;b;1.5;2.5\n"
+        );
+    }
+
+    #[test]
+    fn refuses_to_overwrite_a_file_it_reads() {
         let root = crate::test_support::TempDir::new("batch-same");
         let input = root.join("in.csv");
         let contents = "id,street
@@ -1107,13 +1149,10 @@ a,10 King Street
 ";
         std::fs::write(&input, contents).expect("input");
         let coordinates = root.join("coordinates.csv");
-        std::fs::write(
-            &coordinates,
-            "id,lat,lon
+        let coordinates_contents = "id,lat,lon
 a,43.6,-79.4
-",
-        )
-        .expect("coordinates");
+";
+        std::fs::write(&coordinates, coordinates_contents).expect("coordinates");
         let options = |output: PathBuf, audit: PathBuf| GeocodeOptions {
             pack: None,
             input: input.clone(),
@@ -1133,10 +1172,16 @@ a,43.6,-79.4
             (same.clone(), root.join("audit.csv")),
             (root.join("out.csv"), same),
             (root.join("out.csv"), root.join("out.csv")),
+            (coordinates.clone(), root.join("audit.csv")),
+            (root.join("out.csv"), coordinates.clone()),
         ] {
             let error = run_batch_geocode(&options(output, audit)).expect_err("same file");
             assert!(format!("{error:#}").contains("same file"), "{error:#}");
             assert_eq!(std::fs::read_to_string(&input).expect("input"), contents);
+            assert_eq!(
+                std::fs::read_to_string(&coordinates).expect("coordinates"),
+                coordinates_contents
+            );
         }
     }
 }

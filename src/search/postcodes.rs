@@ -31,8 +31,8 @@ impl Postcodes<'_> {
             (count.saturating_sub(1), count),
         ];
         let searcher = self.queries.reader.searcher();
-        for (start, end) in splits {
-            if end > count || start >= end || end - start > count {
+        for (at, &(start, end)) in splits.iter().enumerate() {
+            if end > count || start >= end || splits[..at].contains(&(start, end)) {
                 continue;
             }
             let code_words = &words[start..end];
@@ -124,7 +124,6 @@ impl Postcodes<'_> {
                 {
                     continue;
                 }
-                let summary = self.queries.pack.record_summary(record_id)?;
                 let (_, lon, lat) = self.queries.pack.records().point(record_id)?;
                 let at = [lon, lat];
                 if options.bbox.is_some_and(|bbox| !bbox.contains(lon, lat)) {
@@ -150,6 +149,7 @@ impl Postcodes<'_> {
                     distance.map_or(0, |distance| distance as u64),
                     term,
                 );
+                let summary = self.queries.pack.record_summary(record_id)?;
                 let mut hit = TextSearchHit::of_record(record_id, summary);
                 hit.highlights = typed_highlights(&options.query, &hit.record.label);
                 found.push((key, hit));

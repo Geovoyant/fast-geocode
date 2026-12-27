@@ -336,6 +336,7 @@ pub struct Found {
     pub scratch: PathBuf,
     pub stage: Option<String>,
     pub bytes: u64,
+    pub scratch_bytes: u64,
 }
 
 impl Found {
@@ -379,10 +380,11 @@ pub fn find(destination: &Path) -> Result<Vec<Found>> {
         let modified = fs::metadata(scratch.join(MANIFEST_FILE))
             .and_then(|metadata| metadata.modified())
             .ok();
+        let scratch_bytes = tree_bytes(&scratch);
         let bytes = if scratch.starts_with(&generation) {
             tree_bytes(&generation)
         } else {
-            tree_bytes(&generation) + tree_bytes(&scratch)
+            tree_bytes(&generation) + scratch_bytes
         };
         found.push((
             modified,
@@ -391,6 +393,7 @@ pub fn find(destination: &Path) -> Result<Vec<Found>> {
                 scratch,
                 stage: summary.map(|summary| summary.stage),
                 bytes,
+                scratch_bytes,
             },
         ));
     }

@@ -93,23 +93,6 @@ impl<'a> Documents<'a> {
         structured::cell(lon, lat)
     }
 
-    pub(super) fn doc_postcodes(&self, doc: DocId) -> (String, String) {
-        let Some((columns, doc)) = self.doc_columns(doc) else {
-            return (String::new(), String::new());
-        };
-        let first = |column: &Option<StrColumn>| {
-            let mut text = String::new();
-            if let Some(column) = column
-                && let Some(ord) = column.term_ords(doc).next()
-                && column.ord_to_str(ord, &mut text).is_err()
-            {
-                text.clear();
-            }
-            text
-        };
-        (first(&columns.rank_postcode), first(&columns.area_postcode))
-    }
-
     pub(super) fn structured_segments(&self) -> Vec<(String, u32)> {
         self.segments
             .iter()

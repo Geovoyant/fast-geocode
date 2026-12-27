@@ -507,7 +507,7 @@ pub(super) fn add_ranges(
     counties: &BTreeSet<String>,
     progress: &Progress,
     gate: &Gate<'_>,
-) -> Result<Vec<(&'static str, u64)>> {
+) -> Result<Vec<&'static str>> {
     let CountyRanges {
         ranges,
         block_sides,
@@ -550,7 +550,7 @@ pub(super) fn add_ranges(
     .filter(|(_, bytes)| !bytes.is_empty())
     .map(|(section, bytes)| {
         sealed.add_section(section, tiger::VERSION, &bytes)?;
-        Ok((section, bytes.len() as u64))
+        Ok(section)
     })
     .collect()
 }
@@ -998,7 +998,7 @@ pub(super) fn add_zcta(
     counties: &BTreeSet<String>,
     progress: &Progress,
     gate: &Gate<'_>,
-) -> Result<u64> {
+) -> Result<()> {
     let mut zip_codes = Vec::new();
     {
         let (pack, spatial) = open_spatial(&sealed.path())?;
@@ -1017,7 +1017,7 @@ pub(super) fn add_zcta(
     if !bytes.is_empty() {
         sealed.add_section(tiger::ZCTA_SECTION, tiger::VERSION, &bytes)?;
     }
-    Ok(bytes.len() as u64)
+    Ok(())
 }
 
 fn county_zcta(

@@ -1579,13 +1579,7 @@ impl Placer<'_, '_> {
                 .region
                 .as_deref()
                 .and_then(search_key)
-                .is_some_and(|stated| {
-                    let words = stated.split_whitespace().collect::<HashSet<_>>();
-                    region
-                        .names
-                        .iter()
-                        .any(|name| name.iter().all(|word| words.contains(word.as_str())))
-                })
+                .is_some_and(|written| region.named(&written))
         };
         Ok(if record.is(region) || held || in_group() || by_address() {
             Stand::Holds
@@ -2590,6 +2584,43 @@ pub(super) mod tests {
             }
         }
     }
+    #[test]
+    fn a_house_whose_written_region_only_contains_the_stated_name_is_in_another_region() {
+        let mut row = None;
+        let dir = corpus("search-region-words", |writer| {
+            boundary(writer, Region, "Virginia", 1, [-77.4, 37.5], None);
+            let west = boundary(writer, Region, "West Virginia", 2, [-80.5, 38.9], None);
+            let mut record = address_record("osm:node:3", "10", "Kanawha Street", None, None);
+            record.address.region = Some("West Virginia".to_string());
+            row = Some(write_located(
+                writer,
+                record,
+                [-80.5, 38.9],
+                chain(&[(Region, west)]),
+            ));
+        });
+        let searcher = TextSearcher::open(&dir).expect("searcher");
+        let row = row.expect("a house");
+        let summary = searcher.pack.record_summary(row).expect("summary");
+        let hit = TextSearchHit::of_record(row, summary);
+        let judging = searcher.judging();
+        let placer = judging.placer();
+        for (region, stand) in [
+            ("virginia/region", Stand::Contradicts),
+            ("west/region virginia/region", Stand::Holds),
+        ] {
+            let plan = reading_plan(
+                &searcher,
+                &format!("10/house_number kanawha/street street/street {region}"),
+            );
+            let stated = placer.resolve(&plan, &[]).expect("resolve");
+            let verdict = placer
+                .judge(&stated, &hit, &Request::new(Budget::DEFAULT))
+                .expect("judge");
+            assert_eq!(verdict.region, Some(stand), "{region}");
+        }
+    }
+
     #[test]
     fn a_house_in_the_stated_region_leaves_out_its_namesake() {
         let hits = ask(&placement_text(), "3 Dorpsstraat, Oosterhout, Gelderland");

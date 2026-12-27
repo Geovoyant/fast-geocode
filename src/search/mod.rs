@@ -182,6 +182,25 @@ impl SegmentColumns {
             prominence: fast_fields.u64(PROMINENCE_FIELD)?,
         })
     }
+
+    fn postcode_agreement(&self, doc: DocId, stated: &QueryPostcode) -> Result<u8> {
+        let postcodes = |column: &Option<StrColumn>| -> Result<Vec<String>> {
+            let Some(column) = column else {
+                return Ok(Vec::new());
+            };
+            let mut postcodes = Vec::new();
+            for ord in column.term_ords(doc) {
+                let mut postcode = String::new();
+                if column.ord_to_str(ord, &mut postcode)? {
+                    postcodes.push(postcode);
+                }
+            }
+            Ok(postcodes)
+        };
+        let own = postcodes(&self.rank_postcode)?;
+        let area = postcodes(&self.area_postcode)?;
+        Ok(stated.rank_of(&own, area.first().map(String::as_str)))
+    }
 }
 
 #[derive(Clone)]
@@ -976,9 +995,13 @@ const BIAS_BANDS: usize = 6;
 const NEAR_MARGIN_DEGREES: f64 = 0.001;
 pub(crate) const BIAS_RADIUS_M: f64 = FOCUS_BANDS_M[BIAS_BANDS - 1];
 
-fn bias_bounds([lon, lat]: [f64; 2]) -> BoundingBox {
+fn bias_bounds(point: [f64; 2]) -> BoundingBox {
+    bounds_around(point, BIAS_RADIUS_M)
+}
+
+fn bounds_around([lon, lat]: [f64; 2], radius_m: f64) -> BoundingBox {
     const METRES_PER_DEGREE: f64 = 110_000.0;
-    let lat_span = BIAS_RADIUS_M / METRES_PER_DEGREE;
+    let lat_span = radius_m / METRES_PER_DEGREE;
     let min_lat = (lat - lat_span).max(-90.0);
     let max_lat = (lat + lat_span).min(90.0);
     let cos = min_lat.abs().max(max_lat.abs()).to_radians().cos();

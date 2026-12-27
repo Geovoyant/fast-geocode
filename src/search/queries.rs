@@ -1060,16 +1060,14 @@ impl<'a> Queries<'a> {
             let searcher = self.reader.searcher();
             for field in [subject, self.fields.context_text] {
                 for (at, typed) in words.iter().enumerate() {
-                    let Some(most) = allowed_edits(typed) else {
+                    let Some((most, dfa)) = allowed_edits(typed).zip(typo_automaton(typed)) else {
                         continue;
                     };
-                    let builder = automaton_builder(most);
-                    let dfa = builder.build_dfa(typed);
                     let mut terms =
                         self.near_terms(&searcher, field, typed, Edits::Whole(most), None)?;
                     keep_fewest_edits(&mut terms, &dfa);
                     if terms.is_empty() && at == last && typing {
-                        let dfa = builder.build_prefix_dfa(typed);
+                        let dfa = automaton_builder(most).build_prefix_dfa(typed);
                         terms =
                             self.near_terms(&searcher, field, typed, Edits::Prefix(most), None)?;
                         keep_fewest_edits(&mut terms, &dfa);

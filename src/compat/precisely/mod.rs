@@ -18,7 +18,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 
 use super::VendorError;
-use crate::{http::problem::Problem, http::server::AppState};
+use crate::{http::problem::Problem, http::server::AppState, util::fold::search_key};
 
 pub(crate) use bulk::sweep;
 
@@ -295,9 +295,13 @@ impl FilterBias {
         fields.iter().any(|(field, wanted)| {
             let wanted = wanted.value.trim();
             match field.as_str() {
-                "city" => city.is_some_and(|city| city.eq_ignore_ascii_case(wanted)),
+                "city" => city.is_some_and(|city| search_key(city) == search_key(wanted)),
                 "postalCode" => {
-                    !wanted.is_empty() && postcode.is_some_and(|code| code.starts_with(wanted))
+                    !wanted.is_empty()
+                        && postcode.is_some_and(|code| {
+                            code.get(..wanted.len())
+                                .is_some_and(|start| start.eq_ignore_ascii_case(wanted))
+                        })
                 }
                 _ => false,
             }
@@ -378,6 +382,14 @@ impl DistanceUnit {
             Self::Kilometer => 1000.0,
         }
     }
+
+    fn metres_in(self, distance: f64) -> Result<f64, VendorError> {
+        if distance.is_finite() && distance > 0.0 {
+            Ok(distance * self.metres())
+        } else {
+            Err(invalid_request("Invalid value for distance (DIS-LI-1018)"))
+        }
+    }
 }
 
 const DEFAULT_MAX_RESULTS: i64 = 1;
@@ -393,11 +405,8 @@ impl Preferences {
         let Some(distance) = &self.distance else {
             return Ok(None);
         };
-        if !(distance.value.is_finite() && distance.value > 0.0) {
-            return Err(invalid_request("Invalid value for distance (DIS-LI-1018)"));
-        }
         let unit = distance.distance_unit.unwrap_or(DistanceUnit::Meter);
-        Ok(Some(distance.value * unit.metres()))
+        unit.metres_in(distance.value).map(Some)
     }
 
     fn origin(&self) -> Result<Option<[f64; 2]>, VendorError> {

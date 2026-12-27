@@ -4,8 +4,8 @@ use crate::http::server::AppState;
 
 /// Check liveness
 ///
-/// Returns `200` while the server is running, even before the Pack is loaded.
-/// Use `/readyz` to check that it can geocode. The body is empty.
+/// Returns `200` while the server is running. The server answers nothing until
+/// the Pack is loaded. The body is empty.
 #[utoipa::path(
     get,
     path = "/healthz",
@@ -18,8 +18,8 @@ pub(crate) async fn healthz() -> StatusCode {
 
 /// Check readiness
 ///
-/// Returns `200` once the Pack is loaded, and `503` before that. The body is
-/// empty.
+/// Returns `200` once the Pack is loaded. Before that a probe waits or cannot
+/// connect. The body is empty.
 #[utoipa::path(
     get,
     path = "/readyz",

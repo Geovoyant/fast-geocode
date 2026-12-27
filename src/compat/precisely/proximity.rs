@@ -12,7 +12,10 @@ use super::{
     result::{self, Feature, Product},
 };
 use crate::compat::{Args, VendorError};
-use crate::http::server::{self, AppState};
+use crate::http::{
+    problem::Problem,
+    server::{self, AppState},
+};
 
 #[derive(Debug, Deserialize)]
 struct ProximityRequest {
@@ -71,15 +74,14 @@ struct Point {
     longitude: f64,
 }
 
-fn metres_per(unit: &str) -> Option<f64> {
-    let unit = match unit.to_ascii_uppercase().as_str() {
+fn unit_named(unit: &str) -> Option<DistanceUnit> {
+    Some(match unit.to_ascii_uppercase().as_str() {
         "METER" => DistanceUnit::Meter,
         "KILOMETER" => DistanceUnit::Kilometer,
         "FOOT" => DistanceUnit::Foot,
         "MILE" => DistanceUnit::Mile,
         _ => return None,
-    };
-    Some(unit.metres())
+    })
 }
 
 const DATASETS: [&str; 2] = ["osm", "openaddresses"];
@@ -123,11 +125,12 @@ pub(super) async fn proximity_search(
         .as_ref()
         .and_then(|distance| given(distance.distance_unit.as_deref()))
         .unwrap_or(DEFAULT_UNIT);
-    let metres = metres_per(unit).ok_or_else(not_valid)?;
+    let unit = unit_named(unit).ok_or_else(not_valid)?;
     let radius = preferences
         .distance
         .and_then(|distance| distance.value)
-        .map(|value| value * metres);
+        .map(|value| unit.metres_in(value))
+        .transpose()?;
 
     let args = Args::new()
         .set("lon", lon.to_string())
@@ -136,7 +139,9 @@ pub(super) async fn proximity_search(
         .set("limit", max_results.to_string())
         .maybe("radius", radius.map(crate::compat::radius));
     let wanted = country_code(country);
-    let collection = server::reverse_addresses_where(&state, args.query(), move |state, id| {
+    let failed = |problem: Problem| Failure::of(&problem, Some(country)).into_error(problem);
+    let query = args.query().map_err(failed)?;
+    let collection = server::reverse_addresses_where(&state, Ok(query), move |state, id| {
         let pack = state.pack();
         let record = pack.record_summary(id)?;
         let source = &record.source.dataset;
@@ -167,7 +172,7 @@ pub(super) async fn proximity_search(
         ))
     })
     .await
-    .map_err(|problem| Failure::of(&problem, Some(country)).into_error(problem))?;
+    .map_err(failed)?;
     let features = collection
         .features
         .iter()
@@ -221,7 +226,7 @@ pub(super) async fn proximity_search(
             .collect();
             let [longitude, latitude] = feature.coordinates();
             Some(ProximityResult {
-                distance: distance_m / metres,
+                distance: distance_m / unit.metres(),
                 location: Point {
                     latitude,
                     longitude,

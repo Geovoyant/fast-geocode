@@ -898,6 +898,7 @@ impl Spill for Row {
             + self.tokens.breaks.capacity()
             + self.tokens.joiners.capacity() * std::mem::size_of::<Option<char>>()
             + self.gold.capacity()
+            + self.free.capacity()
             + self.suppression.resident_bytes()
     }
 }

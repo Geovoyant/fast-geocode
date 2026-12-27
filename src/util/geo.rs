@@ -19,6 +19,11 @@ pub(crate) fn haversine_m(a_lon: f64, a_lat: f64, b_lon: f64, b_lat: f64) -> f64
     2.0 * EARTH_RADIUS_M * h.sqrt().asin()
 }
 
+pub(crate) fn longitude_delta(from: f64, to: f64) -> f64 {
+    let apart = to - from;
+    apart - (apart / 360.0).round_ties_even() * 360.0
+}
+
 pub(crate) fn nearest_lon_within(lon: f64, west: f64, east: f64) -> f64 {
     let inside = if west <= east {
         (west..=east).contains(&lon)

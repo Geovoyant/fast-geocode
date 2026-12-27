@@ -722,9 +722,11 @@ impl PlaceSearch<'_> {
             .find_map(|connector| lowercase.find(connector).map(|at| (at, connector)))
         {
             splits.push((&query[..at], &query[at + connector.len()..]));
-        } else if let Some((name, suffix)) = query.split_once(',') {
+        }
+        if let Some((name, suffix)) = query.split_once(',') {
             splits.push((name, suffix));
-        } else {
+        }
+        if splits.is_empty() {
             for (at, _) in query.rmatch_indices(char::is_whitespace).take(3) {
                 let suffix = query[at..].trim();
                 let Some(key) = dictionary_key(suffix) else {
@@ -1625,6 +1627,29 @@ mod tests {
             ["osm:node:403"],
             "the Rome nearest the caller"
         );
+    }
+
+    #[test]
+    fn a_poi_with_a_connector_in_its_name_is_found_in_the_place_after_the_comma() {
+        use crate::record::PlaceLayer;
+
+        let dir = corpus("poi-named-with-a-connector", |writer| {
+            let at = [-79.4, 43.6];
+            let town = boundary(writer, PlaceLayer::Locality, "Quarrydale", 1, at, None);
+            writer.set_context_names(HashMap::from([(town, vec!["Quarrydale".to_string()])]));
+            let clinic = poi(2, "Walk in Clinic", "amenity:clinic", at);
+            writer
+                .add(&clinic.into(), chain(&[(PlaceLayer::Locality, town)]))
+                .expect("poi");
+        });
+        let places = TextSearcher::open(&dir).expect("searcher").places();
+        let hits = places
+            .qualified_pois(&TextAutocompleteOptions::new(
+                "Walk in Clinic, Quarrydale",
+                5,
+            ))
+            .expect("qualified");
+        assert_eq!(hit_ids(&hits), ["osm:node:2"]);
     }
 
     #[test]

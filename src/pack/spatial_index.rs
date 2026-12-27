@@ -22,7 +22,7 @@ use crate::{
     util::{
         bits::{self, BitWriter},
         codec::{get_u8, get_u64, put_u64, read_u32_le, read_u64_le},
-        geo::{EARTH_RADIUS_M, haversine_m, line_parts},
+        geo::{EARTH_RADIUS_M, haversine_m, line_parts, longitude_delta},
     },
 };
 
@@ -35,6 +35,7 @@ const NODE_SIZE: usize = 16;
 const BOX_BYTES: usize = 16;
 const HEADER_BYTES: usize = 10;
 const LOWER_BOUND_SLACK: f64 = 0.99;
+const TOUCH_M: f64 = 0.001;
 
 type BoundingBox = [i32; 4];
 const LABEL: &str = "pack-spatial";
@@ -1301,17 +1302,24 @@ impl Reader {
             return Ok(None);
         };
         let at = candidate.fraction * line.total();
-        let Some(segment) = line.segments.iter().find(|segment| {
-            segment.start_length <= at
-                && at <= segment.end_length
-                && segment.end_length > segment.start_length
-        }) else {
-            return Ok(None);
-        };
-        let [sx, sy] = segment.start;
-        let [ex, ey] = segment.end;
-        let cross = (ex - sx) * (lat - sy) - (ey - sy) * (lon - sx);
-        Ok((candidate.distance_m >= 0.5 && cross != 0.0).then_some(cross > 0.0))
+        let metres_left = line
+            .segments
+            .iter()
+            .filter(|segment| {
+                segment.end_length > segment.start_length
+                    && segment.start_length <= at + TOUCH_M
+                    && at <= segment.end_length + TOUCH_M
+                    && project_to_segment_m(lon, lat, segment.start, segment.end).distance_m
+                        <= candidate.distance_m + TOUCH_M
+            })
+            .map(|segment| {
+                let (sx, sy) = local_xy_m(segment.start[0], segment.start[1], lon, lat);
+                let (ex, ey) = local_xy_m(segment.end[0], segment.end[1], lon, lat);
+                let (vx, vy) = (ex - sx, ey - sy);
+                (vy * sx - vx * sy) / vx.hypot(vy)
+            })
+            .sum::<f64>();
+        Ok((candidate.distance_m >= 0.5 && metres_left != 0.0).then_some(metres_left > 0.0))
     }
 
     pub fn point_along_line(&self, record_id: RowIndex, fraction: f64) -> Result<Option<[f64; 2]>> {
@@ -1350,10 +1358,7 @@ impl Reader {
         } else {
             (target - start_length) / length
         };
-        Ok(Some([
-            start[0] + t * (end[0] - start[0]),
-            start[1] + t * (end[1] - start[1]),
-        ]))
+        Ok(Some(point_between(start, end, t)))
     }
 
     fn block_points(
@@ -1471,16 +1476,27 @@ pub(crate) fn project_to_segment_m(
     };
     let x = sx + t * vx;
     let y = sy + t * vy;
+    let [closest_lon, closest_lat] = point_between(start, end, t);
     SegmentProjection {
-        lon: start[0] + t * (end[0] - start[0]),
-        lat: start[1] + t * (end[1] - start[1]),
+        lon: closest_lon,
+        lat: closest_lat,
         distance_m: (x * x + y * y).sqrt(),
         t,
     }
 }
 
+fn point_between(start: [f64; 2], end: [f64; 2], t: f64) -> [f64; 2] {
+    let lon = start[0] + t * longitude_delta(start[0], end[0]);
+    [
+        longitude_delta(0.0, lon),
+        start[1] + t * (end[1] - start[1]),
+    ]
+}
+
 fn local_xy_m(lon: f64, lat: f64, origin_lon: f64, origin_lat: f64) -> (f64, f64) {
-    let x = (lon - origin_lon).to_radians() * EARTH_RADIUS_M * origin_lat.to_radians().cos();
+    let x = longitude_delta(origin_lon, lon).to_radians()
+        * EARTH_RADIUS_M
+        * origin_lat.to_radians().cos();
     let y = (lat - origin_lat).to_radians() * EARTH_RADIUS_M;
     (x, y)
 }
@@ -1804,6 +1820,87 @@ mod tests {
             hits.iter().map(|hit| hit.record_id).collect::<Vec<_>>(),
             vec![1, 0]
         );
+    }
+
+    fn street(object_id: i64, parts: &[&[[f64; 2]]]) -> Record {
+        Record::Street(StreetRecord {
+            other_ways: Default::default(),
+            road_class: crate::record::RoadClass::Residential,
+            alt_names: Vec::new(),
+            locality: None,
+            name: "King Street".to_string(),
+            geometry: crate::util::geo::line_geometry(
+                parts
+                    .iter()
+                    .map(|part| part.iter().map(|point| point.to_vec().into()).collect())
+                    .collect(),
+            ),
+            representative_point: parts[0][0],
+            source: SourceProvenance::osm(ObjectType::Way, object_id),
+        })
+    }
+
+    #[test]
+    fn finds_streets_across_the_antimeridian() {
+        let (_root, reader, _) = build(&[
+            street(1, &[&[[179.99995, -44.0], [179.99995, -43.999]]]),
+            street(2, &[&[[179.9999, -17.0], [-179.9999, -17.0]]]),
+        ]);
+        let nearest = |lon, lat| {
+            let hits = reader
+                .segment_candidates(lon, lat, Layer::Street, 50.0, 0)
+                .expect("hits");
+            let [hit] = &hits[..] else {
+                panic!("one street, not {hits:?}");
+            };
+            hit.clone()
+        };
+
+        let beside = nearest(-179.99999, -43.9995);
+        assert_eq!(beside.record_id, 0);
+        assert!((beside.closest_lon - 179.99995).abs() < 1e-9, "{beside:?}");
+        assert!((beside.distance_m - 4.8).abs() < 0.1, "{beside:?}");
+        assert_eq!(
+            reader
+                .left_of_line(&beside, -179.99999, -43.9995)
+                .expect("side"),
+            Some(false),
+            "east of a street running north"
+        );
+
+        let crossing = nearest(-179.99995, -17.00001);
+        assert_eq!(crossing.record_id, 1);
+        assert!(
+            (crossing.closest_lon + 179.99995).abs() < 1e-9,
+            "{crossing:?}"
+        );
+        let [lon, _] = reader
+            .point_along_line(1, 0.75)
+            .expect("read")
+            .expect("a line");
+        assert!((lon + 179.99995).abs() < 1e-9, "{lon}");
+    }
+
+    #[test]
+    fn the_side_of_a_street_holds_beyond_a_sharp_bend_and_at_the_start_of_a_later_way() {
+        let (_root, reader, _) = build(&[
+            street(1, &[&[[-79.0, 43.0], [-78.999, 43.0], [-79.0, 43.0001]]]),
+            street(
+                2,
+                &[
+                    &[[-80.0, 43.0], [-80.0, 43.001]],
+                    &[[-79.99, 43.001], [-79.99, 43.0]],
+                ],
+            ),
+        ]);
+        let left = |lon, lat| {
+            let hits = reader
+                .segment_candidates(lon, lat, Layer::Street, 40.0, 1)
+                .expect("hits");
+            reader.left_of_line(&hits[0], lon, lat).expect("side")
+        };
+        assert_eq!(left(-78.9989, 43.00002), Some(false), "outside a left turn");
+        assert_eq!(left(-79.9899, 43.0011), Some(true), "east of a way south");
     }
 
     #[test]

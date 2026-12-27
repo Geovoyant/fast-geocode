@@ -55,6 +55,7 @@ struct Properties {
     timezone: Option<String>,
     #[serde(default)]
     cuisine: Vec<String>,
+    street_postcode: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -177,6 +178,7 @@ impl Feature {
                 opening_hours: common.opening_hours.clone(),
                 timezone: common.timezone.clone(),
                 cuisine: common.cuisine.clone(),
+                street_postcode: None,
                 address_lines: compat::postal_lines(common.layer, &common.address, &common.context),
                 access: common
                     .access
@@ -723,7 +725,10 @@ fn address(properties: &Properties) -> ItemAddress {
         district: district.or_else(|| own(Layer::Neighbourhood)),
         subdistrict,
         street: stated.street.clone().or_else(|| own(Layer::Street)),
-        postal_code: stated.postcode.clone(),
+        postal_code: stated
+            .postcode
+            .clone()
+            .or_else(|| properties.street_postcode.clone()),
         house_number: stated.housenumber.clone(),
         block: stated.block.clone(),
         subblock: stated.subblock.clone(),
@@ -982,6 +987,17 @@ mod tests {
             item(&boston).title,
             "240 Washington St, Boston, MA 02108, United States"
         );
+    }
+
+    #[test]
+    fn a_batch_house_takes_the_postcode_of_its_street() {
+        let house = feature(&serde_json::json!({
+            "id": "osm:node:3", "layer": "address", "accuracy": "rooftop",
+            "name": "7 Harbour Lane", "label": "7 Harbour Lane, Toronto",
+            "address": {"housenumber": "7", "street": "Harbour Lane"},
+            "street_postcode": "M9Z 9Z9",
+        }));
+        assert_eq!(item(&house).address.postal_code.as_deref(), Some("M9Z 9Z9"));
     }
 
     #[test]

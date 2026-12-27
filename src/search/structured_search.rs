@@ -176,7 +176,7 @@ impl StructuredSearch<'_> {
                 .map(|&(doc, support)| (doc, support, FORM_STREET, false))
                 .collect::<Vec<_>>();
             let best_docs = best.iter().map(|(doc, ..)| *doc).collect::<Vec<_>>();
-            let spots = self.spots(best, &postcode);
+            let spots = self.spots(best, &postcode)?;
             let mut found = Vec::new();
             for spot in &spots {
                 if let Some(hit) = self.structured_side(plan, &ranking, &spot.docs)?
@@ -239,7 +239,7 @@ impl StructuredSearch<'_> {
         }
         let base_ranking = base_plan.as_ref().map(rank);
         let mut found = Vec::new();
-        for spot in self.spots(candidates, &postcode) {
+        for spot in self.spots(candidates, &postcode)? {
             let (_, form, _, agreement) = spot.head.order;
             let ranking = if spot.head.base {
                 base_ranking
@@ -283,35 +283,30 @@ impl StructuredSearch<'_> {
         &self,
         candidates: Vec<(DocId, usize, u8, bool)>,
         postcode: &QueryPostcode,
-    ) -> Vec<Spot> {
-        let agreement = |doc: DocId| -> u8 {
-            if postcode.forms.is_empty() {
-                return 0;
-            }
-            let (own, area) = self.documents.doc_postcodes(doc);
-            let own = if own.is_empty() {
-                Vec::new()
-            } else {
-                vec![own]
+    ) -> Result<Vec<Spot>> {
+        let mut keyed = Vec::with_capacity(candidates.len());
+        for (doc, support, form, base) in candidates {
+            let (Some([lon, lat]), Some(layer), Some((columns, local))) = (
+                self.documents.doc_point(doc),
+                self.documents.doc_layer(doc),
+                self.documents.doc_columns(doc),
+            ) else {
+                continue;
             };
-            let area = (!area.is_empty()).then_some(area.as_str());
-            postcode.rank_of(&own, area)
-        };
-        let mut keyed = candidates
-            .into_iter()
-            .filter_map(|(doc, support, form, base)| {
-                let [lon, lat] = self.documents.doc_point(doc)?;
-                let layer = self.documents.doc_layer(doc)?;
-                let street = form == FORM_STREET && layer == structured::LAYER_STREET;
-                Some(Keyed {
-                    order: (support, form, street, agreement(doc)),
-                    doc,
-                    base,
-                    address: layer == structured::LAYER_ADDRESS,
-                    point: [dequantize(lon), dequantize(lat)],
-                })
-            })
-            .collect::<Vec<_>>();
+            let agreement = if postcode.forms.is_empty() {
+                0
+            } else {
+                columns.postcode_agreement(local, postcode)?
+            };
+            let street = form == FORM_STREET && layer == structured::LAYER_STREET;
+            keyed.push(Keyed {
+                order: (support, form, street, agreement),
+                doc,
+                base,
+                address: layer == structured::LAYER_ADDRESS,
+                point: [dequantize(lon), dequantize(lat)],
+            });
+        }
         keyed.sort_by(|left, right| right.order.cmp(&left.order).then(left.doc.cmp(&right.doc)));
         let mut spots = Vec::<Spot>::new();
         for item in keyed {
@@ -352,7 +347,7 @@ impl StructuredSearch<'_> {
                 None => {}
             }
         }
-        spots
+        Ok(spots)
     }
 
     fn street_answer(
@@ -865,7 +860,9 @@ mod tests {
                 (doc, support, form, false)
             })
             .collect::<Vec<_>>();
-        let spots = search.spots(candidates, &QueryPostcode::default());
+        let spots = search
+            .spots(candidates, &QueryPostcode::default())
+            .expect("spots");
         assert!(spots.len() > 1);
         assert!(
             spots
@@ -889,6 +886,33 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["first", "second"]
         );
+    }
+
+    #[test]
+    fn every_postcode_of_a_street_counts_for_an_address_without_its_own() {
+        let dir = corpus("street-postcodes", |writer| {
+            let mut held = address_record("osm:node:1", "5", "Quarry Lane", Some("Kelso"), None);
+            held.street_postcodes = vec!["20001".to_string(), "20002".to_string()];
+            write_located(writer, held, [-79.0, 43.0], None);
+            let unknown = address_record("osm:node:2", "5", "Quarry Lane", Some("Kelso"), None);
+            write_located(writer, unknown, [-79.1, 43.0], None);
+        });
+        let searcher = TextSearcher::open(&dir).expect("searcher");
+        let search = searcher.structured_search();
+        let end = search.documents.segments.last().expect("segment").2;
+        for postcode in ["20001", "20002"] {
+            let candidates = (0..end).map(|doc| (doc, 1, FORM_EXACT, false)).collect();
+            let spots = search
+                .spots(candidates, &QueryPostcode::of(&[postcode.to_string()]))
+                .expect("spots");
+            let (columns, doc) = search
+                .documents
+                .doc_columns(spots[0].head.doc)
+                .expect("a document");
+            let record_id = columns.record_id.first(doc).expect("a record");
+            let record = searcher.pack.record_summary(record_id).expect("summary");
+            assert_eq!(record.id, "osm:node:1", "{postcode}");
+        }
     }
 
     #[test]

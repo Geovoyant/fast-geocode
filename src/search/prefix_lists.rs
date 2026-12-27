@@ -18,7 +18,7 @@ use super::{
 use crate::{
     container::{Bytes, Container},
     error::{Error, Result},
-    extsort::{ExternalSorter, Scratch, ScratchFile, Spill},
+    extsort::{ExternalSorter, Scratch, ScratchFile, Spill, flushed},
     geo::dequantize,
     memory::Budget,
     pack::{self, RowIndex},
@@ -355,11 +355,6 @@ fn write(
     scratch: &Arc<Scratch>,
     listed: impl Iterator<Item = Result<Listed>>,
 ) -> Result<ScratchFile> {
-    let finished = |writer: BufWriter<ScratchFile>| {
-        writer
-            .into_inner()
-            .map_err(|error| Error::Io(error.into_error()))
-    };
     let mut keys = MapBuilder::new(BufWriter::new(ScratchFile::create(
         scratch,
         LABEL,
@@ -398,13 +393,13 @@ fn write(
     if let Some((key, records)) = held {
         flush(key, &records)?;
     }
-    let keys = finished(keys.into_inner()?)?;
-    let lists = finished(lists)?;
+    let keys = flushed(keys.into_inner()?)?;
+    let lists = flushed(lists)?;
     let mut section = BufWriter::new(ScratchFile::create(scratch, LABEL, "prefix-lists.section")?);
     section.write_all(&keys.bytes().to_le_bytes())?;
     io::copy(&mut File::open(keys.path())?, &mut section)?;
     io::copy(&mut File::open(lists.path())?, &mut section)?;
-    finished(section)
+    flushed(section)
 }
 
 pub struct PrefixLists {

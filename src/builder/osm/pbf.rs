@@ -165,13 +165,14 @@ pub(super) fn overture_bounds(input: &Path) -> Result<Vec<[f64; 4]>> {
             input.display()
         )));
     }
+    Ok(split_at_antimeridian([west, south, east, north]))
+}
+
+pub(super) fn split_at_antimeridian([west, south, east, north]: [f64; 4]) -> Vec<[f64; 4]> {
     if west <= east {
-        Ok(vec![[west, south, east, north]])
+        vec![[west, south, east, north]]
     } else {
-        Ok(vec![
-            [west, south, 180.0, north],
-            [-180.0, south, east, north],
-        ])
+        vec![[west, south, 180.0, north], [-180.0, south, east, north]]
     }
 }
 

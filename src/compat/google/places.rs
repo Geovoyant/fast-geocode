@@ -15,13 +15,13 @@ use super::{
 use crate::{
     api::{ForwardFeature, LonLat},
     compat::{
-        Args, VendorError, decode_id, encode_id,
+        Args, VendorError, circle_bbox, decode_id, encode_id,
         fieldmask::FieldMask,
         native,
         route::{self, Corridor},
     },
     http::server::AppState,
-    util::geo::{METRES_PER_DEGREE, haversine_m},
+    util::geo::haversine_m,
 };
 
 const MAX_PAGE_SIZE: i64 = 20;
@@ -191,7 +191,7 @@ pub(super) async fn search_text(
             if request.strict_type_filtering {
                 features.retain(is);
             } else {
-                features.sort_by_key(|feature| !is(feature));
+                features.sort_by_cached_key(|feature| !is(feature));
             }
         }
         if let Some(corridor) = &corridor {
@@ -856,17 +856,9 @@ fn restriction(area: &Area) -> Result<(Option<String>, Option<Circle>), VendorEr
                     circle.radius
                 )));
             }
-            let lat_delta = circle.radius / METRES_PER_DEGREE;
-            let lon_delta = circle.radius / (METRES_PER_DEGREE * lat.to_radians().cos().max(1e-6));
-            let bbox = format!(
-                "{},{},{},{}",
-                (lon - lon_delta).max(-180.0),
-                (lat - lat_delta).max(-90.0),
-                (lon + lon_delta).min(180.0),
-                (lat + lat_delta).min(90.0),
-            );
+            let [west, south, east, north] = circle_bbox([lon, lat], circle.radius);
             Ok((
-                Some(bbox),
+                Some(format!("{west},{south},{east},{north}")),
                 Some(Circle {
                     center: [lon, lat],
                     radius: circle.radius,

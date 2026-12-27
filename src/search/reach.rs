@@ -131,10 +131,15 @@ pub(crate) fn rank(
     let typed = tokens.join(" ");
     let width = super::typed_width(&typed);
     let mut around = Vec::new();
+    let mut home_names = Vec::new();
     for &id in &caller.areas {
         let summary = pack.record_summary(id)?;
-        let own = std::iter::once(summary.name.as_str())
+        let names = std::iter::once(summary.name.as_str())
             .chain(pack.language_names(id))
+            .collect::<Vec<_>>();
+        home_names.extend(names.iter().filter_map(|name| super::name_words(name)));
+        let own = names
+            .iter()
             .any(|name| name_starts_as(name, &tokens, false));
         if own {
             let hit = TextSearchHit::of_record(id, summary);
@@ -142,14 +147,6 @@ pub(crate) fn rank(
                 around.push(hit);
             }
         }
-    }
-    let mut home_names = Vec::new();
-    for &id in &caller.areas {
-        home_names.extend(
-            std::iter::once(pack.record_summary(id)?.name)
-                .chain(pack.language_names(id).map(str::to_string))
-                .filter_map(|name| super::name_words(&name)),
-        );
     }
     let mut seen = HashSet::new();
     let hits = hits
@@ -468,19 +465,24 @@ fn fame_ordered(mut famed: Vec<Ranked>) -> impl Iterator<Item = Ranked> {
 }
 
 pub(super) fn names_in_order(name: &str, tokens: &[String]) -> bool {
+    if tokens.len() < 2 {
+        return false;
+    }
     let Some(name) = super::name_words(name) else {
         return false;
     };
     let mut words = name.split_whitespace();
-    let last = tokens.len().saturating_sub(1);
-    tokens.len() > 1
-        && tokens
-            .iter()
-            .enumerate()
-            .all(|(at, typed)| words.any(|word| super::types_word(typed, word, at == last)))
+    let last = tokens.len() - 1;
+    tokens
+        .iter()
+        .enumerate()
+        .all(|(at, typed)| words.any(|word| super::types_word(typed, word, at == last)))
 }
 
 fn named_then_placed(names: &[&str], label: &str, areas: &[String], tokens: &[String]) -> bool {
+    if tokens.len() < 2 {
+        return false;
+    }
     let words = |text: &str| {
         search_key(text)
             .map(|key| {
@@ -496,11 +498,10 @@ fn named_then_placed(names: &[&str], label: &str, areas: &[String], tokens: &[St
         .collect::<Vec<_>>();
     let mut placed = words(label);
     placed.extend(areas.iter().flat_map(|area| words(area)));
-    let last = tokens.len().saturating_sub(1);
-    tokens.len() > 1
-        && named
-            .iter()
-            .any(|word| super::types_word(&tokens[0], word, false))
+    let last = tokens.len() - 1;
+    named
+        .iter()
+        .any(|word| super::types_word(&tokens[0], word, false))
         && tokens.iter().enumerate().all(|(at, typed)| {
             named
                 .iter()
@@ -528,6 +529,8 @@ fn merge_items(pack: &Reader, ranked: Vec<Ranked>) -> Result<Vec<Ranked>> {
             held.own_whole |= entry.own_whole;
             held.tier = held.tier.max(entry.tier);
             held.fame = held.fame.max(entry.fame);
+            held.depth = held.depth.min(entry.depth);
+            held.weak = held.weak.filter(|_| held.tier == Tier::Out);
             continue 'entries;
         }
         kept.push((entry, entry_item));
@@ -710,6 +713,76 @@ mod tests {
         assert!(names_in_order("CF Toronto Eaton Centre", &tokens));
         assert!(!names_in_order("Centre Eaton", &tokens));
         assert!(!names_in_order("Eaton Centre", &tokens[..1]));
+    }
+
+    #[test]
+    fn a_town_merged_with_its_district_keeps_its_place_whichever_came_first() {
+        use crate::record::{
+            ObjectType, PlaceLayer, PlaceRecord, Prominence, Record, SourceProvenance,
+        };
+        use crate::search::Caller;
+        use crate::search::test_corpus::{chain, corpus, place_record};
+
+        let mut areas = Vec::new();
+        let dir = corpus("merged-town-depth", |writer| {
+            let mut add = |layer, name, id, parents: &[(PlaceLayer, RowIndex)]| {
+                let source = SourceProvenance::osm(ObjectType::Relation, id);
+                let record = Record::Place(
+                    layer,
+                    PlaceRecord {
+                        prominence: Prominence {
+                            importance: 100,
+                            linked: true,
+                            languages: 10,
+                        },
+                        ..place_record(name, "boundary", [-79.4, 43.6], source)
+                    },
+                );
+                let context = (!parents.is_empty()).then(|| chain(parents)).flatten();
+                let row = writer.add(&record, context).expect("place");
+                areas.push(row);
+                row
+            };
+            let district = add(PlaceLayer::District, "Harrow", 1, &[]);
+            let town = add(
+                PlaceLayer::Locality,
+                "Harrow",
+                2,
+                &[(PlaceLayer::District, district)],
+            );
+            add(
+                PlaceLayer::Neighbourhood,
+                "Harrowgate",
+                3,
+                &[
+                    (PlaceLayer::District, district),
+                    (PlaceLayer::Locality, town),
+                ],
+            );
+        });
+        let searcher = TextSearcher::open(&dir).expect("searcher");
+        let caller = Caller {
+            areas: areas.clone(),
+            ..Caller::default()
+        };
+        let [district, town, neighbourhood] = areas[..] else {
+            panic!("three places");
+        };
+        for order in [
+            [district, town, neighbourhood],
+            [town, district, neighbourhood],
+        ] {
+            let hits = order
+                .iter()
+                .map(|&id| {
+                    TextSearchHit::of_record(id, searcher.pack.record_summary(id).expect("summary"))
+                })
+                .collect();
+            let options = TextAutocompleteOptions::new("harr", 5);
+            let found = rank(&searcher, &options, hits, Vec::new(), &caller, 5).expect("rank");
+            let found = found.iter().map(|hit| hit.record_id).collect::<Vec<_>>();
+            assert_eq!(found, [town, neighbourhood], "{order:?}");
+        }
     }
 
     #[test]

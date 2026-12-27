@@ -18,7 +18,7 @@ mod ui;
 use std::{
     io::{self, IsTerminal},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Component, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -27,7 +27,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, builder::NonEmptyStringValueParser};
 use fast_geocode::{
     alloc::CountingAlloc,
-    builder::Leftover,
+    builder::{Leftover, resume},
     limits::Limits,
     resources,
     runtime::{DEFAULT_SHUTDOWN_TIMEOUT_SECS, ServeOptions, serve},
@@ -76,14 +76,13 @@ enum Command {
         #[arg(long = "region", required = true, value_parser = NonEmptyStringValueParser::new())]
         regions: Vec<String>,
 
-        /// What to call a Pack of several regions. Defaults to their ids
-        /// joined; ignored when building one region.
-        #[arg(long)]
+        /// What to call the Pack. Defaults to the region ids joined.
+        #[arg(long, value_parser = pack_name)]
         name: Option<String>,
 
         /// Memory the build may hold in MiB, on top of 512 MiB and 64 MiB per
         /// worker thread. Sized to this machine when not set.
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u64).range(64..=1 << 20))]
         memory_budget_mb: Option<u64>,
 
         /// The most scratch disk the build may hold at once, in MiB. The build
@@ -148,7 +147,6 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let home = Home::locate()?;
     resources::opt_out_of_power_throttling();
-    resources::yield_to_interactive_programs();
     match cli.command {
         Some(Command::Build {
             regions,
@@ -191,16 +189,29 @@ fn main() -> Result<()> {
                 },
             )
         }
-        Some(Command::Serve { pack, bind }) => {
-            let dir = home.packs_dir().join(&pack);
-            let pack = if dir.is_dir() {
-                dir
-            } else {
-                PathBuf::from(pack)
-            };
-            serve_pack(pack, bind)
-        }
+        Some(Command::Serve { pack, bind }) => serve_pack(pack_to_serve(&home, &pack), bind),
         None => interactive(home),
+    }
+}
+
+fn pack_name(name: &str) -> Result<String, String> {
+    if home::slugify(name).is_empty() {
+        return Err("a Pack's name needs a letter or a digit".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn pack_to_serve(home: &Home, pack: &str) -> PathBuf {
+    let path = PathBuf::from(pack);
+    let is_name = matches!(
+        path.components().collect::<Vec<_>>().as_slice(),
+        [Component::Normal(name)] if *name == pack
+    );
+    let named = home.packs_dir().join(pack);
+    if is_name && named.is_dir() {
+        named
+    } else {
+        path
     }
 }
 
@@ -258,17 +269,7 @@ fn build(
         .iter()
         .map(|region| BuildInput::of(&home, region, download))
         .collect();
-    let pack = match (picked.as_slice(), name) {
-        ([region], None) => home.pack_dir(region),
-        (_, Some(name)) => home.named_pack_dir(name),
-        (many, None) => home.named_pack_dir(
-            &many
-                .iter()
-                .map(|region| region.slug())
-                .collect::<Vec<_>>()
-                .join("-"),
-        ),
-    };
+    let pack = home.pack_dir(&picked, name);
     let request = BuildRequest {
         inputs,
         pack,
@@ -309,7 +310,16 @@ fn build(
         if let Some(outcome) = job.take() {
             let built = match outcome {
                 Err(error) if job::cancelled(&error) => {
-                    eprintln!("Cancelled; the unfinished Pack was removed.");
+                    let resumable = resume::find(&pack)
+                        .is_ok_and(|stopped| stopped.iter().any(resume::Found::resumable));
+                    eprintln!(
+                        "{}",
+                        if resumable {
+                            "Cancelled; run the same command with --resume to go on from the last checkpoint."
+                        } else {
+                            "Cancelled; the unfinished Pack was removed."
+                        }
+                    );
                     std::process::exit(130);
                 }
                 outcome => outcome?,
@@ -358,7 +368,7 @@ fn interactive(home: Home) -> Result<()> {
     }
     if app.build.job().is_some() || !app.stopping_builds.is_empty() || !app.stopping_runs.is_empty()
     {
-        println!("  Stopping, and removing what was not finished…");
+        println!("  Stopping, and removing what cannot be resumed…");
     }
     result.and(left)?;
     if let Some(pack) = app.serve.take() {
@@ -461,6 +471,51 @@ mod tests {
     fn contract_help() {
         use clap::CommandFactory;
         crate::help_contract::assert_help("og.txt", super::Cli::command());
+    }
+
+    #[test]
+    fn serve_takes_a_pack_name_or_a_path() {
+        let dir = TempDir::new("og-serve");
+        let home = Home {
+            root: dir.join("home"),
+        };
+        std::fs::create_dir_all(home.packs_dir().join("monaco")).unwrap();
+        let named = home.packs_dir().join("monaco");
+        assert_eq!(super::pack_to_serve(&home, "monaco"), named);
+        for path in [".", "..", "./monaco", "andorra"] {
+            assert_eq!(super::pack_to_serve(&home, path), Path::new(path));
+        }
+    }
+
+    #[test]
+    fn build_refuses_a_name_or_a_budget_it_cannot_use() {
+        use clap::Parser;
+        let refused = |option: &str, value: &str| {
+            super::Cli::try_parse_from(["og", "build", "--region", "monaco", option, value])
+                .is_err()
+        };
+        assert!(refused("--name", "!!!"));
+        assert!(!refused("--name", "Riviera"));
+        assert!(refused("--memory-budget-mb", "17592186044416"));
+        assert!(!refused("--memory-budget-mb", "1024"));
+    }
+
+    #[test]
+    fn a_pack_that_cannot_be_opened_is_named_with_its_reason() {
+        let dir = TempDir::new("og-unreadable");
+        let home = Home {
+            root: dir.join("home"),
+        };
+        write_pack(&home.packs_dir().join("andorra"));
+        let broken = home.packs_dir().join("riviera");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("CURRENT"), "missing").unwrap();
+        let packs = home.packs();
+        assert_eq!(packs.readable.len(), 1);
+        let [problem] = packs.unreadable.as_slice() else {
+            panic!("one unreadable Pack, got {:?}", packs.unreadable);
+        };
+        assert!(problem.starts_with("riviera: "), "{problem}");
     }
 
     fn write_pack(dir: &Path) {

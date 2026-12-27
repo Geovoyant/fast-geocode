@@ -417,14 +417,15 @@ fn read_rows<P: Send>(
             let [unit, city, district, region, postcode, area] =
                 ["unit", "city", "district", "region", "postcode", "area"].map(column);
             Box::new(reader.into_records().map(move |record| {
-                let record = match record {
+                let record = match record.map_err(csv::Error::into_kind) {
                     Ok(record) => record,
-                    Err(error) => {
-                        return Ok(Unparsed::Row(Box::new(Err(match error.kind() {
-                            csv::ErrorKind::Utf8 { .. } => "invalid_utf8",
-                            _ => "malformed_row",
-                        }))));
+                    Err(csv::ErrorKind::Io(source)) => {
+                        return Err(Error::io_path("failed to read", &describe, source));
                     }
+                    Err(csv::ErrorKind::Utf8 { .. }) => {
+                        return Ok(Unparsed::Row(Box::new(Err("invalid_utf8"))));
+                    }
+                    Err(_) => return Ok(Unparsed::Row(Box::new(Err("malformed_row")))),
                 };
                 let text = |index: Option<usize>| {
                     index
@@ -634,25 +635,58 @@ mod tests {
         path
     }
 
+    fn gzipped(contents: &str) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, contents.as_bytes()).expect("gzip");
+        encoder.finish().expect("gzip")
+    }
+
+    fn address_file(path: PathBuf) -> AddressFile {
+        AddressFile {
+            dataset: "openaddresses:test".into(),
+            path,
+            entry: None,
+            area: None,
+            excluded: Vec::new(),
+            outlines: Vec::new(),
+            meta: None,
+        }
+    }
+
     fn read(path: PathBuf) -> (Vec<AddressRecord>, ImportReport) {
         let mut records = Vec::new();
-        let report = read_file(
-            &AddressFile {
-                dataset: "openaddresses:test".into(),
-                path,
-                entry: None,
-                area: None,
-                excluded: Vec::new(),
-                outlines: Vec::new(),
-                meta: None,
-            },
-            |record| {
-                records.push(record);
-                Ok(None)
-            },
-        )
+        let report = read_file(&address_file(path), |record| {
+            records.push(record);
+            Ok(None)
+        })
         .expect("read");
         (records, report)
+    }
+
+    #[test]
+    fn a_file_cut_off_partway_fails_with_its_path() {
+        let dir = TempDir::new("addresses");
+        let csv = "lon,lat,number,street\n6.13,49.61,1,Rue Test\n";
+        let geojson = concat!(
+            r#"{"type":"Feature","properties":{"number":"1","street":"Rue Test"},"geometry":{"type":"Point","coordinates":[6.13,49.61]}}"#,
+            "\n",
+        );
+        for (name, contents) in [("source.csv.gz", csv), ("source.geojson.gz", geojson)] {
+            let whole = gzipped(contents);
+            let path = temp_file(&dir, name, &whole[..whole.len() - 4]);
+            let error = read_file(&address_file(path.clone()), |_| Ok(None))
+                .expect_err("the file is cut off");
+            let Error::IoPath {
+                action,
+                path: failed,
+                source,
+            } = error
+            else {
+                panic!("expected IoPath, got {error:?}");
+            };
+            assert_eq!((action, failed), ("failed to read", path));
+            assert_eq!(source.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
     }
 
     #[test]
@@ -667,14 +701,7 @@ mod tests {
             "\n",
             "not json\n",
         );
-        let mut gzipped = Vec::new();
-        {
-            let mut encoder =
-                flate2::write::GzEncoder::new(&mut gzipped, flate2::Compression::fast());
-            std::io::Write::write_all(&mut encoder, lines.as_bytes()).expect("gzip");
-            encoder.finish().expect("gzip");
-        }
-        let (records, report) = read(temp_file(&dir, "source.geojson.gz", &gzipped));
+        let (records, report) = read(temp_file(&dir, "source.geojson.gz", &gzipped(lines)));
         assert_eq!(records.len(), 1);
         let address = &records[0].address;
         assert_eq!(address.number, "12");

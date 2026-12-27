@@ -501,6 +501,15 @@ impl Area {
             let [west, south, east, north] = parts[..] else {
                 return Err(illegal());
             };
+            let on_earth = -180.0 <= west
+                && west <= east
+                && east <= 180.0
+                && -90.0 <= south
+                && south <= north
+                && north <= 90.0;
+            if !on_earth {
+                return Err(illegal());
+            }
             return Ok(Self::Bbox([west, south, east, north]));
         }
         Err(Gs7Error::illegal(

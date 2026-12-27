@@ -42,7 +42,7 @@ ISO3 = {
     "NLD": "NL", "NOR": "NO", "NZL": "NZ", "POL": "PL", "SVN": "SI", "USA": "US",
 }
 PHOTON_COUNTRIES = {"france": "FR", "germany": "DE", "italy": "IT", "netherlands": "NL", "poland": "PL", "usa": "US"}
-NUMBER = re.compile(r"^(\d+)\s*([a-z]*)")
+NUMBER = re.compile(r"\W*(\d+)(.*)")
 LEADING_NUMBER = re.compile(r"^\s*(\d+)\s*(bis|ter|quater|[a-z])?\b", re.IGNORECASE)
 NAMED_HOUSE = re.compile(r"^(\d+[a-zA-Z]?)\s+(.+)$")
 UPSTREAM = {
@@ -109,11 +109,13 @@ def same_place(expected, register):
 
 
 def number_key(text):
-    match = NUMBER.match(fold(text).replace(" ", ""))
+    """The leading number, and all that follows it, so that 90-15 is neither
+    90 nor 9015 and 10/2 is not 102."""
+    match = NUMBER.match(str(text or ""))
     if not match:
         return None
-    suffix = {"b": "bis", "t": "ter", "q": "quater"}.get(match.group(2), match.group(2))
-    return match.group(1).lstrip("0") or "0", suffix
+    suffix = fold(match.group(2))
+    return str(int(match.group(1))), {"b": "bis", "t": "ter", "q": "quater"}.get(suffix, suffix)
 
 
 def metres(a, b):
@@ -377,5 +379,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(HERE))
     main()

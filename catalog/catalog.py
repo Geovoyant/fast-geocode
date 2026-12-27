@@ -16,10 +16,11 @@ two runs give byte-identical output.
 
 `moved` lists the Geofabrik links that moved since the pin.
 
-`generate` and `check` need only the standard library. `update overture`
-needs the packages in catalog/requirements.txt. `update geofabrik` needs cargo,
-and fetches the admin areas asset (about 2 GB) into target/admin-areas, or into
-$OG_AREAS_CACHE when set, to list what each extract outline holds.
+`check` needs only the standard library. `generate` and `update` also need
+cargo, to refresh the compressed copies og embeds. `update overture` needs the
+packages in catalog/requirements.txt. `update geofabrik` fetches the admin
+areas asset (about 2 GB) into target/admin-areas, or into $OG_AREAS_CACHE when
+set, to list what each extract outline holds.
 """
 import argparse, datetime, email.utils, hashlib, json, os, re, subprocess, sys, time, tomllib
 import urllib.error, urllib.parse, urllib.request
@@ -197,13 +198,17 @@ def update_geofabrik(lock):
 
 
 def refresh_extract_areas():
-    """Lists what each pinned outline holds in the admin areas asset, and refreshes the outlines og embeds."""
+    """Lists what each pinned outline holds in the admin areas asset."""
     cache = os.environ.get("OG_AREAS_CACHE") or os.path.join(ROOT, "target", "admin-areas")
     outlines = os.path.join(UPSTREAM, "geofabrik-outlines.json")
     log(f"geofabrik: listing what each outline holds, with the admin areas asset in {cache}")
     subprocess.run(["cargo", "run", "--release", "--locked", "--quiet", "--bin", "fast-geocode", "--",
                     "areas", "cover", "--cache", cache, "--outlines", outlines, "--output", EXTRACT_AREAS],
                    cwd=ROOT, check=True)
+
+
+def refresh_compressed_catalogs():
+    """Refreshes the .zst copies og embeds from the JSON files beside them."""
     subprocess.run(["cargo", "test", "--release", "--locked", "--lib", "the_compressed_catalogs_are_current"],
                    cwd=ROOT, check=True, env={**os.environ, "OG_UPDATE_CONTRACT": "1"}, stdout=sys.stderr)
 
@@ -569,7 +574,7 @@ def update_overture(lock):
 class Curation:
     """curation.toml: tables of decisions, each with a `why`."""
 
-    SECTIONS = ("names", "accept_names", "iso", "covers", "kind", "parent")
+    SECTIONS = ("names", "iso", "covers", "kind", "parent")
 
     def __init__(self, path):
         with open(path, "rb") as f:
@@ -583,11 +588,10 @@ class Curation:
         for section in self.SECTIONS:
             for group, table in data.get(section, {}).items():
                 self._need_why(f"{section}.{group}", table)
-                entries = table.get("ids", []) if section == "accept_names" else table.get("set", {})
-                for rid in entries:
+                for rid, decision in table.get("set", {}).items():
                     if rid in self.tables[section]:
                         self.problems.append(f"curation: {rid} is decided twice in [{section}]")
-                    self.tables[section][rid] = True if section == "accept_names" else entries[rid]
+                    self.tables[section][rid] = decision
 
     def _ids(self, data, key):
         table = data.get(key, {})
@@ -680,8 +684,7 @@ def build(geofabrik, openaddresses, overture, curation, lock, extract_areas=None
     for rid in sorted(curation.ids() - known):
         unresolved.append(f"{rid}: in curation.toml but not upstream any more")
 
-    names, accept = curation.tables["names"], curation.tables["accept_names"]
-    iso_set, covers = curation.tables["iso"], curation.tables["covers"]
+    names, iso_set, covers = curation.tables["names"], curation.tables["iso"], curation.tables["covers"]
     kinds, parents = curation.tables["kind"], curation.tables["parent"]
 
     paths = {region_folder(r["pbf"]): ids[rid] for rid, r in upstream.items()}
@@ -748,8 +751,8 @@ def build(geofabrik, openaddresses, overture, curation, lock, extract_areas=None
         else:
             aliases = []
             odd = (not name.isascii()) or any(ch in name for ch in "<>/")
-            if odd and ours not in accept:
-                unresolved.append(f"{ours}: name {name!r} needs an English name or an accept decision")
+            if odd:
+                unresolved.append(f"{ours}: name {name!r} needs an English name in [names]")
         reg["name"], reg["aliases"] = name, aliases
 
     holders = {}
@@ -770,22 +773,16 @@ def build(geofabrik, openaddresses, overture, curation, lock, extract_areas=None
             latest[key] = d
     datasets = list(latest.values())
     codes_of = [oa_code(d["source"]) for d in datasets]
-    memo = {}
 
     def oa_sets(ours):
-        if ours in memo:
-            return memo[ours]
         if ours == "planet":
-            result = (set(range(len(datasets))), set())
-        else:
-            reg = regions[ours]
-            takes, left_out = reg["takes"], reg["excludes"]
-            kept = {i for i, c in enumerate(codes_of) if not within(c, left_out)}
-            inn = {i for i in kept if within(codes_of[i], takes)}
-            part = {i for i in kept if above(codes_of[i], takes)} - inn
-            result = (inn, part)
-        memo[ours] = result
-        return result
+            return set(range(len(datasets))), set()
+        reg = regions[ours]
+        takes, left_out = reg["takes"], reg["excludes"]
+        kept = {i for i, c in enumerate(codes_of) if not within(c, left_out)}
+        inn = {i for i in kept if within(codes_of[i], takes)}
+        part = {i for i in kept if above(codes_of[i], takes)} - inn
+        return inn, part
 
     def oa_block(ours):
         inn, part = oa_sets(ours)
@@ -1052,14 +1049,6 @@ def categories_text(places_json):
     group_order = sorted(groups)
     group_index = {g: i for i, g in enumerate(group_order)}
 
-    by_lang = {"names": {}, "terms": {}}
-    for pid in order:
-        for lang, ws in rows.get(pid, {}).get("words", {}).items():
-            for kind, w in [("names", ws[0])] + [("terms", t) for t in ws[1:]]:
-                if w:
-                    targets = by_lang[kind].setdefault(lang, {}).setdefault(fold(w), [])
-                    if index[pid] not in targets:
-                        targets.append(index[pid])
     no_english = [pid for pid in order if not rows.get(pid, {}).get("words", {}).get("en")]
 
     preset_lines = [line([pid, category_tag(pid, presets[pid]["tags"]),
@@ -1076,7 +1065,11 @@ def categories_text(places_json):
         return [[w, n] if n is not None else w for w, n in sorted(least.items())]
 
     group_lines = [line([g, merged_group(groups[g])]) for g in group_order]
-    names = by_lang["names"]
+    names = {}
+    for pid in order:
+        for lang, ws in rows.get(pid, {}).get("words", {}).items():
+            if ws[0]:
+                names.setdefault(lang, {}).setdefault(fold(ws[0]), []).append(index[pid])
     def regional(lang):
         return "-" in lang and lang.split("-", 1)[0] in names
     def merged_names(keep):
@@ -1119,7 +1112,7 @@ def categories_text(places_json):
         return sum(1 for pid in order if (rows.get(pid, {}).get("words", {}).get(lang) or [None])[0])
 
     grouped = sum(1 for pid in order if member[pid])
-    languages = len(set(by_lang["names"]) | set(by_lang["terms"]))
+    languages = len({lang for pid in order for lang, ws in rows.get(pid, {}).get("words", {}).items() if any(ws)})
     report = [f"categories: {len(order)} searchable presets, {len(groups)} groups, {languages} languages",
               f"  words in en {with_words('en')}, nl {with_words('nl')}, de {with_words('de')}, fr {with_words('fr')}",
               f"  a name in en {with_name('en')}, nl {with_name('nl')}, de {with_name('de')}, fr {with_name('fr')}",
@@ -1127,27 +1120,32 @@ def categories_text(places_json):
     return text, no_english, report
 
 
-def cmd_generate(_):
-    text, unresolved = generate_text()
-    if unresolved:
-        print_unresolved(unresolved)
-        return 1
-    write(REGIONS, text)
-    log(f"wrote {os.path.relpath(REGIONS, ROOT)}: {len(text.encode('utf-8'))} bytes")
-    licences = licences_text()
-    write(LICENCES, licences)
-    log(f"wrote {os.path.relpath(LICENCES, ROOT)}: {len(licences.encode('utf-8'))} bytes")
+def write_generated(regions):
+    """Write every generated file from the pinned snapshots; the exit code."""
     places = places_text()
-    write(PLACES, places)
-    log(f"wrote {os.path.relpath(PLACES, ROOT)}: {len(places.encode('utf-8'))} bytes")
+    for path, text in ((REGIONS, regions), (LICENCES, licences_text()), (PLACES, places)):
+        write_logged(path, text)
     categories, no_english, report = categories_text(places)
     log("\n".join(report))
     if no_english:
         log(f"{len(no_english)} searchable presets have no English word: {', '.join(no_english)}")
         return 1
-    write(CATEGORIES, categories)
-    log(f"wrote {os.path.relpath(CATEGORIES, ROOT)}: {len(categories.encode('utf-8'))} bytes")
+    write_logged(CATEGORIES, categories)
+    refresh_compressed_catalogs()
     return 0
+
+
+def write_logged(path, text):
+    write(path, text)
+    log(f"wrote {os.path.relpath(path, ROOT)}: {len(text.encode('utf-8'))} bytes")
+
+
+def cmd_generate(_):
+    text, unresolved = generate_text()
+    if unresolved:
+        print_unresolved(unresolved)
+        return 1
+    return write_generated(text)
 
 
 def cmd_check(_):
@@ -1210,7 +1208,6 @@ def review(before, after):
 
 def cmd_update(args):
     lock = load_lock()
-    started = time.time()
     steps = {"geofabrik": update_geofabrik, "openaddresses": update_openaddresses,
              "overture": update_overture, "id-tagging-schema": update_id_tagging_schema,
              "id-tagging-schema-words": update_id_tagging_schema_words, "organicmaps": update_organicmaps}
@@ -1230,18 +1227,7 @@ def cmd_update(args):
         print_unresolved(unresolved)
         log("catalog/regions.json left as it was")
         return 1
-    write(REGIONS, text)
-    write(LICENCES, licences_text())
-    places = places_text()
-    write(PLACES, places)
-    categories, no_english, report = categories_text(places)
-    log("\n".join(report))
-    if no_english:
-        log(f"{len(no_english)} searchable presets have no English word: {', '.join(no_english)}")
-        return 1
-    write(CATEGORIES, categories)
-    log(f"wrote catalog/regions.json: {len(text.encode('utf-8'))} bytes in {time.time() - started:.0f}s")
-    return 0
+    return write_generated(text)
 
 
 def moved_links(pinned, live):

@@ -154,7 +154,12 @@ pub(crate) fn sweep(state: &AppState) {
             let expired = crate::compat::read_record::<StoredFile>(&record).is_none_or(|file| {
                 (file.created_ns / 1_000_000_000).saturating_add(retention) <= now
             });
-            if expired {
+            let being_written = path.extension().is_some_and(|extension| extension == "tmp")
+                && entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() < retention));
+            if expired && !being_written {
                 let _ = fs::remove_file(&path);
             }
         }

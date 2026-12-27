@@ -2149,7 +2149,7 @@
     },
     "/healthz": {
       "get": {
-        "description": "Returns `200` while the server is running, even before the Pack is loaded.\nUse `/readyz` to check that it can geocode. The body is empty.",
+        "description": "Returns `200` while the server is running. The server answers nothing until\nthe Pack is loaded. The body is empty.",
         "operationId": "healthz",
         "responses": {
           "200": {
@@ -3481,7 +3481,7 @@
     },
     "/readyz": {
       "get": {
-        "description": "Returns `200` once the Pack is loaded, and `503` before that. The body is\nempty.",
+        "description": "Returns `200` once the Pack is loaded. Before that a probe waits or cannot\nconnect. The body is empty.",
         "operationId": "readyz",
         "responses": {
           "200": {

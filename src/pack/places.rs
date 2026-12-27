@@ -1,7 +1,8 @@
 use std::{
+    cmp::Reverse,
     collections::BTreeMap,
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -516,7 +517,7 @@ fn written_towns(pack: &pack::Reader) -> Result<Written> {
 
 fn named_entries(written: Written) -> Vec<(String, Entry, Vec<u32>)> {
     let Written { names, totals } = written;
-    let mut kept = BTreeMap::<String, (Vec<u32>, (u32, [i32; 2]))>::new();
+    let mut kept = BTreeMap::<String, (Vec<u32>, (u32, Reverse<u32>, [i32; 2]))>::new();
     for ((key, tuple), (count, point)) in names {
         let total = totals.get(&tuple).copied().unwrap_or(count);
         if f64::from(count) < f64::from(total) * NAMED_SHARE {
@@ -524,12 +525,10 @@ fn named_entries(written: Written) -> Vec<(String, Entry, Vec<u32>)> {
         }
         let (extent, best) = kept.entry(key).or_default();
         extent.push(tuple);
-        if count > best.0 {
-            *best = (count, point);
-        }
+        *best = (*best).max((count, Reverse(tuple), point));
     }
     kept.into_iter()
-        .map(|(key, (extent, (_, point)))| {
+        .map(|(key, (extent, (_, _, point)))| {
             let entry = Entry {
                 row: None,
                 point,
@@ -616,6 +615,7 @@ pub fn sidecar_path(pack: &Path) -> PathBuf {
 #[derive(Clone)]
 pub struct Reader {
     bytes: Arc<Mmap>,
+    built_for: u64,
     entries: usize,
     arena: usize,
     lists: usize,
@@ -633,14 +633,36 @@ impl std::fmt::Debug for Reader {
 
 impl Reader {
     pub fn open(path: &Path, fingerprint: u64) -> Result<Self> {
+        let table = Self::read(path)?;
+        if table.built_for != fingerprint {
+            return Err(corrupt(&format!(
+                "was built for Pack {:016x}, not this Pack {fingerprint:016x}",
+                table.built_for
+            )));
+        }
+        Ok(table)
+    }
+
+    pub(crate) fn open_if_current(path: &Path, fingerprint: u64) -> Result<Option<Self>> {
+        match Self::read(path) {
+            Ok(table) => Ok((table.built_for == fingerprint).then_some(table)),
+            Err(Error::IoPath { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(Error::UnsupportedFormat { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read(path: &Path) -> Result<Self> {
         let file = File::open(path).at("failed to open the place table", path)?;
         // SAFETY: the place table is written whole to a temporary name and
         // renamed into place, and nothing writes it while it is mapped.
         let bytes = unsafe { Mmap::map(&file) }.at("failed to map the place table", path)?;
-        Self::of(Arc::new(bytes), fingerprint)
+        Self::of(Arc::new(bytes))
     }
 
-    fn of(bytes: Arc<Mmap>, fingerprint: u64) -> Result<Self> {
+    fn of(bytes: Arc<Mmap>) -> Result<Self> {
         let header = bytes
             .get(..HEADER_BYTES)
             .ok_or_else(|| corrupt("is shorter than its header"))?;
@@ -657,11 +679,6 @@ impl Reader {
             });
         }
         let built_for = u64_at(16);
-        if built_for != fingerprint {
-            return Err(corrupt(&format!(
-                "was built for Pack {built_for:016x}, not this Pack {fingerprint:016x}"
-            )));
-        }
         let sizes = [u64_at(24), u64_at(32), u64_at(40), u64_at(48)];
         let [entries, arena, lists, fst] =
             sizes.map(|size| usize::try_from(size).unwrap_or(usize::MAX));
@@ -678,6 +695,7 @@ impl Reader {
         let names = Map::new(bytes[bytes.len() - fst..].to_vec())?;
         let reader = Self {
             bytes,
+            built_for,
             entries,
             arena,
             lists,
@@ -827,7 +845,7 @@ impl Reader {
                         f64::from(entry.point[1]) / 1e7,
                     ) as u64
                 });
-                heap.push((std::cmp::Reverse(entry.importance), away, id));
+                heap.push((Reverse(entry.importance), away, id));
                 if heap.len() > limit {
                     heap.pop();
                 }
@@ -1310,11 +1328,24 @@ mod tests {
             assert_eq!(nesting(), PlaceNesting::Unchecked);
             assert!(!path.exists(), "no table is written beside the Pack");
 
-            build(&pack)
-                .expect("build")
-                .write(&path, pack.container().fingerprint())
-                .expect("write");
+            let fingerprint = pack.container().fingerprint();
+            let write = |fingerprint| {
+                build(&pack)
+                    .expect("build")
+                    .write(&path, fingerprint)
+                    .expect("write");
+            };
+            write(fingerprint ^ 1);
+            assert_eq!(nesting(), PlaceNesting::Unchecked, "another Pack's table");
+            write(fingerprint);
             assert_eq!(nesting(), PlaceNesting::Nested);
+
+            fs::write(&path, [0; HEADER_BYTES]).expect("damage");
+            let error = LatticeTagger::open(&dir).err().expect("refused");
+            assert_eq!(
+                error.to_string(),
+                corrupt("does not start with its magic bytes").to_string()
+            );
         }
 
         #[test]

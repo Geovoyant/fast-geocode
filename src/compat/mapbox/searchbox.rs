@@ -195,14 +195,12 @@ struct Properties {
 impl Collection {
     fn of<'a>(
         features: impl Iterator<Item = Found<'a>>,
-        types: Option<&Types>,
         credits: &[crate::api::Attribution],
         pack: &Reader,
     ) -> Self {
         Self {
             kind: "FeatureCollection",
             features: features
-                .filter(|found| admitted(types, found.common))
                 .map(|found| {
                     let (described, placed, poi) = described(found, pack);
                     Feature {
@@ -220,23 +218,17 @@ impl Collection {
         }
     }
 
-    pub(super) fn forward(
-        collection: &ForwardCollection,
-        types: Option<&Types>,
-        pack: &Reader,
-    ) -> Self {
+    pub(super) fn forward(collection: &ForwardCollection, pack: &Reader) -> Self {
         Self::of(
             collection.features.iter().map(Found::forward),
-            types,
             &collection.geocoding.attribution,
             pack,
         )
     }
 
-    fn reverse(collection: &ReverseCollection, types: Option<&Types>, pack: &Reader) -> Self {
+    fn reverse(collection: &ReverseCollection, pack: &Reader) -> Self {
         Self::of(
             collection.features.iter().map(Found::reverse),
-            types,
             &collection.geocoding.attribution,
             pack,
         )
@@ -258,6 +250,7 @@ pub(super) fn language(params: &Params) -> &str {
 const MAX_LIMIT: usize = 10;
 
 struct Asked {
+    types: Option<Types>,
     limit: Option<usize>,
     categories: Option<Vec<&'static str>>,
     excluded: Vec<&'static str>,
@@ -278,6 +271,7 @@ const UNHONOURED: [&str; 10] = [
 
 impl Asked {
     fn of(params: &Params) -> Result<Self, VendorError> {
+        let types = params.types(Api::SearchBox)?;
         if let Some(name) = UNHONOURED
             .into_iter()
             .find(|name| params.get(name).is_some())
@@ -310,6 +304,7 @@ impl Asked {
                 .transpose()
         };
         Ok(Self {
+            types,
             limit,
             categories: categories("poi_category")?,
             excluded: categories("poi_category_exclusions")?.unwrap_or_default(),
@@ -318,11 +313,14 @@ impl Asked {
 
     fn keep(&self, collection: &mut ForwardCollection) {
         collection.features.retain(|feature| {
-            let category = feature.properties.common.category.as_deref();
+            let common = &feature.properties.common;
+            let category = common.category.as_deref();
             let held = |kinds: &[&str]| {
                 category.is_some_and(|category| categories::holds(kinds, category))
             };
-            self.categories.as_deref().is_none_or(held) && !held(&self.excluded)
+            admitted(self.types.as_ref(), common)
+                && self.categories.as_deref().is_none_or(held)
+                && !held(&self.excluded)
         });
         if let Some(limit) = self.limit {
             collection.features.truncate(limit);
@@ -330,7 +328,10 @@ impl Asked {
     }
 
     fn fetch(&self) -> Option<String> {
-        if self.categories.is_some() || !self.excluded.is_empty() {
+        if self.categories.is_some()
+            || !self.excluded.is_empty()
+            || self.types.as_ref().is_some_and(Types::filters_answers)
+        {
             Some(MAX_LIMIT.to_string())
         } else {
             self.limit.map(|limit| limit.to_string())
@@ -354,7 +355,6 @@ pub(super) async fn suggest(
 ) -> Result<Json<Suggestions>, VendorError> {
     let params = Params::from_query(Api::SearchBox, query)?;
     let q = required_q(&params)?;
-    let types = params.types(Api::SearchBox)?;
     let asked = Asked::of(&params)?;
     let args = Args::new()
         .set("q", q)
@@ -363,14 +363,14 @@ pub(super) async fn suggest(
         .maybe("focus", params.focus(Api::SearchBox)?)
         .maybe("bbox", params.bbox(Api::SearchBox)?)
         .set("lang", language(&params));
-    let mut collection = super::autocomplete_with_interpolation(&state, args, types.as_ref())
+    let caller = native::Caller::Request(&state);
+    let mut collection = super::autocomplete_with_interpolation(caller, args, asked.types.as_ref())
         .await
         .map_err(failed)?;
     asked.keep(&mut collection);
     let suggestions = collection
         .features
         .iter()
-        .filter(|feature| admitted(types.as_ref(), &feature.properties.common))
         .map(|feature| {
             let (mut described, placed, poi) = described(Found::forward(feature), state.pack());
             described.place_formatted.get_or_insert_default();
@@ -396,14 +396,15 @@ pub(super) async fn retrieve(
     let params = Params::from_query(Api::SearchBox, query)?;
     let named = decode_id(&id).ok_or_else(not_found)?;
     let lang = language(&params);
-    let collection = native::lookup(&state, &named, Some(lang))
+    let collection = native::Caller::Request(&state)
+        .lookup(&named, Some(lang))
         .await
         .map_err(failed)?
         .ok_or_else(not_found)?;
     if collection.features.is_empty() {
         return Err(not_found());
     }
-    Ok(Json(Collection::forward(&collection, None, state.pack())))
+    Ok(Json(Collection::forward(&collection, state.pack())))
 }
 
 pub(super) async fn forward(
@@ -412,9 +413,8 @@ pub(super) async fn forward(
 ) -> Result<Json<Collection>, VendorError> {
     let params = Params::from_query(Api::SearchBox, query)?;
     let q = required_q(&params)?;
-    let types = params.types(Api::SearchBox)?;
     let asked = Asked::of(&params)?;
-    let layer = types.as_ref().and_then(Types::og_layer);
+    let types = asked.types.as_ref();
     let args = Args::new()
         .set("q", q)
         .maybe("limit", asked.fetch())
@@ -425,22 +425,19 @@ pub(super) async fn forward(
     let autocomplete = params
         .get("auto_complete")
         .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let caller = native::Caller::Request(&state);
     let mut collection = if autocomplete {
-        super::autocomplete_with_interpolation(&state, args, types.as_ref()).await
+        super::autocomplete_with_interpolation(caller, args, types).await
     } else {
-        match layer {
-            Some("poi") => native::places(&state, args).await,
-            Some(_) => super::geocode_with_interpolation(&state, args, types.as_ref()).await,
+        match types.and_then(Types::og_layer) {
+            Some("poi") => caller.places(args).await,
+            Some(_) => super::geocode_with_interpolation(caller, args, types).await,
             None => native::search(&state, args).await,
         }
     }
     .map_err(failed)?;
     asked.keep(&mut collection);
-    Ok(Json(Collection::forward(
-        &collection,
-        types.as_ref(),
-        state.pack(),
-    )))
+    Ok(Json(Collection::forward(&collection, state.pack())))
 }
 
 pub(super) async fn reverse(
@@ -456,12 +453,11 @@ pub(super) async fn reverse(
     let args = super::reverse_args(lon, lat, layer, limit).set("lang", language(&params));
     let mut collection = native::reverse(&state, args).await.map_err(failed)?;
     super::keep_countries(&mut collection, &countries);
+    collection
+        .features
+        .retain(|feature| admitted(types.as_ref(), &feature.properties.common));
     if let Some(limit) = limit {
         collection.features.truncate(limit);
     }
-    Ok(Json(Collection::reverse(
-        &collection,
-        types.as_ref(),
-        state.pack(),
-    )))
+    Ok(Json(Collection::reverse(&collection, state.pack())))
 }

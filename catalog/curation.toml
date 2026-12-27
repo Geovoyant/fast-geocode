@@ -16,7 +16,6 @@
 #   covers         Country codes of an extract that covers several countries whole.
 #                  Used to match OpenAddresses; no single code is shown.
 #   names          English display name first, then aliases for search.
-#   accept_names   Upstream names flagged by the generator that are fine as they are.
 #   places         Which iD tagging schema presets make a named object a place:
 #                  catalog/places.json is generated from them.
 #   licences       OpenAddresses licence texts read by hand where the build's rules
@@ -63,22 +62,10 @@ us-pacific = "group"
 us-south = "group"
 us-west = "group"
 
-[kind.multi-country]
-why = "Extracts that hold several countries but are the only extract for at least one of them, so they must stay browsable as countries. Their countries are in covers.multi-country."
-
-[kind.multi-country.set]
-gcc-states = "country"
-guernsey-jersey = "country"
-haiti-and-domrep = "country"
-israel-and-palestine = "country"
-malaysia-singapore-brunei = "country"
-senegal-and-gambia = "country"
-american-oceania = "country"
-
 # --- ISO codes ---------------------------------------------------------
 
 [covers.multi-country]
-why = "Countries each extract covers in full, checked against Geofabrik's polygons with a point in each capital. Upstream lists five GCC codes but the polygon also covers Saudi Arabia (Riyadh), so SA is added. American Oceania covers American Samoa, Guam and the Northern Mariana Islands; it covers only some US Minor Outlying Islands, so UM is left out."
+why = "Countries each extract covers in full, checked against Geofabrik's polygons with a point in each capital. Upstream lists five GCC codes but the polygon also covers Saudi Arabia (Riyadh), so SA is added. American Oceania covers American Samoa, Guam and the Northern Mariana Islands; it covers only some US Minor Outlying Islands, so UM is left out. Each is the only extract for at least one of its countries, so none is a group."
 
 [covers.multi-country.set]
 american-oceania = ["AS", "GU", "MP"]
@@ -268,62 +255,12 @@ why = "Subregions that are exactly one ISO 3166-2 subdivision, with no code upst
 
 # --- Names -------------------------------------------------------------
 
-[names.ids-as-names]
-why = "Geofabrik gives most US states their id as the name (us/alabama)."
+[names.us-areas]
+why = "People also search for these two by a shorter or longer name than Geofabrik's."
 
-[names.ids-as-names.set]
-"us/alabama" = ["Alabama"]
-"us/alaska" = ["Alaska"]
-"us/arizona" = ["Arizona"]
-"us/arkansas" = ["Arkansas"]
-"us/california" = ["California"]
-"us/colorado" = ["Colorado"]
-"us/connecticut" = ["Connecticut"]
-"us/delaware" = ["Delaware"]
+[names.us-areas.set]
 "us/district-of-columbia" = ["District of Columbia", "Washington, D.C."]
-"us/florida" = ["Florida"]
-"us/hawaii" = ["Hawaii"]
-"us/idaho" = ["Idaho"]
-"us/illinois" = ["Illinois"]
-"us/indiana" = ["Indiana"]
-"us/iowa" = ["Iowa"]
-"us/kansas" = ["Kansas"]
-"us/kentucky" = ["Kentucky"]
-"us/louisiana" = ["Louisiana"]
-"us/maine" = ["Maine"]
-"us/maryland" = ["Maryland"]
-"us/massachusetts" = ["Massachusetts"]
-"us/michigan" = ["Michigan"]
-"us/minnesota" = ["Minnesota"]
-"us/mississippi" = ["Mississippi"]
-"us/missouri" = ["Missouri"]
-"us/montana" = ["Montana"]
-"us/nebraska" = ["Nebraska"]
-"us/nevada" = ["Nevada"]
-"us/new-hampshire" = ["New Hampshire"]
-"us/new-jersey" = ["New Jersey"]
-"us/new-mexico" = ["New Mexico"]
-"us/new-york" = ["New York"]
-"us/north-carolina" = ["North Carolina"]
-"us/north-dakota" = ["North Dakota"]
-"us/ohio" = ["Ohio"]
-"us/oklahoma" = ["Oklahoma"]
-"us/oregon" = ["Oregon"]
-"us/pennsylvania" = ["Pennsylvania"]
-"us/puerto-rico" = ["Puerto Rico"]
-"us/rhode-island" = ["Rhode Island"]
-"us/south-carolina" = ["South Carolina"]
-"us/south-dakota" = ["South Dakota"]
-"us/tennessee" = ["Tennessee"]
-"us/texas" = ["Texas"]
 "us/us-virgin-islands" = ["United States Virgin Islands", "US Virgin Islands"]
-"us/utah" = ["Utah"]
-"us/vermont" = ["Vermont"]
-"us/virginia" = ["Virginia"]
-"us/washington" = ["Washington"]
-"us/west-virginia" = ["West Virginia"]
-"us/wisconsin" = ["Wisconsin"]
-"us/wyoming" = ["Wyoming"]
 
 [names.markup]
 why = "Upstream names with HTML markup and the English name in brackets (Poland, Norway). Show the English name; keep the local one for search."

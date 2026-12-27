@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use super::{Area, Context, attribution, place_line};
 use crate::geo::Entrance;
 use crate::geo::point_geometry;
-use crate::http::test_records::{address, place, poi};
+use crate::http::test_records::{address, house, place, poi};
 use crate::{
     api::Attribution,
     compat::encode_parts,
@@ -35,6 +35,7 @@ static PACK: LazyLock<TempDir> = LazyLock::new(|| {
     let mut writer = PackFixture::create(&pack).expect("writer");
     write_toronto(&mut writer);
     write_block_address(&mut writer);
+    write_outskirts(&mut writer);
     writer.finish().expect("finish");
     dir
 });
@@ -232,6 +233,25 @@ fn write_toronto(writer: &mut PackFixture) {
             context,
         )
         .expect("interpolation");
+}
+
+fn write_outskirts(writer: &mut PackFixture) {
+    writer
+        .add(
+            &poi(40, "Ontario", "amenity:restaurant", [-78.8, 43.0]).into(),
+            None,
+        )
+        .expect("poi");
+    writer
+        .add(
+            &AddressRecord {
+                street_postcodes: vec!["M9Z 9Z9".to_string()],
+                ..house(41, [-78.8, 43.1], address("7", "Harbour Lane"))
+            }
+            .into(),
+            None,
+        )
+        .expect("address");
 }
 
 fn router_with(pack: &Pack, limits: Limits) -> Router {
@@ -749,6 +769,15 @@ async fn geocoding_structured_input_is_og_structured_geocode() {
         );
     }
 
+    let named_country = ok(
+        &router,
+        "/compat/mapbox/search/geocode/v6/forward?address_line1=10%20King%20Street&country=Canada",
+    )
+    .await;
+    let house = &named_country["features"][0];
+    assert_eq!(house["id"], address_vendor_id("osm:node:10"));
+    assert_eq!(house["properties"]["match_code"]["country"], "matched");
+
     let (_, guessed_locality) = get(
         &router,
         "/compat/mapbox/search/geocode/v6/forward?address_line1=10%20King%20Street&locality=Unknown",
@@ -857,6 +886,35 @@ async fn geocoding_batch_and_forward_share_constraints_and_completion() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(single["features"][0]["properties"]["name"], "Toronto");
     assert_eq!(batch["batch"][1], single);
+
+    let ranged = ok(
+        &router,
+        &format!("{base}/forward?q=50%20Queen%20Street,%20Toronto&types=address&limit=1"),
+    )
+    .await;
+    assert_eq!(
+        ranged["features"][0]["properties"]["name"],
+        "50 Queen Street"
+    );
+    let street_postcode = ok(&router, &format!("{base}/forward?q=7%20Harbour%20Lane")).await;
+    assert_eq!(
+        street_postcode["features"][0]["properties"]["context"]["postcode"]["name"],
+        "M9Z 9Z9"
+    );
+    let (status, batch) = send(
+        &router,
+        "POST",
+        &format!("{base}/batch"),
+        Some(
+            r#"[
+                {"q": "50 Queen Street, Toronto", "types": ["address"], "limit": 1},
+                {"q": "7 Harbour Lane"}
+            ]"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(batch, json!({"batch": [ranged, street_postcode]}));
 }
 
 #[tokio::test]
@@ -1126,6 +1184,10 @@ async fn search_box_forward_picks_the_og_search_of_the_same_meaning() {
             "q=Queen%20Caf&auto_complete=true&types=poi",
             vec![encode_parts("osm:node:11", Some(Layer::Poi), "")],
         ),
+        (
+            "q=Ontario&types=poi,address&limit=1",
+            vec![encode_parts("osm:node:40", Some(Layer::Poi), "")],
+        ),
     ] {
         let (status, body) = get(&router, &format!("{base}?{query}")).await;
         assert_eq!(status, StatusCode::OK, "{query}");
@@ -1270,6 +1332,7 @@ async fn search_box_reverse_keys_context_by_id() {
     };
     assert!(count("").await > 1);
     assert_eq!(count("&limit=1").await, 1);
+    assert_eq!(count("&types=region&limit=1").await, 1);
     assert_eq!(count("&limit=2").await, 2);
 }
 
@@ -1321,6 +1384,12 @@ async fn search_box_category_answers_the_places_of_one_kind() {
         assert_eq!(status, StatusCode::OK, "{uri}");
         assert_eq!(names(&body), [json!("Queen Cafe")], "{uri}");
     }
+
+    let around = format!("{base}/food?proximity=-79,43&radius=0.5&limit=1");
+    let nearest = ok(&router, &around).await;
+    assert_eq!(names(&nearest), [json!("Queen Cafe")]);
+    let without_cafes = ok(&router, &format!("{around}&poi_category_exclusions=cafe")).await;
+    assert_eq!(names(&without_cafes), [json!("Ontario")]);
 
     for uri in [
         format!("{base}/gas_station?proximity=-79,43"),

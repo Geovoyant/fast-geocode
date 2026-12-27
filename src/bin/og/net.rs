@@ -15,13 +15,13 @@ use anyhow::{Context, Result, bail};
 use fast_geocode::error::BuildCancelled;
 use md5::{Digest, Md5};
 use serde::Deserialize;
-use ureq::{Agent, ResponseExt, http::Response};
+use ureq::{Agent, Body, ResponseExt, http::Response};
 
 use crate::format;
 
 const CHUNK_BYTES: usize = 1 << 20;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const INDEX_BODY_TIMEOUT: Duration = if cfg!(test) {
+const DOCUMENT_BODY_TIMEOUT: Duration = if cfg!(test) {
     Duration::from_millis(500)
 } else {
     Duration::from_secs(60)
@@ -99,10 +99,17 @@ fn header<B>(response: &Response<B>, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(crate) fn state_timestamp(url: &str) -> Result<i64> {
-    let text = agent()
+fn get_document(url: &str) -> Result<Response<Body>, ureq::Error> {
+    agent()
         .get(url)
+        .config()
+        .timeout_recv_body(Some(DOCUMENT_BODY_TIMEOUT))
+        .build()
         .call()
+}
+
+pub(crate) fn state_timestamp(url: &str) -> Result<i64> {
+    let text = get_document(url)
         .with_context(|| format!("failed to reach {url}"))?
         .body_mut()
         .read_to_string()
@@ -136,18 +143,11 @@ struct Urls {
 
 impl Index {
     pub(crate) fn fetch(url: &str) -> Result<Self> {
-        retrying(|| {
-            agent()
-                .get(url)
-                .config()
-                .timeout_recv_body(Some(INDEX_BODY_TIMEOUT))
-                .build()
-                .call()
-        })
-        .with_context(|| format!("failed to reach {url}"))?
-        .body_mut()
-        .read_json()
-        .with_context(|| format!("failed to read {url}"))
+        retrying(|| get_document(url))
+            .with_context(|| format!("failed to reach {url}"))?
+            .body_mut()
+            .read_json()
+            .with_context(|| format!("failed to read {url}"))
     }
 
     pub(crate) fn link(&self, id: &str) -> Result<&str> {
@@ -164,18 +164,11 @@ pub(crate) fn cache_cutline(pbf: &str, path: &Path) -> Result<()> {
         .strip_suffix("-latest.osm.pbf")
         .with_context(|| format!("{pbf} has no Geofabrik cutline URL"))?;
     let url = format!("{base}.geojson");
-    let bytes = retrying(|| {
-        agent()
-            .get(&url)
-            .config()
-            .timeout_recv_body(Some(INDEX_BODY_TIMEOUT))
-            .build()
-            .call()
-    })?
-    .body_mut()
-    .with_config()
-    .limit(16 * 1024 * 1024)
-    .read_to_vec()?;
+    let bytes = retrying(|| get_document(&url))?
+        .body_mut()
+        .with_config()
+        .limit(16 * 1024 * 1024)
+        .read_to_vec()?;
     let _: serde_json::Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("{url} returned invalid GeoJSON"))?;
     let folder = path.parent().context("cutline path has no parent")?;
@@ -199,7 +192,7 @@ pub(crate) fn published(url: &str) -> Result<Published> {
         retrying(|| agent().head(url).call()).with_context(|| format!("failed to reach {url}"))?;
     let url = response.get_uri().to_string();
     let md5_url = format!("{url}.md5");
-    let text = retrying(|| agent().get(&md5_url).call())
+    let text = retrying(|| get_document(&md5_url))
         .with_context(|| format!("failed to reach {md5_url}"))?
         .body_mut()
         .read_to_string()
@@ -909,6 +902,25 @@ mod tests {
 
         assert!(started.elapsed() < Duration::from_secs(5), "{error:#}");
         assert!(format!("{error:#}").contains("timeout"), "{error:#}");
+    }
+
+    #[test]
+    fn a_sum_or_a_state_file_that_stalls_after_its_headers_is_given_up_on() {
+        let sums = geofabrik(b"monaco 261109");
+        sums.route(
+            "/europe/monaco-261109.osm.pbf.md5",
+            Answer::Stall(b"9eb4".to_vec()),
+        );
+        let states = Server::start();
+        states.route("/state.txt", Answer::Stall(b"timestamp=".to_vec()));
+        let started = Instant::now();
+
+        let sum = published(&sums.url("/europe/monaco-latest.osm.pbf")).unwrap_err();
+        let state = state_timestamp(&states.url("/state.txt")).unwrap_err();
+
+        assert!(started.elapsed() < Duration::from_secs(5), "{sum:#}");
+        assert!(format!("{sum:#}").contains("timeout"), "{sum:#}");
+        assert!(format!("{state:#}").contains("timeout"), "{state:#}");
     }
 
     #[test]

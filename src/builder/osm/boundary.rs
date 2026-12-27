@@ -5,8 +5,9 @@ use std::{
 };
 
 use geo::{
-    Area, BoundingRect, Centroid, Contains, Coord, InteriorPoint, Intersects, LineString,
-    MultiPolygon, Polygon, PreparedGeometry, Rect, Relate,
+    Area, BoundingRect, Centroid, Contains, Coord, CoordinatePosition, InteriorPoint, Intersects,
+    LineString, MultiPolygon, Polygon, PreparedGeometry, Rect, Relate,
+    coordinate_position::CoordPos,
 };
 use rayon::prelude::*;
 use rstar::{AABB, RTree, RTreeObject};
@@ -42,6 +43,7 @@ use super::{
     street::is_settlement,
     tags::{OsmTags, alternate_names, item, language_names, prominence},
     timezone::Timezones,
+    towns::whole_turns,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1347,7 +1349,7 @@ impl BoundaryIndex {
         best: &Best<'_>,
     ) -> impl Iterator<Item = (&'a TownDot, f64)> {
         let country = country_of(best);
-        [lon, lon + 360.0, lon - 360.0]
+        whole_turns(lon)
             .into_iter()
             .flat_map(move |turned| {
                 self.dots
@@ -1901,10 +1903,18 @@ fn multipolygon_from_rings(
 
     for ring in inner_rings {
         let interior = ring_line_string(&ring);
-        let Some(first) = interior.points().next() else {
-            continue;
+        let lies_inside = |outer: &Polygon<f64>| {
+            interior
+                .coords()
+                .map(|vertex| outer.coordinate_position(vertex))
+                .find(|position| *position != CoordPos::OnBoundary)
+                == Some(CoordPos::Inside)
         };
-        if let Some((_, interiors)) = outers.iter_mut().find(|(outer, _)| outer.contains(&first)) {
+        let smallest = outers
+            .iter_mut()
+            .filter(|(outer, _)| lies_inside(outer))
+            .min_by(|(left, _), (right, _)| left.unsigned_area().total_cmp(&right.unsigned_area()));
+        if let Some((_, interiors)) = smallest {
             interiors.push(interior);
         }
     }

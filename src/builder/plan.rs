@@ -4,8 +4,9 @@ use rayon::{ThreadPoolBuildError, ThreadPoolBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    builder::osm::{
-        NODE_SET_CHUNK_BYTES, NODE_SET_CHUNK_IDS, NODE_SET_TABLE_BYTES, NODE_SLOT_BYTES,
+    builder::{
+        osm::{NODE_SET_CHUNK_BYTES, NODE_SET_CHUNK_IDS, NODE_SET_TABLE_BYTES, NODE_SLOT_BYTES},
+        resume::Found,
     },
     error::{Error, Result},
     memory::{MAX_DERIVED_BUDGET_BYTES, MIN_BUDGET_BYTES},
@@ -121,6 +122,8 @@ pub struct BuildPlan {
     pub forced: bool,
     #[serde(default)]
     pub held_scratch_bytes: u64,
+    #[serde(default)]
+    pub held_output_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -199,6 +202,18 @@ impl BuildPlan {
         self.memory_budget_bytes + untracked_build_bytes(self.threads)
     }
 
+    fn shares_a_volume(&self) -> bool {
+        resources::same_volume(&self.scratch_dir, &self.output_dir)
+    }
+
+    pub(crate) fn held_on_scratch_volume(&self) -> u64 {
+        if self.shares_a_volume() {
+            self.held_scratch_bytes + self.held_output_bytes
+        } else {
+            self.held_scratch_bytes
+        }
+    }
+
     fn size(&mut self) {
         let items = &self.items;
         let least_budget = if self.memory_budget_derived {
@@ -236,16 +251,16 @@ impl BuildPlan {
 
     fn check(&mut self) -> Result<()> {
         self.warnings.clear();
-        let held = self.held_scratch_bytes;
+        let held_on_scratch_volume = self.held_on_scratch_volume();
+        let held_on_output_volume = if self.shares_a_volume() {
+            held_on_scratch_volume
+        } else {
+            self.held_output_bytes
+        };
         self.scratch_disk_free_bytes =
-            resources::free_disk(&self.scratch_dir).map(|free| free + held);
-        self.output_disk_free_bytes = resources::free_disk(&self.output_dir).map(|free| {
-            if resources::same_volume(&self.scratch_dir, &self.output_dir) {
-                free + held
-            } else {
-                free
-            }
-        });
+            resources::free_disk(&self.scratch_dir).map(|free| free + held_on_scratch_volume);
+        self.output_disk_free_bytes =
+            resources::free_disk(&self.output_dir).map(|free| free + held_on_output_volume);
         let counted = if self.counted {
             "counted"
         } else {
@@ -266,7 +281,7 @@ impl BuildPlan {
             Some(self.memory_free_bytes),
             "close other programs, pass a smaller --memory-budget-mb, or build a smaller extract",
         )];
-        if resources::same_volume(&self.scratch_dir, &self.output_dir) {
+        if self.shares_a_volume() {
             needs.push((
                 format!(
                     "disk for scratch and Pack at {} ({counted})",
@@ -405,7 +420,7 @@ pub fn plan_build(
         budget_override,
         scratch_budget,
         force,
-        0,
+        None,
     )
 }
 
@@ -421,7 +436,7 @@ pub(crate) fn plan_build_holding(
     budget_override: Option<usize>,
     scratch_budget: Option<u64>,
     force: bool,
-    held: u64,
+    held: Option<&Found>,
 ) -> Result<BuildPlan> {
     let resources = Resources::probe();
     let threads = worker_threads(&resources);
@@ -430,7 +445,8 @@ pub(crate) fn plan_build_holding(
         scratch_dir: scratch.to_path_buf(),
         output_dir: output.to_path_buf(),
         forced: force,
-        held_scratch_bytes: held,
+        held_scratch_bytes: held.map_or(0, |found| found.scratch_bytes),
+        held_output_bytes: held.map_or(0, |found| found.bytes.saturating_sub(found.scratch_bytes)),
         ..preflight(
             resources,
             threads,

@@ -17,6 +17,7 @@ use fast_geocode::{
     },
     licences::OSM_DATASET,
     openaddresses::OpenAddresses,
+    resources,
 };
 
 use crate::{
@@ -40,6 +41,7 @@ pub(crate) struct Step {
     pub explain: [&'static str; 2],
     pub unit: Unit,
     pub total: Option<u64>,
+    pub kept: u64,
     pub started: Option<Instant>,
     pub secs: Option<f64>,
 }
@@ -165,6 +167,7 @@ impl Progress {
                 ],
                 unit: Unit::Bytes,
                 total: Some(input.region.osm.bytes),
+                kept: 0,
                 started: None,
                 secs: None,
             });
@@ -178,6 +181,7 @@ impl Progress {
                 ],
                 unit: Unit::Bytes,
                 total: None,
+                kept: 0,
                 started: None,
                 secs: None,
             });
@@ -438,6 +442,7 @@ fn build_step(stage: BuildStage) -> Step {
         explain,
         unit,
         total: None,
+        kept: 0,
         started: None,
         secs: None,
     }
@@ -490,6 +495,7 @@ fn run(
     use fast_geocode::builder::addresses::{
         AddressSource, AddressSources, Coverage, japan_chiban::JapanChiban,
     };
+    resources::yield_to_interactive_programs();
     if request.options.overture {
         fast_geocode::builder::check_overture_duckdb()?;
     }
@@ -504,9 +510,16 @@ fn run(
         let (download_step, check_step) = (offset, offset + 1);
         progress.start(download_step, Some(input.region.osm.bytes));
         let published = net::published(url)?;
+        let mut resumed = false;
         let partial = net::download(&published, &input.extract, cancel, |done, total| {
+            let mut steps = progress.steps.lock().expect("steps lock");
+            let step = &mut steps[download_step];
+            if !resumed {
+                step.kept = done;
+                resumed = true;
+            }
             if let Some(total) = total {
-                progress.steps.lock().expect("steps lock")[download_step].total = Some(total);
+                step.total = Some(total);
             }
             progress.done.store(done, Ordering::Relaxed);
         })?;

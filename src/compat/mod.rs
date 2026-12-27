@@ -26,6 +26,7 @@ use crate::{
     http::{house, problem::Problem, request_id::Logged},
     ids::{self, RecordId},
     record::Layer,
+    util::geo::EARTH_RADIUS_M,
 };
 
 pub(crate) fn utc_date_time(seconds: u64) -> String {
@@ -234,18 +235,20 @@ impl Args {
         args
     }
 
-    fn query<T: serde::de::DeserializeOwned>(
-        &self,
-    ) -> Result<Query<T>, axum::extract::rejection::QueryRejection> {
-        let encoded = serde_urlencoded::to_string(&self.0).unwrap_or_default();
-        let uri = format!("/?{encoded}")
-            .parse()
-            .unwrap_or_else(|_| axum::http::Uri::from_static("/"));
-        Query::try_from_uri(&uri)
+    fn query<T: serde::de::DeserializeOwned>(&self) -> Result<Query<T>, Problem> {
+        let encoded = serde_urlencoded::to_string(&self.0)
+            .map_err(|error| Problem::internal(error.into()))?;
+        serde_urlencoded::from_str(&encoded)
+            .map(Query)
+            .map_err(|_| Problem::unparsable_parameters())
     }
 }
 
 pub(crate) fn name_joined_areas(pack: &crate::pack::Reader, context: &mut crate::api::Context) {
+    let joined = |name: &str| name.contains('/');
+    if !context.areas().any(|area| joined(&area.name)) {
+        return;
+    }
     let Some(languages) = place_languages(pack, context) else {
         return;
     };
@@ -259,7 +262,6 @@ pub(crate) fn name_joined_areas(pack: &crate::pack::Reader, context: &mut crate:
         &mut context.region,
         &mut context.country,
     ];
-    let joined = |name: &str| name.contains('/');
     for area in areas.into_iter().flatten() {
         if !joined(&area.name) {
             continue;
@@ -425,7 +427,10 @@ fn with_street_postcode(address: &mut crate::api::Address, street_postcode: Opti
 }
 
 pub(crate) mod native {
+    use std::sync::{Arc, atomic::AtomicBool};
+
     use super::*;
+    use crate::http::batch;
     pub(super) use crate::http::house::ask_again;
 
     fn local_forward(
@@ -483,36 +488,158 @@ pub(crate) mod native {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum Caller<'a> {
+        Request(&'a AppState),
+        Batch(&'a AppState, &'a Arc<AtomicBool>),
+    }
+
+    impl<'a> Caller<'a> {
+        pub(crate) fn state(self) -> &'a AppState {
+            match self {
+                Self::Request(state) | Self::Batch(state, _) => state,
+            }
+        }
+
+        pub(crate) async fn geocode(self, args: Args) -> Result<ForwardCollection, Problem> {
+            let args_lang = args.get("lang").is_some();
+            one_per_house(
+                args,
+                crate::http::bounds::MAX_SEARCH_LIMIT,
+                |found: &mut ForwardCollection| &mut found.features,
+                |args| async move {
+                    match self {
+                        Self::Request(state) => {
+                            let query = Ok(args.query()?);
+                            Ok(server::geocode(State(state.clone()), query).await?.0)
+                        }
+                        Self::Batch(state, cancel) => {
+                            batch_item(state, server::GEOCODE, &args, cancel)
+                        }
+                    }
+                },
+            )
+            .await
+            .map(|found| local_forward(self.state(), args_lang, found))
+        }
+
+        pub(crate) async fn places(self, args: Args) -> Result<ForwardCollection, Problem> {
+            let args_lang = args.get("lang").is_some();
+            let found = match self {
+                Self::Request(state) => {
+                    let query = Ok(args.query()?);
+                    server::places(State(state.clone()), query).await?.0
+                }
+                Self::Batch(state, cancel) => batch_item(state, server::PLACES, &args, cancel)?,
+            };
+            Ok(local_forward(self.state(), args_lang, found))
+        }
+
+        pub(crate) async fn autocomplete(self, args: Args) -> Result<ForwardCollection, Problem> {
+            let args_lang = args.get("lang").is_some();
+            let found = match self {
+                Self::Request(state) => {
+                    let query = Ok(args.query()?);
+                    server::autocomplete_lookup(state.clone(), query).await?
+                }
+                Self::Batch(state, cancel) => {
+                    batch_item(state, server::AUTOCOMPLETE, &args, cancel)?
+                }
+            };
+            Ok(local_forward(self.state(), args_lang, found))
+        }
+
+        pub(crate) async fn reverse(self, args: Args) -> Result<ReverseCollection, Problem> {
+            let args_lang = args.get("lang").is_some();
+            let mut found = one_per_house(
+                args,
+                crate::http::bounds::MAX_SEARCH_LIMIT,
+                |found: &mut ReverseCollection| &mut found.features,
+                |args| async move {
+                    match self {
+                        Self::Request(state) => {
+                            let query = Ok(args.query()?);
+                            Ok(server::reverse(State(state.clone()), query).await?.0)
+                        }
+                        Self::Batch(state, cancel) => {
+                            batch_item(state, server::REVERSE, &args, cancel)
+                        }
+                    }
+                },
+            )
+            .await?;
+            for feature in &mut found.features {
+                as_vendors_write(self.state(), args_lang, &mut feature.properties.common);
+            }
+            Ok(found)
+        }
+
+        pub(crate) async fn lookup(
+            self,
+            named: &OgRef,
+            lang: Option<&str>,
+        ) -> Result<Option<ForwardCollection>, Problem> {
+            let found = match named {
+                OgRef::Labelled { label, .. } => {
+                    let args = Args::new()
+                        .set("q", label)
+                        .set("limit", LABEL_CANDIDATES.to_string())
+                        .maybe("lang", lang);
+                    self.geocode(args).await
+                }
+                OgRef::Catalogued { id, .. } => {
+                    let args = Args::new().set("ids", id.as_str()).maybe("lang", lang);
+                    self.places(args).await
+                }
+            };
+            match found {
+                Ok(mut collection) => {
+                    keep_named(&mut collection, named);
+                    Ok(Some(collection))
+                }
+                Err(problem) if problem.status() == 400 => Ok(None),
+                Err(problem) => Err(problem),
+            }
+        }
+    }
+
+    fn batch_item<P, Q, A, K>(
+        state: &AppState,
+        lookup: batch::Lookup<P, Q, A, K>,
+        args: &Args,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<A, Problem>
+    where
+        P: serde::de::DeserializeOwned,
+    {
+        let Query(params) = args.query()?;
+        let query = (lookup.prepare)(state, params)?;
+        let item = batch::look_up(state, lookup, None, query, cancel);
+        match (item.response, item.error) {
+            (Some(response), _) => Ok(response),
+            (None, Some(problem)) => Err(problem),
+            (None, None) => Err(Problem::internal(anyhow::anyhow!(
+                "a batch item has neither an answer nor an error"
+            ))),
+        }
+    }
+
     pub(crate) async fn geocode(
         state: &AppState,
         args: Args,
     ) -> Result<ForwardCollection, Problem> {
-        let args_lang = args.get("lang").is_some();
-        one_per_house(
-            args,
-            crate::http::bounds::MAX_SEARCH_LIMIT,
-            |found: &mut ForwardCollection| &mut found.features,
-            |args| async move { Ok(server::geocode(State(state.clone()), args.query()).await?.0) },
-        )
-        .await
-        .map(|found| local_forward(state, args_lang, found))
+        Caller::Request(state).geocode(args).await
     }
 
     pub(crate) async fn places(state: &AppState, args: Args) -> Result<ForwardCollection, Problem> {
-        let args_lang = args.get("lang").is_some();
-        server::places(State(state.clone()), args.query())
-            .await
-            .map(|json| local_forward(state, args_lang, json.0))
+        Caller::Request(state).places(args).await
     }
 
     pub(crate) async fn autocomplete(
         state: &AppState,
         args: Args,
     ) -> Result<ForwardCollection, Problem> {
-        let args_lang = args.get("lang").is_some();
-        server::autocomplete_lookup(state.clone(), args.query())
-            .await
-            .map(|found| local_forward(state, args_lang, found))
+        Caller::Request(state).autocomplete(args).await
     }
 
     pub(crate) async fn search(state: &AppState, args: Args) -> Result<ForwardCollection, Problem> {
@@ -652,20 +779,7 @@ pub(crate) mod native {
         state: &AppState,
         args: Args,
     ) -> Result<ReverseCollection, Problem> {
-        let args_lang = args.get("lang").is_some();
-        one_per_house(
-            args,
-            crate::http::bounds::MAX_SEARCH_LIMIT,
-            |found: &mut ReverseCollection| &mut found.features,
-            |args| async move { Ok(server::reverse(State(state.clone()), args.query()).await?.0) },
-        )
-        .await
-        .map(|mut found| {
-            for feature in &mut found.features {
-                as_vendors_write(state, args_lang, &mut feature.properties.common);
-            }
-            found
-        })
+        Caller::Request(state).reverse(args).await
     }
 
     pub(crate) async fn landmarks(
@@ -714,7 +828,7 @@ pub(crate) mod native {
         args: Args,
     ) -> Result<ForwardCollection, Problem> {
         let args_lang = args.get("lang").is_some();
-        server::of_categories(State(state.clone()), categories, args.query())
+        server::of_categories(State(state.clone()), categories, Ok(args.query()?))
             .await
             .map(|json| local_forward(state, args_lang, json.0))
     }
@@ -724,48 +838,13 @@ pub(crate) mod native {
         named: &OgRef,
         lang: Option<&str>,
     ) -> Result<Option<ForwardFeature>, Problem> {
-        Ok(lookup(state, named, lang)
+        Ok(Caller::Request(state)
+            .lookup(named, lang)
             .await?
             .and_then(|collection| collection.features.into_iter().next()))
     }
 
-    pub(crate) async fn lookup(
-        state: &AppState,
-        named: &OgRef,
-        lang: Option<&str>,
-    ) -> Result<Option<ForwardCollection>, Problem> {
-        let label = match named {
-            OgRef::Labelled { label, .. } => label,
-            OgRef::Catalogued { id, .. } => {
-                return match places(
-                    state,
-                    Args::new().set("ids", id.as_str()).maybe("lang", lang),
-                )
-                .await
-                {
-                    Ok(mut collection) => {
-                        keep_named(&mut collection, named);
-                        Ok(Some(collection))
-                    }
-                    Err(problem) if problem.status() == 400 => Ok(None),
-                    Err(problem) => Err(problem),
-                };
-            }
-        };
-        let args = Args::new()
-            .set("q", label)
-            .set("limit", LABEL_CANDIDATES.to_string())
-            .maybe("lang", lang);
-        let mut collection = match geocode(state, args).await {
-            Ok(collection) => collection,
-            Err(problem) if problem.status() == 400 => return Ok(None),
-            Err(problem) => return Err(problem),
-        };
-        keep_named(&mut collection, named);
-        Ok(Some(collection))
-    }
-
-    pub(crate) fn keep_named(collection: &mut ForwardCollection, named: &OgRef) {
+    fn keep_named(collection: &mut ForwardCollection, named: &OgRef) {
         let same_id = |feature: &ForwardFeature| feature.properties.common.id == named.id();
         let same_label = |feature: &ForwardFeature| {
             Some(feature.properties.common.label.as_str()) == named.label()
@@ -787,7 +866,7 @@ pub(crate) mod native {
             .collect();
     }
 
-    pub(crate) const LABEL_CANDIDATES: usize = 10;
+    const LABEL_CANDIDATES: usize = 10;
 }
 
 #[derive(Debug)]
@@ -851,6 +930,24 @@ pub(crate) fn country_code(context: &crate::api::Context) -> Option<&str> {
 }
 
 pub(crate) const NEAREST_HOUSE_RADIUS_M: f64 = 150.0;
+
+pub(crate) fn circle_bbox([lon, lat]: [f64; 2], radius_m: f64) -> [f64; 4] {
+    let angular = radius_m / EARTH_RADIUS_M;
+    let lat_span = angular.to_degrees();
+    let south = (lat - lat_span).max(-90.0);
+    let north = (lat + lat_span).min(90.0);
+    if south > -90.0 && north < 90.0 {
+        let lon_span = (angular.sin() / lat.to_radians().cos())
+            .min(1.0)
+            .asin()
+            .to_degrees();
+        let (west, east) = (lon - lon_span, lon + lon_span);
+        if west >= -180.0 && east <= 180.0 {
+            return [west, south, east, north];
+        }
+    }
+    [-180.0, south, 180.0, north]
+}
 
 pub(crate) fn radius(metres: f64) -> String {
     metres
@@ -956,6 +1053,18 @@ mod tests {
         assert_eq!(without_kind("Berlin"), "Berlin");
         assert_eq!(without_kind("County Cork"), "Cork");
         assert_eq!(without_kind("Statesville"), "Statesville");
+    }
+
+    #[test]
+    fn a_circle_over_a_pole_or_the_antimeridian_is_boxed_at_every_longitude() {
+        for centre in [[179.99, 0.0], [-179.99, 0.0], [10.0, 89.99]] {
+            let [west, _, east, _] = circle_bbox(centre, 5_000.0);
+            assert_eq!([west, east], [-180.0, 180.0], "{centre:?}");
+        }
+        let [west, south, east, north] = circle_bbox([10.0, 0.0], 5_000.0);
+        assert!(9.9 < west && west < 9.96 && 10.04 < east && east < 10.1);
+        assert!(-0.05 < south && south < -0.04 && 0.04 < north && north < 0.05);
+        assert_eq!(circle_bbox([10.0, 20.0], 0.0), [10.0, 20.0, 10.0, 20.0]);
     }
 
     #[expect(

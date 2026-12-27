@@ -365,8 +365,13 @@ impl Job {
     }
 
     fn save(&self, status: &JobStatus) {
-        if let Ok(json) = serde_json::to_vec(status) {
-            let _ = fs::write(&self.record, json);
+        let partial = self.record.with_extension("part");
+        let saved = serde_json::to_vec(status)
+            .map_err(io::Error::from)
+            .and_then(|json| fs::write(&partial, json))
+            .and_then(|()| fs::rename(&partial, &self.record));
+        if let Err(error) = saved {
+            eprintln!("cannot save {}: {error}", self.record.display());
         }
     }
 
@@ -451,11 +456,14 @@ impl JobStore {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let orphan = path.extension().and_then(|ext| ext.to_str()) == Some("results")
-                && path
+            let orphan = match path.extension().and_then(|ext| ext.to_str()) {
+                Some("part") => true,
+                Some("results") => path
                     .file_stem()
                     .and_then(|stem| stem.to_str())
-                    .is_none_or(|id| !jobs.contains_key(id));
+                    .is_none_or(|id| !jobs.contains_key(id)),
+                _ => false,
+            };
             if orphan {
                 let _ = fs::remove_file(path);
             }
@@ -1093,14 +1101,10 @@ fn read_layout(
         &head[..]
     };
     let delimiter = delimiter_of(sample);
-    let header_line = sample
-        .split(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
     let mut reader = ReaderBuilder::new()
         .delimiter(delimiter)
         .has_headers(false)
-        .from_reader(header_line);
+        .from_reader(sample);
     let mut headers = ByteRecord::new();
     if !reader.read_byte_record(&mut headers).unwrap_or(false) || headers.is_empty() {
         return Err(Problem::malformed_body(
@@ -1134,7 +1138,10 @@ async fn forward_upload(
     loop {
         let next = tokio::select! {
             next = tokio::time::timeout(stall, stream.next()) => next,
-            () = stopping.cancelled() => break,
+            () = stopping.cancelled() => {
+                let _ = chunks.send(Err("the server is stopping".to_string())).await;
+                break;
+            }
         };
         let Ok(next) = next else {
             let _ = chunks
@@ -1203,7 +1210,7 @@ impl Run {
             std::thread::Builder::new()
                 .name("job-writer".to_string())
                 .spawn(move || {
-                    write_results(
+                    let written = write_results(
                         &job,
                         &state,
                         output,
@@ -1212,7 +1219,11 @@ impl Run {
                         &answers_rx,
                         request_id.as_deref(),
                         started,
-                    )
+                    );
+                    if written.is_err() {
+                        job.cancel();
+                    }
+                    written
                 })
         };
         let writer = match writer {
@@ -1266,14 +1277,14 @@ impl Run {
                 if window.len() == WINDOW_ROWS {
                     break None;
                 }
-                if index == max_rows {
-                    break Some(Outcome::Failed {
-                        error: format!(
-                            "a job holds at most {max_rows} rows; the rest were not read"
-                        ),
-                    });
-                }
                 match rows.next() {
+                    Ok(Some(_)) if index == max_rows => {
+                        break Some(Outcome::Failed {
+                            error: format!(
+                                "a job holds at most {max_rows} rows; the rest were not read"
+                            ),
+                        });
+                    }
                     Ok(Some((cells, item))) => {
                         window.push((index, cells, item));
                         index += 1;

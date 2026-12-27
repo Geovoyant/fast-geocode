@@ -107,8 +107,11 @@ impl Reader {
     pub fn open(container: &Container) -> Result<Self> {
         let tuples = container.section(SECTION_TUPLES, CONTEXT_VERSION)?;
         let truncated = || Error::Inconsistent("context table is truncated".into());
-        let count = read_u64_le(&tuples, 0).ok_or_else(truncated)?;
-        let mut offsets = Vec::with_capacity(count as usize);
+        let count = read_u64_le(&tuples, 0)
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| *count <= tuples.len() / CHAIN_HEADER_BYTES)
+            .ok_or_else(truncated)?;
+        let mut offsets = Vec::with_capacity(count);
         let mut offset = 8usize;
         for _ in 0..count {
             let len = *tuples.get(offset).ok_or_else(truncated)? as usize;
@@ -267,6 +270,22 @@ mod tests {
         assert_eq!(resolve(1), context(&town, Some(0)));
         assert_eq!(resolve(2), context(&town, Some(418)));
         assert_eq!(resolve(3), context(&nowhere, Some(7)));
+    }
+
+    #[test]
+    fn a_chain_count_past_the_section_is_refused() {
+        let dir = TempDir::new("context");
+        let path = dir.join("pack");
+        let mut pack = Writer::create(&path).expect("pack");
+        pack.add(SECTION_TUPLES, CONTEXT_VERSION, &u64::MAX.to_le_bytes())
+            .expect("section");
+        pack.finish().expect("pack finish");
+        assert_eq!(
+            Reader::open(&Container::open(&path).expect("open"))
+                .expect_err("refused")
+                .to_string(),
+            Error::Inconsistent("context table is truncated".into()).to_string()
+        );
     }
 
     #[test]

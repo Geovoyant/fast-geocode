@@ -77,7 +77,7 @@ fn panel(title: &str) -> Block<'static> {
 }
 
 fn width(text: &str) -> usize {
-    text.chars().count()
+    Span::raw(text).width()
 }
 
 fn pad(text: &str, cells: usize) -> String {
@@ -86,7 +86,12 @@ fn pad(text: &str, cells: usize) -> String {
 
 fn cut(text: &str, cells: usize) -> String {
     if width(text) > cells {
-        let keep: String = text.chars().take(cells.saturating_sub(1)).collect();
+        let keep = text
+            .char_indices()
+            .map(|(at, c)| &text[..at + c.len_utf8()])
+            .take_while(|start| width(start) < cells)
+            .last()
+            .unwrap_or_default();
         format!("{keep}…")
     } else {
         text.to_string()
@@ -142,7 +147,7 @@ fn choice(label: &str, value: Vec<Span<'static>>) -> Line<'static> {
 
 fn answers(app: &App, count: usize, live: bool) -> Vec<Line<'static>> {
     let mut region = vec![
-        plain(app.region.label.clone()),
+        plain(app.build_label()),
         span(format!("  {}", format::bytes(app.input_bytes())), DIM),
     ];
     if !app.downloads() {
@@ -214,7 +219,7 @@ pub(crate) fn build_header(app: &App) -> Vec<Line<'static>> {
         Line::raw(""),
         Line::from(vec![
             plain("    "),
-            bold(format!("Building {}", app.region.label)),
+            bold(format!("Building {}", app.build_label())),
         ]),
         Line::raw(""),
     ]
@@ -255,7 +260,7 @@ pub(crate) fn done_summary(app: &App) -> Vec<Line<'static>> {
         ]),
         Line::from(vec![
             span("    Serve it        ", DIM),
-            span(format!("og serve {}", app.region.slug()), ACCENT),
+            span(app.serve_command(), ACCENT),
         ]),
         Line::from(vec![
             span("    Build it again  ", DIM),
@@ -323,6 +328,16 @@ fn footer(frame: &mut Frame, app: &App, hints: &[(&str, &str)]) {
 
 fn home(frame: &mut Frame, area: Rect, app: &App) {
     let on_build = app.home_cursor == app.packs.len();
+    let [area, unreadable] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(u16::from(!app.unreadable_packs.is_empty())),
+    ])
+    .areas(area);
+    let problems = format!("   ! Cannot open {}", app.unreadable_packs.join(" · "));
+    frame.render_widget(
+        Paragraph::new(span(cut(&problems, unreadable.width as usize), WARN)),
+        unreadable,
+    );
     if app.packs.is_empty() {
         let lines = vec![
             Line::from(bold("   Your Packs")),
@@ -374,7 +389,13 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
         span("+ ", ACCENT),
         emphasis("Build a Pack", on_build),
     ]));
-    frame.render_widget(Paragraph::new(list), left);
+    let selected = if on_build {
+        list.len()
+    } else {
+        app.home_cursor + 3
+    };
+    let above = selected.saturating_sub(usize::from(left.height)) as u16;
+    frame.render_widget(Paragraph::new(list).scroll((above, 0)), left);
 
     let detail = if on_build {
         vec![
@@ -637,7 +658,7 @@ fn region(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         vec![
             ("↑↓", "move"),
-            ("space", "select"),
+            ("tab", "select"),
             enter,
             ("esc", "clear search"),
         ]
@@ -1098,8 +1119,9 @@ fn running_line(app: &App, step: &Step, done: u64, inner: usize) -> Line<'static
     match (step.unit, step.total) {
         (unit, Some(total)) if unit != Unit::None && total > 0 => {
             let ratio = (done as f64 / total as f64).min(1.0);
-            let rate = done as f64 / elapsed.max(0.001);
-            let speed = if elapsed < 1.0 || done == 0 {
+            let new = done.saturating_sub(step.kept);
+            let rate = new as f64 / elapsed.max(0.001);
+            let speed = if elapsed < 1.0 || new == 0 {
                 String::new()
             } else {
                 match unit {
@@ -1107,7 +1129,7 @@ fn running_line(app: &App, step: &Step, done: u64, inner: usize) -> Line<'static
                     _ => format!("{}/s", format::count(rate as u64)),
                 }
             };
-            let left = if elapsed < 1.0 || done == 0 {
+            let left = if elapsed < 1.0 || new == 0 {
                 String::new()
             } else {
                 format::duration(total.saturating_sub(done) as f64 / rate)
@@ -1291,7 +1313,7 @@ fn done(frame: &mut Frame, area: Rect, app: &App) {
         Line::raw(""),
         Line::from(bold("   Next")),
         Line::raw(""),
-        step("Serve the API", format!("og serve {}", app.region.slug())),
+        step("Serve the API", app.serve_command()),
         more(
             format!("then GET http://{}/geocode?q=…", app::SERVE_ADDRESS),
             DIM,
@@ -1596,13 +1618,14 @@ fn batch_table(app: &App, area: Rect) -> Vec<Line<'static>> {
             emphasis(address, selected),
             plain("  "),
         ];
-        match row.hit() {
-            Some(hit) => {
+        match (row.hit(), &row.answer) {
+            (Some(hit), _) => {
                 spans.push(span("✓ ", OK));
                 spans.push(plain(pad(&cut(&hit.label, match_width), match_width)));
                 spans.push(span(format!("  {}", measure(hit.measure)), DIM));
             }
-            None => spans.push(span("– no match", DIM)),
+            (None, Err(error)) => spans.push(span(format!("✗ {}", cut(error, match_width)), ERR)),
+            (None, Ok(_)) => spans.push(span("– no match", DIM)),
         }
         lines.push(Line::from(spans));
     }
@@ -2021,6 +2044,7 @@ fn batch_run(frame: &mut Frame, area: Rect, app: &App) {
         explain: ["", ""],
         unit: Unit::Count("rows"),
         total: session.file.counted().then(|| session.file.rows()),
+        kept: 0,
         started: Some(run.started),
         secs: None,
     };
@@ -2211,6 +2235,13 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn a_column_of_wide_characters_takes_the_cells_it_is_given() {
+        assert_eq!(cut("東京都港区", 6), "東京…");
+        assert_eq!(pad("東京", 6), "東京  ");
+        assert_eq!(cut("Toronto", 6), "Toron…");
     }
 
     #[test]

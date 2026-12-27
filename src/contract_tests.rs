@@ -212,7 +212,6 @@ async fn a_circle_outside_a_town_can_reach_its_boundary() {
         properties["area_evidence"]["locality"],
         json!({
             "source": "atom",
-            "margin_m": null,
             "ambiguous": true,
             "alternatives": [{"id": "osm:way:30", "name": "East Town"}]
         })
@@ -237,7 +236,6 @@ async fn a_circle_can_reach_a_town_outside_the_cell_coverage() {
         properties["area_evidence"]["locality"],
         json!({
             "source": "atom",
-            "margin_m": null,
             "ambiguous": true,
             "alternatives": [{"id": "osm:way:60", "name": "Seam Village"}]
         })
@@ -297,6 +295,25 @@ async fn responses_match_the_committed_examples() {
         .map(|feature| feature["properties"]["id"].as_str().expect("id"))
         .collect::<Vec<_>>();
     assert_eq!(found, ["osm:way:11", "osm:relation:3"]);
+    for (scope, found) in [
+        ("ids=osm:way:11&country=CA", 1),
+        ("ids=osm:way:11&country=NZ", 0),
+        ("ids=osm:way:11&bbox=-79.01,42.99,-78.99,43.01", 1),
+        ("ids=osm:way:11&bbox=10,10,11,11", 0),
+        ("ids=osm:way:11,osm:relation:3&limit=1", 1),
+    ] {
+        let answer = get(&router, &format!("/places?{scope}")).await;
+        let features = answer["features"].as_array().expect("features");
+        assert_eq!(features.len(), found, "{scope}");
+    }
+    let measured = get(&router, "/places?ids=osm:way:11&focus=-79.005,43.0").await;
+    assert_eq!(measured["features"][0]["properties"]["distance_m"], 0.0);
+    let (status, refused) = get_error(&router, "/places?ids=osm:way:11&limit=51").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["error_code"], "limit_too_large");
+    let (status, refused) = get_error(&router, "/places?ids=osm:way:11&country=Canada").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["invalid_params"][0]["name"], "country");
     let (status, malformed) = get_error(&router, "/places?ids=11").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(malformed["error_code"], "malformed_parameter");
@@ -323,6 +340,18 @@ async fn responses_match_the_committed_examples() {
         get_error(&router, "/geocode?q=10%20King%20Street&address=10%20King").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(both["invalid_params"][0]["name"], "q");
+    let long = "a".repeat(257);
+    for (field, query) in [
+        ("address", format!("address={long}")),
+        ("locality", format!("address=10%20King&locality={long}")),
+    ] {
+        let (status, refused) = get_error(&router, &format!("/geocode?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            refused["detail"],
+            format!("{field} must be at most 256 characters")
+        );
+    }
 
     let estimated = get(&router, "/geocode?q=50%20Queen%20Street").await;
     assert_example("geocode-interpolation", &estimated);

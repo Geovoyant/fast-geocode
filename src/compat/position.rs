@@ -26,6 +26,7 @@ fn sexagesimal(query: &str) -> Option<[f64; 2]> {
             c => c,
         })
         .collect::<String>();
+    let mut fine = query.contains(['°', '.']);
     let mut numbers = Vec::new();
     let mut angles = Vec::new();
     for token in spaced.split_whitespace() {
@@ -37,6 +38,7 @@ fn sexagesimal(query: &str) -> Option<[f64; 2]> {
             numbers.push(number.parse::<f64>().ok()?);
         }
         if let Some(hemisphere) = hemisphere {
+            fine |= numbers.len() > 1;
             let angle = match numbers[..] {
                 [degrees] if degrees >= 0.0 => degrees,
                 [degrees, minutes] if degrees >= 0.0 && (0.0..60.0).contains(&minutes) => {
@@ -59,7 +61,7 @@ fn sexagesimal(query: &str) -> Option<[f64; 2]> {
             numbers.clear();
         }
     }
-    if !numbers.is_empty() {
+    if !fine || !numbers.is_empty() {
         return None;
     }
     match angles[..] {
@@ -88,6 +90,7 @@ mod tests {
         near(parse("59 53 30 N 30 21 11 E"), 30.353_06, 59.891_67);
         near(parse("59°53'30\"N 30°21'11\"E"), 30.353_06, 59.891_67);
         near(parse("33 52 S 151 12 E"), 151.2, -33.866_67);
+        near(parse("50° N 100° W"), -100.0, 50.0);
         near(parse("48 52 9 N 2 19 56 W"), -2.332_22, 48.869_17);
     }
 
@@ -101,6 +104,7 @@ mod tests {
             "91.0,10.0",
             "N 59 53",
             "59 N 60 N",
+            "50 N 100 W",
         ] {
             assert_eq!(parse(query), None, "{query}");
         }

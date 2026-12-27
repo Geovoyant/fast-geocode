@@ -624,10 +624,17 @@ pub(crate) enum PlacesRequest {
     Ids {
         catalogue: Arc<Catalogue>,
         ids: Vec<RecordId<'static>>,
+        options: TextSearchOptions,
     },
 }
 
 fn places_request(state: &AppState, params: PlacesParams) -> Result<PlacesRequest, Problem> {
+    let scope = Scope {
+        limit: params.limit,
+        country: params.country,
+        focus: params.focus,
+        bbox: params.bbox,
+    };
     let q = match (params.q, params.ids) {
         (Param::Missing, Param::Missing) => {
             return Err(Problem::invalid_query("give q, or ids"));
@@ -637,26 +644,26 @@ fn places_request(state: &AppState, params: PlacesParams) -> Result<PlacesReques
         (Param::Missing, Param::Empty) => return Err(no_ids()),
         (Param::Missing, Param::Value(ids)) => {
             let ids = place_ids(&ids, state.limits.max_batch_items())?;
+            let options = scope.options(ids.join(","))?;
             let Some(catalogue) = state.catalogue.clone() else {
                 return Err(Problem::pack_outdated(
                     "this Pack has no id catalogue: rebuild it to look places up by id",
                 ));
             };
-            return Ok(PlacesRequest::Ids { catalogue, ids });
+            return Ok(PlacesRequest::Ids {
+                catalogue,
+                ids,
+                options,
+            });
         }
         (Param::Empty | Param::Value(_), Param::Empty | Param::Value(_)) => {
             return Err(Problem::malformed_parameter("give q or ids, not both")
                 .with_invalid_params(vec![InvalidParam::new("ids", "given with q")]));
         }
     };
-    text_request(TextParams {
-        q,
-        limit: params.limit,
-        country: params.country,
-        focus: params.focus,
-        bbox: params.bbox,
-    })
-    .map(PlacesRequest::Text)
+    scope
+        .options(bounds::validate_query(&q)?)
+        .map(PlacesRequest::Text)
 }
 
 fn places_place(request: &PlacesRequest) -> String {
@@ -667,14 +674,13 @@ fn places_place(request: &PlacesRequest) -> String {
 }
 
 fn places_answer(state: &AppState, request: PlacesRequest) -> Result<ForwardCollection> {
-    let (catalogue, ids) = match request {
+    let (catalogue, ids, options) = match request {
         PlacesRequest::Text(options) => {
             let mut named = Vec::new();
             let key = search_key(&options.query).unwrap_or_default();
             let subject = key
                 .split_once(" in ")
                 .map_or(key.as_str(), |(subject, _)| subject);
-            let food = categories::presets_for_word("food");
             let words = subject.split_whitespace().collect::<Vec<_>>();
             let typed_places = state
                 .searcher
@@ -692,6 +698,7 @@ fn places_answer(state: &AppState, request: PlacesRequest) -> Result<ForwardColl
             }
             let mut found = state.places.search(&options)?;
             typed_places.place(&mut found)?;
+            let food = categories::presets_for_word("food");
             for hit in found {
                 let asks_for_food = hit.record.category.as_deref().is_some_and(|category| {
                     categories::holds(&food, category)
@@ -767,19 +774,29 @@ fn places_answer(state: &AppState, request: PlacesRequest) -> Result<ForwardColl
             api::measure_from(&mut collection, focus);
             return Ok(collection);
         }
-        PlacesRequest::Ids { catalogue, ids } => (catalogue, ids),
+        PlacesRequest::Ids {
+            catalogue,
+            ids,
+            options,
+        } => (catalogue, ids, options),
     };
     let records = state.pack.records();
     let mut hits = Vec::new();
     for id in &ids {
         for row in catalogue.find_id(records, id)? {
-            hits.push(TextSearchHit::of_record(
-                row.index(),
-                state.pack.record_summary(row.index())?,
-            ));
+            let hit =
+                TextSearchHit::of_record(row.index(), state.pack.record_summary(row.index())?);
+            if state.searcher.in_scope(&options, &hit)? {
+                hits.push(hit);
+            }
         }
     }
-    api::forward_collection(&state.pack, ids.join(","), hits)
+    if options.limit > 0 {
+        hits.truncate(options.limit);
+    }
+    let mut collection = api::forward_collection(&state.pack, options.query, hits)?;
+    api::measure_from(&mut collection, options.focus);
+    Ok(collection)
 }
 
 fn no_ids() -> Problem {
@@ -818,32 +835,25 @@ fn place_ids(ids: &str, max: usize) -> Result<Vec<RecordId<'static>>, Problem> {
     Ok(parsed.into_iter().flatten().collect())
 }
 
-struct TextParams {
-    q: String,
+struct Scope {
     limit: usize,
     country: Param,
     focus: Param,
     bbox: Param,
 }
 
-fn text_request(params: TextParams) -> Result<TextSearchOptions, Problem> {
-    let TextParams {
-        q,
-        limit,
-        country,
-        focus,
-        bbox,
-    } = params;
-    let query = bounds::validate_query(&q)?;
-    bounds::validate_search_limit(limit)?;
-    Ok(TextSearchOptions {
-        query,
-        limit,
-        layer: None,
-        countries: parse_countries(&country)?,
-        focus: bounds::parse_focus(&focus)?,
-        bbox: bounds::parse_bbox(&bbox)?,
-    })
+impl Scope {
+    fn options(&self, query: String) -> Result<TextSearchOptions, Problem> {
+        bounds::validate_search_limit(self.limit)?;
+        Ok(TextSearchOptions {
+            query,
+            limit: self.limit,
+            layer: None,
+            countries: parse_countries(&self.country)?,
+            focus: bounds::parse_focus(&self.focus)?,
+            bbox: bounds::parse_bbox(&self.bbox)?,
+        })
+    }
 }
 
 /// Autocomplete addresses and places
@@ -950,7 +960,7 @@ fn autocomplete_request(params: &AutocompleteParams) -> Result<AutocompleteReque
     let query = params
         .q
         .value()
-        .map(bounds::validate_query_length)
+        .map(|q| bounds::validate_text_length("q", q))
         .transpose()?
         .unwrap_or_default();
     bounds::validate_autocomplete_limit(params.limit)?;
@@ -1746,26 +1756,25 @@ fn geocode_request(_: &AppState, params: GeocodeParams) -> Result<GeocodeRequest
             });
         }
     };
-    let mut options = text_request(TextParams {
-        q,
+    let query = bounds::validate_query(&q)?;
+    let mut options = Scope {
         limit: params.limit,
         country: params.country,
         focus: params.focus,
         bbox: params.bbox,
-    })?;
+    }
+    .options(query)?;
     options.layer = parse_layer(&params.layer)?.map(|layer| layer.as_str().to_string());
     Ok(GeocodeRequest::Text(options))
 }
 
 fn geocode_fields(params: &GeocodeParams) -> Result<AddressGeocodeOptions, Problem> {
-    let address = params
-        .address
-        .value()
-        .and_then(|address| bounds::validate_query(address).ok())
+    let address = address_field("address", &params.address)?
+        .filter(|address| !address.is_empty())
         .ok_or_else(|| Problem::invalid_query("give q, or address with its other fields"))?;
-    let locality = context_field(&params.locality)?;
-    let region = context_field(&params.region)?;
-    let postcode = context_field(&params.postcode)?;
+    let locality = address_field("locality", &params.locality)?;
+    let region = address_field("region", &params.region)?;
+    let postcode = address_field("postcode", &params.postcode)?;
     bounds::validate_search_limit(params.limit)?;
     let layer = parse_layer(&params.layer)?;
     Ok(AddressGeocodeOptions {
@@ -1779,8 +1788,11 @@ fn geocode_fields(params: &GeocodeParams) -> Result<AddressGeocodeOptions, Probl
     })
 }
 
-fn context_field(field: &Param) -> Result<Option<String>, Problem> {
-    field.value().map(bounds::validate_query_length).transpose()
+fn address_field(name: &str, field: &Param) -> Result<Option<String>, Problem> {
+    field
+        .value()
+        .map(|text| bounds::validate_text_length(name, text))
+        .transpose()
 }
 
 fn geocode_place(request: &GeocodeRequest) -> [String; 3] {
@@ -5922,6 +5934,23 @@ pub(crate) mod router_tests {
     }
 
     #[tokio::test]
+    async fn a_job_reads_its_header_as_a_csv_record() {
+        let (_jobs, router) = king_router("job-header-record");
+        for (uri, rows) in [
+            (
+                "/jobs?address=street%0Aaddress",
+                "\"street\naddress\",city\n10 King Street,\n",
+            ),
+            ("/jobs", "\nstreet,city\n10 King Street,\n"),
+        ] {
+            let answered = job_csv(&router, uri, rows).await;
+            assert_eq!(answered.len(), 1, "{rows:?}");
+            assert_eq!(answered[0]["city"], "", "{rows:?}");
+            assert_eq!(answered[0]["geocode_status"], "resolved", "{rows:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_empty_job_upload_has_no_header_row_or_no_rows() {
         let (_jobs, router) = king_router("empty-job");
         let reply = send(&router, upload("/jobs", "text/csv", "")).await;
@@ -6490,6 +6519,67 @@ pub(crate) mod router_tests {
             status["error"],
             "a job holds at most 2 rows; the rest were not read"
         );
+
+        let rows = "street\n10 King Street\n12 King Street\n";
+        let reply = send(&router, upload("/jobs", "text/csv", rows)).await;
+        assert_eq!(csv_rows(&reply.body).len(), 2);
+        let location = reply.header("location").expect("location").to_string();
+        let status = send(&router, request("GET", &location)).await.json();
+        assert_eq!(status["status"], "completed");
+        assert_eq!(status["summary"]["total"], 2);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_shutdown_cuts_off_is_not_taken_for_whole() {
+        use futures_util::{StreamExt, stream};
+
+        let jobs = TempDir::new("jobs-cut-off");
+        let state = king_state(&jobs, Limits::PATIENT);
+        let stopping = state.stopping().clone();
+        let body = stream::once(async { Ok::<_, std::io::Error>("street\n10 King Street\n") })
+            .chain(stream::once(async move {
+                stopping.cancel();
+                std::future::pending().await
+            }));
+        let request = Request::post("/jobs")
+            .header(header::CONTENT_TYPE, "text/csv")
+            .body(Body::from_stream(body))
+            .unwrap();
+        let refused = jobs::start(state, request).await.unwrap_err();
+        assert_eq!(
+            refused.detail(),
+            Some("the upload failed: the server is stopping")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_job_whose_results_cannot_be_written_stops_reading() {
+        let jobs = TempDir::new("jobs-disk-full");
+        let limits = limits_with(|limits| limits.max_job_rows = NonZeroUsize::MAX);
+        let state = king_state(&jobs, limits);
+        let id = uuid::Uuid::new_v4();
+        std::os::unix::fs::symlink("/dev/full", jobs.join(format!("{}.results", id.simple())))
+            .expect("link the results to a full disk");
+        let endless = futures_util::stream::repeat_with(|| {
+            Ok::<_, std::io::Error>("{\"q\": \"10 King Street\"}\n")
+        });
+        let job = jobs::submit(
+            &state,
+            id,
+            jobs::Endpoint::Geocode,
+            Body::from_stream(endless),
+            None,
+        )
+        .await
+        .expect("start the job");
+        let stopped = tokio::time::timeout(Duration::from_secs(60), job.ended()).await;
+        job.cancel();
+        job.ended().await;
+        assert!(stopped.is_ok(), "the job kept reading");
+        let lifecycle = job.snapshot().lifecycle;
+        let error = lifecycle.error().expect("the job failed");
+        assert!(error.starts_with("writing results failed"), "{error}");
     }
 
     #[tokio::test]

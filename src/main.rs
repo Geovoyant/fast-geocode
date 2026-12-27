@@ -953,7 +953,7 @@ fn address_files_of(files: &[String]) -> Result<Vec<AddressFile>> {
         .iter()
         .map(|file| {
             let (dataset, path) = match file.split_once('=') {
-                Some((dataset, path)) if !dataset.is_empty() => {
+                Some((dataset, path)) if !dataset.is_empty() && !dataset.contains(['/', '\\']) => {
                     (dataset.to_string(), PathBuf::from(path))
                 }
                 _ => {
@@ -1330,6 +1330,27 @@ mod tests {
                 .licence
                 .expect("licence");
             assert_eq!(licence.attribution.as_deref(), Some("Publisher"));
+        }
+    }
+
+    #[test]
+    fn a_dataset_name_ends_at_an_equals_sign_no_folder_holds() {
+        for (argument, dataset, path) in [
+            ("city=points.csv", "city", "points.csv"),
+            (
+                "city=/data/country=US/points.csv",
+                "city",
+                "/data/country=US/points.csv",
+            ),
+            (
+                "/data/country=US/points.csv",
+                "points",
+                "/data/country=US/points.csv",
+            ),
+        ] {
+            let files = super::address_files_of(&[argument.to_string()]).expect("files");
+            assert_eq!(files[0].dataset, dataset, "{argument}");
+            assert_eq!(files[0].path, Path::new(path), "{argument}");
         }
     }
 

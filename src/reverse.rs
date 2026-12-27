@@ -1704,7 +1704,7 @@ pub(crate) mod atom_tests {
             (margin - expected).abs() < 0.01,
             "{margin}m versus {expected}m"
         );
-        assert!(evidence["country"]["margin_m"].is_null());
+        assert!(evidence["country"].get("margin_m").is_none());
     }
 
     #[test]

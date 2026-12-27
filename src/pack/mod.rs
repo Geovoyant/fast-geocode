@@ -1646,16 +1646,14 @@ impl Reader {
                 .map(|(code, name)| (code.as_str(), name.as_str()))
         };
         find(language).or_else(|| {
-            let mut subtags = language.split(['-', '_']);
-            let base = subtags.next()?;
-            if base.len() == language.len() {
-                return None;
-            }
-            let found = find(base)?;
-            match subtags.find(|subtag| is_script_subtag(subtag)) {
-                Some(script) => written_in(found.1, script).then_some(found),
-                None => Some(found),
-            }
+            language.rmatch_indices(['-', '_']).find_map(|(end, _)| {
+                let found = find(&language[..end])?;
+                let mut dropped = language[end..].split(['-', '_']);
+                match dropped.find(|subtag| is_script_subtag(subtag)) {
+                    Some(script) => written_in(found.1, script).then_some(found),
+                    None => Some(found),
+                }
+            })
         })
     }
 
@@ -1991,13 +1989,13 @@ impl crate::parse::lattice::LatticeTagger {
     pub fn open(pack: &Path) -> Result<Self> {
         let pack = Reader::open(pack)?;
         let tagger = Self::from_container(pack.container())?;
-        let table = places::Reader::open(
+        let table = places::Reader::open_if_current(
             &places::sidecar_path(pack.path()),
             pack.container().fingerprint(),
-        );
+        )?;
         Ok(match table {
-            Ok(table) => tagger.with_places(std::sync::Arc::new(table)),
-            Err(_) => tagger,
+            Some(table) => tagger.with_places(std::sync::Arc::new(table)),
+            None => tagger,
         })
     }
 }
@@ -2032,6 +2030,38 @@ mod tests {
         assert!(is_script_subtag("Latn"));
         assert!(!is_script_subtag("CH"));
         assert!(!is_script_subtag("419"));
+    }
+
+    #[test]
+    fn a_language_tag_falls_back_one_subtag_at_a_time() {
+        let dir = TempDir::new("language-fallback");
+        let root = dir.join("pack");
+        let mut writer = PackFixture::create(&root).expect("writer");
+        let row = writer
+            .add(&address_record(1, "10", "King Street"), None)
+            .expect("write");
+        let names = [
+            ("sr", "Београд"),
+            ("sr-Latn", "Beograd"),
+            ("zh", "东京"),
+            ("zh-Hant", "東京"),
+        ]
+        .map(|(code, name)| (code.to_string(), name.to_string()))
+        .to_vec();
+        writer.set_language_names(HashMap::from([(row, names)]));
+        writer.finish().expect("finish");
+
+        let reader = Reader::open(&root).expect("reader");
+        for (language, held) in [
+            ("zh-Hant-TW", Some(("zh-Hant", "東京"))),
+            ("zh_Hans_CN", Some(("zh", "东京"))),
+            ("sr-Latn-RS", Some(("sr-Latn", "Beograd"))),
+            ("sr-Cyrl-RS", Some(("sr", "Београд"))),
+            ("zh-Latn-CN", None),
+            ("de-CH", None),
+        ] {
+            assert_eq!(reader.language_name_as(row, language), held, "{language}");
+        }
     }
 
     #[test]

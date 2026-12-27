@@ -1176,7 +1176,7 @@ pub(super) fn is_code_of(
     layer: &str,
 ) -> bool {
     if layer == Layer::Country.as_str() {
-        return country_code(key).is_some_and(|code| pack.countries_of(code).contains(&record));
+        return country_code(key).is_some_and(|code| pack.country_code(record) == Some(code));
     }
     layer == Layer::Region.as_str()
         && lattice::dictionary_key(key).is_some_and(|key| {
@@ -1433,7 +1433,7 @@ mod tests {
         primary(250, "Elm Street", 1.6, 41.3);
         primary(119, "Spring Street", 1.4, 44.5);
         primary(120, "Oak Street", 1.7, 41.7);
-        primary(126, "Birch Street", 1.7, 41.753);
+        primary(130, "Birch Street", 1.7, 41.753);
         for at in 0..super::NAMED_WINDOW {
             let (column, row) = (at % 10, at / 10);
             primary(
@@ -1931,7 +1931,7 @@ mod tests {
     #[test]
     fn a_street_whose_numbers_state_another_postcode_comes_after_one_of_another_type_whose_numbers_state_it()
      {
-        answers("Birch Road 02830", "osm:way:126");
+        answers("Birch Road 02830", "osm:way:130");
     }
 
     #[test]

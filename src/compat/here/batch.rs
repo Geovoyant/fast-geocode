@@ -1011,14 +1011,14 @@ impl Reader<'_> {
             read_record(layout, text, self.plan.input_delimiter)
         };
         let Some(record) = record else {
-            return self.invalid(&format!("InputLine_{number}"), text, &Invalid::line());
+            return self.invalid(number, text, &Invalid::line());
         };
         let rec_id = match record.get("recid") {
             None => number.to_string(),
             Some(rec_id) => match check_rec_id(rec_id) {
                 Ok(()) => rec_id.to_string(),
                 Err(invalid) => {
-                    return self.invalid(&format!("InputLine_{number}"), text, &invalid);
+                    return self.invalid(number, text, &invalid);
                 }
             },
         };
@@ -1043,14 +1043,14 @@ impl Reader<'_> {
             }
             Err(error) => {
                 let message = error.body_text(&format!("{}-{number}", self.request_id));
-                self.reject(&rec_id, error.status.as_u16(), &message)?;
+                self.reject(number, &rec_id, error.status.as_u16(), &message)?;
                 self.intake.rejected += 1;
             }
         }
         Ok(())
     }
 
-    fn invalid(&mut self, rec_id: &str, text: &str, invalid: &Invalid) -> io::Result<()> {
+    fn invalid(&mut self, number: usize, text: &str, invalid: &Invalid) -> io::Result<()> {
         #[derive(serde::Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Message<'a> {
@@ -1061,23 +1061,24 @@ impl Reader<'_> {
             action: &'a str,
             job_record: &'a str,
         }
+        let rec_id = format!("InputLine_{number}");
         let message = serde_json::to_string(&Message {
             status: 999,
-            record_id: rec_id,
+            record_id: &rec_id,
             title: "Illegal input line",
             cause: &invalid.cause,
             action: invalid.action,
             job_record: text,
         })?;
         self.intake.invalid += 1;
-        self.reject(rec_id, 999, &message)
+        self.reject(number, &rec_id, 999, &message)
     }
 
-    fn reject(&mut self, rec_id: &str, code: u16, message: &str) -> io::Result<()> {
+    fn reject(&mut self, number: usize, rec_id: &str, code: u16, message: &str) -> io::Result<()> {
         write_staged(
             &mut self.rejects,
             &mut self.remaining,
-            &json!({ "recId": rec_id, "code": code, "message": message }),
+            &json!({ "number": number, "recId": rec_id, "code": code, "message": message }),
         )
     }
 }
@@ -1279,6 +1280,7 @@ fn translate(service: Service, record: &Record) -> Result<Translated, Gs7Error> 
             })
         }
         Service::Revgeocode => {
+            const MAX: f64 = crate::reverse::MAX_RADIUS_M;
             let area = record.get("in").map(bare_circle);
             let (center, radius_m) = match (record.get("at"), area.as_deref()) {
                 (Some(at), None) => (LatLng::parse("at", at)?, None),
@@ -1305,23 +1307,24 @@ fn translate(service: Service, record: &Record) -> Result<Translated, Gs7Error> 
                     ));
                 }
             };
-            let mut fields = vec![
-                ("lon", center.lng.to_string()),
-                ("lat", center.lat.to_string()),
-            ];
-            if let Some(radius) = radius_m {
-                const MAX: f64 = crate::reverse::MAX_RADIUS_M;
-                if radius > MAX {
-                    return Err(Gs7Error::illegal(
-                        "in",
-                        area.as_deref().unwrap_or_default(),
-                        format!("Provide a radius greater than zero and at most {MAX} meters"),
-                    ));
-                }
-                fields.push(("radius", radius.to_string()));
+            if radius_m.is_some_and(|radius| radius > MAX) {
+                return Err(Gs7Error::illegal(
+                    "in",
+                    area.as_deref().unwrap_or_default(),
+                    format!("Provide a radius greater than zero and at most {MAX} meters"),
+                ));
             }
             Ok(Translated {
-                fields,
+                fields: vec![
+                    ("lon", center.lng.to_string()),
+                    ("lat", center.lat.to_string()),
+                    (
+                        "radius",
+                        crate::compat::radius(
+                            radius_m.unwrap_or(crate::compat::NEAREST_HOUSE_RADIUS_M),
+                        ),
+                    ),
+                ],
                 limit,
                 radius_m: radius_m.map(|radius| radius.ceil() as u64),
             })
@@ -1709,6 +1712,11 @@ struct OgLine {
 }
 
 #[derive(Debug, Deserialize)]
+struct LineId {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct OgResponse {
     features: Vec<Feature>,
 }
@@ -1759,7 +1767,7 @@ fn carried(id: &str) -> Option<Carried<'_>> {
 fn each_line_as_written(
     state: &AppState,
     meta: &Meta,
-    mut each: impl FnMut(&Carried<'_>, OgLine, Written) -> io::Result<()>,
+    mut each: impl FnMut(&Carried<'_>, Written),
 ) -> io::Result<()> {
     for (run_index, run) in meta.runs.iter().enumerate() {
         let Some(job) = state.jobs().get(run) else {
@@ -1779,16 +1787,13 @@ fn each_line_as_written(
                 offset,
             };
             offset += read as u64;
-            let Ok(parsed) = serde_json::from_str::<OgLine>(&line) else {
-                continue;
-            };
-            let Some(id) = parsed.id.clone() else {
+            let Ok(LineId { id }) = serde_json::from_str(&line) else {
                 continue;
             };
             let Some(carried) = carried(&id) else {
                 continue;
             };
-            each(&carried, parsed, at)?;
+            each(&carried, at);
         }
     }
     Ok(())
@@ -1806,11 +1811,10 @@ fn each_line(
     mut each: impl FnMut(&Carried<'_>, OgLine) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut at: Vec<Option<Written>> = vec![None; meta.items];
-    each_line_as_written(state, meta, |carried, _, written| {
+    each_line_as_written(state, meta, |carried, written| {
         if let Some(slot) = at.get_mut(carried.ordinal) {
             slot.get_or_insert(written);
         }
-        Ok(())
     })?;
     let mut runs = meta
         .runs
@@ -1847,11 +1851,10 @@ fn each_line(
 
 fn answered(state: &AppState, meta: &Meta) -> io::Result<Vec<u64>> {
     let mut answered = vec![0u64; meta.items.div_ceil(64)];
-    each_line_as_written(state, meta, |carried, _, _| {
+    each_line_as_written(state, meta, |carried, _| {
         if let Some(word) = answered.get_mut(carried.ordinal / 64) {
             *word |= 1 << (carried.ordinal % 64);
         }
-        Ok(())
     })?;
     Ok(answered)
 }
@@ -1918,7 +1921,7 @@ pub(super) async fn stop(
     UrlPath(id): UrlPath<String>,
 ) -> Response {
     let answer = async {
-        let _guard = LOCK.lock().await;
+        let guard = LOCK.lock().await;
         let current = find(&state, &id)?;
         if current.status != "inProgress" {
             return Ok(current);
@@ -1926,11 +1929,13 @@ pub(super) async fn stop(
         let mut meta = current.meta;
         meta.stopped = true;
         save(&state, &meta).map_err(internal)?;
-        if let Some(job) = meta.runs.last().and_then(|run| state.jobs().get(run)) {
+        let job = meta.runs.last().and_then(|run| state.jobs().get(run));
+        drop(guard);
+        if let Some(job) = job {
             job.cancel();
             let _ = tokio::time::timeout(STOP_WAIT, job.ended()).await;
         }
-        view(&state, meta).ok_or_else(BatchError::job_not_found)
+        read_view(&state, &id).await
     };
     job_answer(
         answer.await,
@@ -2379,22 +2384,22 @@ fn write_results(state: &AppState, meta: &Meta, out: &mut impl Write) -> io::Res
 fn write_errors(state: &AppState, meta: &Meta, out: &mut impl Write) -> io::Result<()> {
     let delimiter = meta.output_delimiter.as_str();
     writeln!(out, "recId{delimiter}errorCode{delimiter}errorMessage")?;
-    if let Ok(rejects) = File::open(file(state, &meta.id, "rejects")) {
-        for line in BufReader::new(rejects).lines() {
-            let line = line?;
-            let Ok(reject) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            writeln!(
-                out,
-                "{}{delimiter}{}{delimiter}{}",
-                quoted(reject["recId"].as_str().unwrap_or_default(), delimiter),
-                reject["code"],
-                reject["message"]
-                    .as_str()
-                    .map_or_else(|| reject["message"].to_string(), str::to_string),
-            )?;
+    let mut accepted_before = Vec::new();
+    let rejects = File::open(file(state, &meta.id, "rejects"))?;
+    for line in BufReader::new(rejects).lines() {
+        let reject = serde_json::from_str::<Value>(&line?)?;
+        if let Some(number) = reject["number"].as_u64() {
+            accepted_before.push(number - 1 - accepted_before.len() as u64);
         }
+        writeln!(
+            out,
+            "{}{delimiter}{}{delimiter}{}",
+            quoted(reject["recId"].as_str().unwrap_or_default(), delimiter),
+            reject["code"],
+            reject["message"]
+                .as_str()
+                .map_or_else(|| reject["message"].to_string(), str::to_string),
+        )?;
     }
     each_line(state, meta, |carried, line| {
         let Some(problem) = line.error.as_ref().filter(|_| line.status != 200) else {
@@ -2410,12 +2415,13 @@ fn write_errors(state: &AppState, meta: &Meta, out: &mut impl Write) -> io::Resu
             problem.detail.as_deref(),
         );
         let request_id = problem.request_id.as_deref().unwrap_or(&meta.request_id);
+        let rejected = accepted_before.partition_point(|before| *before <= carried.ordinal as u64);
         writeln!(
             out,
             "{}{delimiter}{}{delimiter}{}",
             quoted(carried.rec_id, delimiter),
             line.status,
-            error.body_text(&format!("{request_id}-{}", carried.ordinal + 1)),
+            error.body_text(&format!("{request_id}-{}", carried.ordinal + 1 + rejected)),
         )
     })
 }
@@ -2890,6 +2896,19 @@ mod tests {
             translate(Service::Geocode, &record).unwrap().fields
         };
         assert_eq!(fields("CAN"), fields("countryCode:CAN"));
+    }
+
+    #[test]
+    fn revgeocode_looks_as_far_as_the_live_endpoint() {
+        for (name, value, radius, stated) in [
+            ("at", "52.5,13.3", "150", None),
+            ("in", "52.5,13.3,5", "30", Some(5)),
+        ] {
+            let record = Record(vec![(name.into(), value.into())]);
+            let translated = translate(Service::Revgeocode, &record).unwrap();
+            assert_eq!(translated.fields[2], ("radius", radius.to_string()));
+            assert_eq!(translated.radius_m, stated);
+        }
     }
 
     #[test]
