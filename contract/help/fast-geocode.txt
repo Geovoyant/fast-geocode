@@ -551,7 +551,7 @@ Options:
           Longest one lookup may run, in milliseconds: a request, a batch item or a job row. Past it the lookup stops and answers 503 `timeout`
           
           [env: OG_LOOKUP_TIMEOUT_MS]
-          [default: 1000]
+          [default: 30000]
 
       --max-batch-items <COUNT>
           Most items one QUERY or POST batch may hold

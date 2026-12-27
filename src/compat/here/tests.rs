@@ -37,7 +37,7 @@ pub(super) struct TestPack(TempDir);
 
 impl TestPack {
     pub(super) fn router(&self) -> Router {
-        build_router(self.state(Limits::PATIENT), None, None)
+        build_router(self.state(Limits::DEFAULT), None, None)
     }
 
     pub(super) fn state(&self, limits: Limits) -> AppState {
@@ -600,7 +600,7 @@ async fn revgeocode_answers_the_nearest_first() {
     let area_state = AppState::open(
         crate::reverse::atom_tests::border_pack(),
         &area_jobs,
-        Limits::PATIENT,
+        Limits::DEFAULT,
     )
     .expect("atom Pack");
     let areas = build_router(area_state, None, None);
@@ -1787,7 +1787,7 @@ fn hold_every_batch_thread(state: &AppState) -> std::sync::mpsc::Sender<()> {
 #[tokio::test]
 async fn a_stopped_batch_answers_stopped_never_in_progress() {
     let pack = pack("batch-stop");
-    let state = pack.state(Limits::PATIENT);
+    let state = pack.state(Limits::DEFAULT);
     let router = build_router(state.clone(), None, None);
     let release = hold_every_batch_thread(&state);
     let created = send(
@@ -1825,7 +1825,7 @@ async fn a_stopped_batch_answers_stopped_never_in_progress() {
 #[tokio::test]
 async fn a_start_whose_record_fails_to_save_leaves_no_run_and_starts_again() {
     let pack = pack("batch-start-save-fails");
-    let state = pack.state(Limits::PATIENT);
+    let state = pack.state(Limits::DEFAULT);
     let router = build_router(state.clone(), None, None);
     let created = send(
         &router,
@@ -2289,7 +2289,7 @@ async fn notifications_are_kept_and_called_when_a_job_ends() {
     let pack = pack("batch-notify");
     let (hook, mut calls) = hook_receiver().await;
     let allowed = || {
-        pack.state(Limits::PATIENT)
+        pack.state(Limits::DEFAULT)
             .with_hook_hosts(vec![hook.trim_start_matches("http://").to_string()])
     };
     let refused = send(
@@ -2443,7 +2443,7 @@ async fn notifications_are_kept_and_called_when_a_job_ends() {
 #[tokio::test]
 async fn a_start_with_no_free_slot_is_too_many_jobs() {
     let pack = pack("batch-busy");
-    let state = pack.state(Limits::PATIENT);
+    let state = pack.state(Limits::DEFAULT);
     let router = build_router(state.clone(), None, None);
     let slots = state.batch_slots();
     let taken = std::sync::Arc::clone(slots)
@@ -2486,7 +2486,7 @@ async fn a_start_with_no_free_slot_is_too_many_jobs() {
 #[tokio::test]
 async fn a_job_holds_the_servers_row_limit() {
     let pack = pack("batch-rows");
-    let mut limits = Limits::PATIENT;
+    let mut limits = Limits::DEFAULT;
     limits.max_job_rows = std::num::NonZeroUsize::new(2).expect("2");
     let router = build_router(pack.state(limits), None, None);
     let post = |input: &'static str| {
@@ -2623,7 +2623,7 @@ async fn a_feature_reads_alike_from_og_and_from_its_json() {
     use crate::compat::{Args, native};
 
     let pack = pack("feature-alike");
-    let state = pack.state(Limits::PATIENT);
+    let state = pack.state(Limits::DEFAULT);
     let mut checked = 0;
     for q in [
         "10 King Street",
