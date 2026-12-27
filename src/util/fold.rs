@@ -123,9 +123,44 @@ fn join(value: &str, key: Key) -> Option<String> {
 fn split(value: &str, key: Key, piece: impl FnMut(Piece<'_>)) {
     if value.is_ascii() {
         split_ascii(value, piece);
+    } else if let (Key::Search, Some(plain)) = (key, plain_latin(value)) {
+        split_ascii(&plain, piece);
     } else {
         split_unicode(value, key, piece);
     }
+}
+
+fn plain_latin(value: &str) -> Option<String> {
+    const FIRST: u32 = 0x80;
+    static LETTERS: OnceLock<Vec<Option<String>>> = OnceLock::new();
+    let letters = LETTERS.get_or_init(|| {
+        (FIRST..0x250)
+            .map(|code| {
+                let letter = char::from_u32(code)?.to_string();
+                let mut pieces = Vec::new();
+                split_unicode(&letter, Key::Search, |piece| {
+                    pieces.push(match piece {
+                        Piece::Word(word) => word.to_string(),
+                        Piece::Gap(_) => String::new(),
+                    });
+                });
+                let [word] = pieces.as_mut_slice() else {
+                    return None;
+                };
+                (!word.is_empty() && word.is_ascii()).then(|| std::mem::take(word))
+            })
+            .collect()
+    });
+    let mut plain = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_ascii() {
+            plain.push(character);
+        } else {
+            let at = usize::try_from(u32::from(character) - FIRST).ok()?;
+            plain.push_str(letters.get(at)?.as_deref()?);
+        }
+    }
+    Some(plain)
 }
 
 fn split_ascii(value: &str, mut piece: impl FnMut(Piece<'_>)) {
@@ -279,6 +314,31 @@ mod tests {
         ] {
             assert_eq!(pieces(value, true), pieces(value, false), "{value:?}");
         }
+    }
+
+    #[test]
+    fn plain_latin_letters_fold_beside_any_neighbour_as_the_unicode_path_does() {
+        let mut plain = 0;
+        for letter in (0x80..0x260).filter_map(char::from_u32) {
+            for value in [
+                format!("{letter}"),
+                format!("A{letter}{letter}n 5{letter}, É{letter}ñ"),
+                format!("{letter}' {letter}I\u{307}"),
+                format!("{letter}\u{301}"),
+            ] {
+                plain += usize::from(plain_latin(&value).is_some());
+                let mut quick = Vec::new();
+                split(&value, Key::Search, |piece| {
+                    quick.push(format!("{piece:?}"));
+                });
+                let mut full = Vec::new();
+                split_unicode(&value, Key::Search, |piece| {
+                    full.push(format!("{piece:?}"));
+                });
+                assert_eq!(quick, full, "{value:?}");
+            }
+        }
+        assert!(plain > 700, "{plain}");
     }
 
     #[test]

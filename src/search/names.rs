@@ -883,16 +883,17 @@ impl TextSearcher {
 
     fn longer_name(&self, key: &str, area: RowIndex) -> Result<bool> {
         let words = key.split_whitespace().collect::<Vec<_>>();
-        for name in self.pack.records().names(area)? {
-            let Some(name) = search_key(&name) else {
-                continue;
-            };
+        Ok(self.name_keys(area)?.iter().any(|name| {
             let own = name.split_whitespace().collect::<Vec<_>>();
-            if own.len() > words.len() && words.iter().all(|word| own.contains(word)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+            own.len() > words.len() && words.iter().all(|word| own.contains(word))
+        }))
+    }
+
+    pub(super) fn name_keys(&self, area: RowIndex) -> Result<Arc<[String]>> {
+        self.name_keys.get_or(area, || {
+            let names = self.pack.records().names(area)?;
+            Ok(names.iter().filter_map(|name| search_key(name)).collect())
+        })
     }
 
     fn writes_a_name(&self, key: &str, hit: &TextSearchHit) -> Result<bool> {

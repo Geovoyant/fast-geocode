@@ -92,6 +92,7 @@ pub struct TextSearcher {
     blocks: Arc<near::Blocks>,
     near_words: Arc<Memo<NearWords, Arc<[String]>>>,
     area_words: Arc<Memo<RowIndex, Arc<[String]>>>,
+    name_keys: Arc<Memo<RowIndex, Arc<[String]>, 16_384>>,
     place_table: Arc<pack::places::Reader>,
 }
 
@@ -452,6 +453,7 @@ impl TextSearcher {
             blocks: Arc::new(blocks),
             near_words: Arc::default(),
             area_words: Arc::default(),
+            name_keys: Arc::default(),
             token_totals: Arc::new(token_totals),
             place_table,
         })
