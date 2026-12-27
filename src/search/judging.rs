@@ -60,7 +60,7 @@ impl<'a> Judging<'a> {
             {
                 continue;
             }
-            let (edits, dropped) = word_errors(&sought, &label_words(&hit.record));
+            let (edits, dropped) = word_errors(&sought, &search_words(&hit.record.label));
             let features = &mut hit.features;
             features.pass = if plan.house_number.is_some() && !hit.signals.house_level {
                 attempt.pass()
@@ -158,7 +158,7 @@ impl<'a> Judging<'a> {
             postcode: (!ranking.postcode.forms.is_empty()).then(|| Stand::part(verdict.postcode)),
             country: states(Label::Country).then(|| part(Label::Country, verdict.country)),
         };
-        if let Some(subject) = plan.subject_part.0
+        if let Some(subject) = plan.subject_part.label
             && let Some(slot) = part_of(&mut matched, subject)
             && let Some(how) = subject_match(
                 subject,
@@ -176,9 +176,9 @@ impl<'a> Judging<'a> {
         let dictionaries = self.postcodes.queries.tagger.dictionaries();
         let mut descriptors = Descriptors::default();
         for word in words {
-            let kind = if dictionaries.is_direction(word) {
+            let kind = if dictionaries.contains(NameField::Directional, word) {
                 &mut descriptors.directions
-            } else if dictionaries.is_street_type(word) {
+            } else if dictionaries.contains(NameField::StreetType, word) {
                 &mut descriptors.types
             } else if let Some((stem, glued)) = lattice::glued_parts(word)
                 .filter(|(stem, _)| stem.chars().filter(|c| c.is_alphabetic()).count() >= 3)
@@ -244,11 +244,7 @@ impl<'a> Judging<'a> {
 
     pub(super) fn parts(&self, hit: &TextSearchHit, request: &Request) -> Result<Parts> {
         let words = |text: Option<&str>| -> HashSet<String> {
-            text.and_then(search_key)
-                .iter()
-                .flat_map(|key| key.split_whitespace())
-                .map(str::to_string)
-                .collect()
+            text.map(search_words).into_iter().flatten().collect()
         };
         let record = &hit.record;
         let address = &record.address;
@@ -297,11 +293,7 @@ impl<'a> Judging<'a> {
                             .admin_context
                             .entries()
                             .iter()
-                            .filter(|entry| {
-                                entry.tiers.iter().any(|tier| {
-                                    matches!(tier, PlaceLayer::Region | PlaceLayer::SubRegion)
-                                })
-                            })
+                            .filter(|entry| entry.tiers.holds_region())
                             .map(|entry| entry.record_id)
                             .collect::<Vec<_>>()
                     })
@@ -348,10 +340,7 @@ impl<'a> Judging<'a> {
         };
         let mut districts = Vec::new();
         for entry in context.admin_context.entries() {
-            let region = entry
-                .tiers
-                .iter()
-                .any(|tier| matches!(tier, PlaceLayer::Region | PlaceLayer::SubRegion));
+            let region = entry.tiers.holds_region();
             let town = entry
                 .tiers
                 .iter()
@@ -418,13 +407,13 @@ pub(super) struct RecordAreas {
 
 impl RecordAreas {
     pub(super) fn add_region(&mut self, name: Option<&str>) {
-        if let Some(name) = normalized_for_match(name) {
+        if let Some(name) = name.and_then(search_key) {
             self.regions.push(name);
         }
     }
 
     pub(super) fn add_locality(&mut self, name: &str) {
-        if let Some(name) = normalized_for_match(Some(name)) {
+        if let Some(name) = search_key(name) {
             self.localities.push(name);
         }
     }

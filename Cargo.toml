@@ -18,16 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [lints.rust]
 # Every rustc warning is an error. Lints below can set their own level.
 warnings = { level = "deny", priority = -1 }
-dead_code = "deny"
 unreachable_pub = "deny"
-unused_imports = "deny"
-unused_variables = "deny"
-unused_mut = "deny"
-unused_assignments = "deny"
-unused_macros = "deny"
-unreachable_code = "deny"
-unreachable_patterns = "deny"
-unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "deny"
 
 [lints.clippy]
@@ -257,9 +248,6 @@ required-features = ["tui"]
 [dev-dependencies]
 # Used only by the in-crate router tests to drive the Router via `oneshot`.
 tower = { version = "0.5", features = ["util"] }
-# Holds a batch result's `response` as the bytes it was sent as, so the
-# contract tests compare it with its `GET` byte for byte.
-serde_json = { version = "1.0", features = ["raw_value"] }
 fs4 = "0.13.1"
 # Pauses the clock in the job event-order test, so an upload stall is
 # stepped to instead of waited for.

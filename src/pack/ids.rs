@@ -4,14 +4,13 @@ use std::{
     sync::Arc,
 };
 
-use memmap2::{Mmap, MmapMut};
+use memmap2::MmapMut;
 use ph::fmph::{GOBuildConf, GOFunction};
-use rayon::prelude::*;
 
 use crate::{
     container::{Bytes, Container},
     error::{Error, Result},
-    extsort::{ExternalSorter, Scratch, ScratchFile, Spill, flushed},
+    extsort::{ExternalSorter, Scratch, ScratchFile, Spill, flushed, mapped},
     memory::Budget,
     pack::{self, RowIndex},
     record::ObjectType,
@@ -85,15 +84,6 @@ impl std::borrow::Borrow<str> for RecordId<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct PackRow(RowIndex);
-
-impl PackRow {
-    pub fn index(self) -> RowIndex {
-        self.0
-    }
-}
-
 pub fn parse(id: &str) -> Result<Option<RecordId<'_>>> {
     let malformed =
         || Error::BadOptions(format!("{id:?} is no record id, such as osm:node:123").into());
@@ -148,7 +138,6 @@ pub fn add_to(
 }
 
 const LABEL: &str = "places-ids";
-const BLOCKS_PER_THREAD: u64 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Catalogued {
@@ -184,30 +173,20 @@ fn build(
     scratch: &Arc<Scratch>,
     mut ids: ExternalSorter<Catalogued>,
 ) -> Result<ScratchFile> {
-    let blocks = records.block_count();
-    let round = rayon::current_num_threads() as u64 * BLOCKS_PER_THREAD;
-    for first in (0..blocks).step_by(round.max(1) as usize) {
-        let read = (first..(first + round).min(blocks))
-            .into_par_iter()
-            .map(|block| {
-                Ok(records
-                    .block_ids(block)?
-                    .into_iter()
-                    .filter_map(|id| {
-                        Some(Catalogued {
-                            key: key(id.object_type, id.object_id)?,
-                            street: id.street,
-                            block,
-                        })
-                    })
-                    .collect::<Vec<_>>())
+    records.sort_blocks(&mut ids, |block| {
+        Ok(records
+            .block_ids(block)?
+            .into_iter()
+            .filter_map(|id| {
+                Some(Catalogued {
+                    key: key(id.object_type, id.object_id)?,
+                    street: id.street,
+                    block,
+                })
             })
-            .collect::<Result<Vec<_>>>()?;
-        for catalogued in read.into_iter().flatten() {
-            ids.push(catalogued)?;
-        }
-    }
-    let width = width(blocks).div_ceil(8).max(1) as usize;
+            .collect())
+    })?;
+    let width = width(records.block_count()).div_ceil(8).max(1) as usize;
     let mut keys = BufWriter::new(ScratchFile::create(scratch, LABEL, "places-ids.keys")?);
     let mut firsts = BufWriter::new(ScratchFile::create(scratch, LABEL, "places-ids.firsts")?);
     let mut more = BufWriter::new(ScratchFile::create(scratch, LABEL, "places-ids.more")?);
@@ -283,15 +262,6 @@ fn perfect_hash(keys: &[[u8; 8]]) -> GOFunction {
     GOFunction::from_slice_with_conf(keys, GOBuildConf::with_ct(Default::default(), 0))
 }
 
-fn mapped(file: &ScratchFile) -> Result<Option<Mmap>> {
-    if file.bytes() == 0 {
-        return Ok(None);
-    }
-    // SAFETY: a scratch file of this build, written and closed, that no one
-    // writes while it is mapped.
-    Ok(Some(unsafe { Mmap::map(&File::open(file.path())?) }?))
-}
-
 fn mapped_mut(file: &ScratchFile) -> Result<Option<MmapMut>> {
     if file.bytes() == 0 {
         return Ok(None);
@@ -354,11 +324,11 @@ impl Catalogue {
         })))
     }
 
-    pub fn find_id(&self, records: &records::Reader, id: &RecordId<'_>) -> Result<Vec<PackRow>> {
+    pub fn find_id(&self, records: &records::Reader, id: &RecordId<'_>) -> Result<Vec<RowIndex>> {
         let (object_type, object_id) = id.key();
         let found = self.find(records, object_type, object_id)?;
         let Some(requested) = id.gers else {
-            return Ok(found.into_iter().map(PackRow).collect());
+            return Ok(found);
         };
         let mut exact = Vec::new();
         for row in found {
@@ -370,7 +340,7 @@ impl Catalogue {
                     == Some(requested)
                     || poi.gers_aliases.contains(&requested))
             {
-                exact.push(PackRow(row));
+                exact.push(row);
             }
         }
         exact.sort_unstable();
@@ -434,14 +404,6 @@ impl Catalogue {
             .map(|id| id.record_id)
             .collect())
     }
-
-    pub fn len(&self) -> usize {
-        self.count
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
 }
 
 #[cfg(test)]
@@ -450,12 +412,12 @@ mod tests {
 
     use std::sync::LazyLock;
 
-    use crate::geo::point_geometry;
     use crate::{
+        http::test_records::{address, house, place, poi},
         pack::Reader,
         record::{
-            AddressComponents, AddressRecord, LocationPrecision, PlaceLayer, PlaceRecord,
-            PoiRecord, Record, RoadClass, SourceProvenance, StreetRecord,
+            PlaceLayer, PlaceRecord, PoiRecord, Record, RoadClass, SortedWayIds, SourceProvenance,
+            StreetRecord,
         },
         test_support::TempDir,
         util::geo::line_geometry,
@@ -520,39 +482,19 @@ mod tests {
 
     fn two_blocks_records() -> Vec<Record> {
         let district = SourceProvenance::osm(ObjectType::Way, 7);
-        let poi = |name: &str, source: SourceProvenance, lon: f64| -> Record {
-            PoiRecord {
-                alt_names: Vec::new(),
-                name: name.to_string(),
-                category: "historic:district".to_string(),
-                address: None,
-                geometry: point_geometry(lon, 43.0),
-                location_precision: LocationPrecision::Point,
-                source,
-                prominence: Default::default(),
-                wikidata: None,
-                brand: None,
-                details: None,
-                gers_aliases: Vec::new(),
-                aliases: Vec::new(),
-            }
-            .into()
-        };
-        let mut records = vec![poi("Historic District", district.clone(), -79.0)];
-        for index in 0..2_000 {
-            let source = SourceProvenance::osm(ObjectType::Node, i64::from(index) + 100_000);
-            records.push(poi("Old Mill", source, -78.0));
-        }
+        let mut records = vec![Record::Poi(PoiRecord {
+            source: district.clone(),
+            ..poi(7, "Historic District", "historic:district", [-79.0, 43.0])
+        })];
+        records.extend(
+            (100_000..102_000)
+                .map(|id| Record::Poi(poi(id, "Old Mill", "historic:district", [-78.0, 43.0]))),
+        );
         records.push(Record::Place(
             PlaceLayer::Neighbourhood,
             PlaceRecord {
-                alt_names: Vec::new(),
-                name: "Historic District".to_string(),
-                place_type: "neighbourhood".to_string(),
-                geometry: point_geometry(-79.0, 43.0),
                 source: district,
-                prominence: Default::default(),
-                wikidata: None,
+                ..place(7, "Historic District", "neighbourhood", [-79.0, 43.0])
             },
         ));
         records
@@ -561,61 +503,15 @@ mod tests {
     fn every_place_records() -> Vec<Record> {
         (0..300)
             .map(|index| {
-                let lon = 10.0 + f64::from(index) * 1e-4;
+                let id = i64::from(index) + 1;
+                let at = [10.0 + f64::from(index) * 1e-4, 50.0];
                 match index % 3 {
-                    0 => PoiRecord {
-                        alt_names: Vec::new(),
-                        name: format!("Cafe {index}"),
-                        category: "amenity:cafe".to_string(),
-                        address: None,
-                        geometry: point_geometry(lon, 50.0),
-                        location_precision: LocationPrecision::Point,
-                        source: SourceProvenance::osm(ObjectType::Node, i64::from(index) + 1),
-                        prominence: Default::default(),
-                        wikidata: None,
-                        brand: None,
-                        details: None,
-                        gers_aliases: Vec::new(),
-                        aliases: Vec::new(),
-                    }
-                    .into(),
+                    0 => Record::Poi(poi(id, &format!("Cafe {index}"), "amenity:cafe", at)),
                     1 => Record::Place(
                         PlaceLayer::Locality,
-                        PlaceRecord {
-                            alt_names: Vec::new(),
-                            name: format!("Town {index}"),
-                            place_type: "town".to_string(),
-                            geometry: point_geometry(lon, 50.0),
-                            source: SourceProvenance::osm(
-                                ObjectType::Relation,
-                                i64::from(index) + 1,
-                            ),
-                            prominence: Default::default(),
-                            wikidata: None,
-                        },
+                        place(id, &format!("Town {index}"), "town", at),
                     ),
-                    _ => AddressRecord {
-                        building: None,
-                        access: Vec::new(),
-                        disputed: false,
-                        street_postcodes: Vec::new(),
-                        address: AddressComponents {
-                            block_number_len: None,
-                            areas: Vec::new(),
-                            number: index.to_string(),
-                            street: Some("King Street".to_string()),
-                            place: None,
-                            unit: None,
-                            locality: None,
-                            region: None,
-                            postcode: None,
-                            country: None,
-                        },
-                        geometry: point_geometry(lon, 50.0),
-                        location_precision: LocationPrecision::Point,
-                        source: SourceProvenance::osm(ObjectType::Node, i64::from(index) + 1),
-                    }
-                    .into(),
+                    _ => Record::Address(house(id, at, address(&index.to_string(), "King Street"))),
                 }
             })
             .collect()
@@ -634,27 +530,20 @@ mod tests {
                 ]]),
                 representative_point: [lon, -36.85],
                 source: SourceProvenance::osm(ObjectType::Way, own),
-                other_ways: other_ways.into(),
+                other_ways: SortedWayIds::new(other_ways),
             })
         };
         let mut records = vec![
             street(700, vec![701, 702], 174.74),
-            PoiRecord {
-                alt_names: Vec::new(),
-                name: "Ponsonby Market".to_string(),
-                category: "amenity:marketplace".to_string(),
-                address: None,
-                geometry: point_geometry(174.7405, -36.85),
-                location_precision: LocationPrecision::Point,
+            Record::Poi(PoiRecord {
                 source: SourceProvenance::osm(ObjectType::Way, 701),
-                prominence: Default::default(),
-                wikidata: None,
-                brand: None,
-                details: None,
-                gers_aliases: Vec::new(),
-                aliases: Vec::new(),
-            }
-            .into(),
+                ..poi(
+                    701,
+                    "Ponsonby Market",
+                    "amenity:marketplace",
+                    [174.7405, -36.85],
+                )
+            }),
         ];
         for index in 0..100 {
             records.push(street(10_000 + index, Vec::new(), 175.0));

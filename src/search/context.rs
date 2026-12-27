@@ -57,10 +57,6 @@ impl Query for ContextTermQuery {
             bm25,
         }))
     }
-
-    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
-        visitor(&self.term, false);
-    }
 }
 
 struct ContextTermWeight {
@@ -101,13 +97,7 @@ impl Weight for ContextTermWeight {
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self
-            .context_scorer(reader, 1.0)?
-            .ok_or_else(|| does_not_match(doc))?;
-        if scorer.seek(doc) != doc {
-            return Err(does_not_match(doc));
-        }
-        Ok(Explanation::new("Area word", scorer.score()))
+        explain_match(self, reader, doc, "Area word")
     }
 }
 
@@ -201,11 +191,7 @@ impl Weight for ContextPrefixQuery {
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.seek(doc) != doc {
-            return Err(does_not_match(doc));
-        }
-        Ok(Explanation::new("Area word prefix", 1.0))
+        explain_match(self, reader, doc, "Area word prefix")
     }
 }
 
@@ -234,8 +220,19 @@ fn internal(error: &crate::Error) -> TantivyError {
     TantivyError::InternalError(error.to_string())
 }
 
-pub(super) fn does_not_match(doc: DocId) -> TantivyError {
-    TantivyError::InvalidArgument(format!("Document #({doc}) does not match"))
+pub(super) fn explain_match(
+    weight: &dyn Weight,
+    reader: &SegmentReader,
+    doc: DocId,
+    name: &'static str,
+) -> tantivy::Result<Explanation> {
+    let mut scorer = weight.scorer(reader, 1.0)?;
+    if scorer.seek(doc) != doc {
+        return Err(TantivyError::InvalidArgument(format!(
+            "Document #({doc}) does not match"
+        )));
+    }
+    Ok(Explanation::new(name, scorer.score()))
 }
 
 struct Bits {
@@ -494,14 +491,17 @@ mod tests {
             ("z", 50),
             ("", 3),
         ] {
-            let mut theirs = PhrasePrefixQuery::new(vec![fixture.term(prefix)]);
-            theirs.set_max_expansions(expansions);
-            let ours = ContextPrefixQuery::new(
-                Arc::clone(&fixture.postings),
-                &fixture.term(prefix),
-                expansions,
-            );
-            fixture.same([Box::new(theirs), Box::new(ours)]);
+            let pair = || -> [Box<dyn Query>; 2] {
+                let mut theirs = PhrasePrefixQuery::new(vec![fixture.term(prefix)]);
+                theirs.set_max_expansions(expansions);
+                let ours = ContextPrefixQuery::new(
+                    Arc::clone(&fixture.postings),
+                    &fixture.term(prefix),
+                    expansions,
+                );
+                [Box::new(theirs), Box::new(ours)]
+            };
+            fixture.same(pair());
             let must = |query: Box<dyn Query>| -> Box<dyn Query> {
                 Box::new(BooleanQuery::new(vec![
                     (Occur::Must, query),
@@ -514,16 +514,7 @@ mod tests {
                     ),
                 ]))
             };
-            let mut theirs = PhrasePrefixQuery::new(vec![fixture.term(prefix)]);
-            theirs.set_max_expansions(expansions);
-            fixture.same([
-                must(Box::new(theirs)),
-                must(Box::new(ContextPrefixQuery::new(
-                    Arc::clone(&fixture.postings),
-                    &fixture.term(prefix),
-                    expansions,
-                ))),
-            ]);
+            fixture.same(pair().map(must));
         }
     }
 

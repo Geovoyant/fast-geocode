@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, HashMap};
 use crate::{
     builder::report::CandidateIssue,
     record::{ObjectType, Record, RoadClass, SortedWayIds, SourceProvenance, StreetRecord},
-    util::geo::haversine_m,
-    util::geo::{METRES_PER_DEGREE, line_geometry, line_parts},
+    util::{
+        geo::{METRES_PER_DEGREE, haversine_m, line_geometry, line_parts},
+        unions::Unions,
+    },
 };
 
 use super::{
@@ -94,13 +96,6 @@ pub(crate) fn emit_street(
 pub(crate) const JOIN_GAP_M: f64 = 50.0;
 
 pub(crate) fn join_ways(mut ways: Vec<StreetRecord>) -> Vec<StreetRecord> {
-    fn root(parent: &mut [usize], mut way: usize) -> usize {
-        while parent[way] != way {
-            parent[way] = parent[parent[way]];
-            way = parent[way];
-        }
-        way
-    }
     if ways.len() < 2 {
         return ways;
     }
@@ -138,7 +133,7 @@ pub(crate) fn join_ways(mut ways: Vec<StreetRecord>) -> Vec<StreetRecord> {
             grid.entry(cell(*point)).or_default().push((way, *point));
         }
     }
-    let mut parent = (0..ways.len()).collect::<Vec<_>>();
+    let mut unions = Unions((0..ways.len()).collect());
     for (way, points) in lines.iter().enumerate() {
         for end in [points.first(), points.last()].into_iter().flatten() {
             let (x, y) = cell(*end);
@@ -147,28 +142,20 @@ pub(crate) fn join_ways(mut ways: Vec<StreetRecord>) -> Vec<StreetRecord> {
                     if *other != way
                         && haversine_m(end[0], end[1], point[0], point[1]) <= JOIN_GAP_M
                     {
-                        let (left, right) = (root(&mut parent, way), root(&mut parent, *other));
-                        parent[left.max(right)] = left.min(right);
+                        unions.connect(way, *other);
                     }
                 }
             }
         }
     }
-    let mut streets = Vec::<(usize, Vec<usize>)>::new();
-    let mut street_of = HashMap::<usize, usize>::new();
+    let mut streets = BTreeMap::<usize, Vec<usize>>::new();
     for way in 0..ways.len() {
-        let first = root(&mut parent, way);
-        if let Some(&at) = street_of.get(&first) {
-            streets[at].1.push(way);
-        } else {
-            street_of.insert(first, streets.len());
-            streets.push((first, vec![way]));
-        }
+        streets.entry(unions.root(way)).or_default().push(way);
     }
     let mut ways = ways.into_iter().map(Some).collect::<Vec<_>>();
     streets
-        .into_iter()
-        .map(|(_, members)| {
+        .into_values()
+        .map(|members| {
             join(
                 members
                     .into_iter()

@@ -1,4 +1,7 @@
-use crate::{api::LonLat, util::geo::haversine_m};
+use crate::{
+    api::LonLat,
+    util::geo::{haversine_m, longitude_delta},
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Malformed;
@@ -155,10 +158,6 @@ impl Corridor {
         }
         best.filter(|reach| reach.off_m <= self.width_m)
     }
-}
-
-pub(crate) fn longitude_delta(from: f64, to: f64) -> f64 {
-    (to - from + 180.0).rem_euclid(360.0) - 180.0
 }
 
 fn nearest_share(start: LonLat, end: LonLat, point: LonLat) -> f64 {

@@ -1,12 +1,9 @@
-import subprocess
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
-import tree_sitter_rust
-from tree_sitter import Language, Parser
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from comment_lint import PARSER, Problem, run, text
 
-PARSER = Parser(Language(tree_sitter_rust.language()))
 BUILT_ONLY_IN = {
     "Error::IoPath": (
         "src/error.rs",
@@ -14,20 +11,6 @@ BUILT_ONLY_IN = {
     ),
 }
 PATTERN_MACROS = {"matches"}
-
-
-@dataclass(frozen=True)
-class Problem:
-    path: str
-    line: int
-    message: str
-
-    def __str__(self):
-        return f"{self.path}:{self.line}: {self.message}"
-
-
-def text(node):
-    return node.text.decode("utf-8", errors="replace")
 
 
 def last_segment(path):
@@ -97,21 +80,5 @@ def lint(root, paths):
     return problems
 
 
-def tracked(root):
-    output = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "*.rs"])
-    return [path for path in output.decode().split("\0") if path]
-
-
-def main(argv):
-    root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"]).decode().strip())
-    problems = lint(root, argv or tracked(root))
-    for problem in problems:
-        print(problem)
-    if problems:
-        print(f"\n{len(problems)} value(s) built by hand; build each with the helper its line names.", file=sys.stderr)
-        return 1
-    return 0
-
-
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(run(lint, "value(s) built by hand; build each with the helper its line names.", sys.argv[1:]))

@@ -3,7 +3,7 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 
-from . import fetch
+from . import fetch, unzip
 
 SOURCE = {
     "register": "BeST Address",
@@ -31,11 +31,7 @@ LANGUAGES = ("nl", "fr", "de")
 
 def download(cache):
     archive, _ = fetch(SOURCE["url"], cache / "best-full-latest.zip")
-    inner = cache / "full"
-    if not inner.is_dir():
-        inner.mkdir()
-        with zipfile.ZipFile(archive) as zipped:
-            zipped.extractall(inner)
+    inner = unzip(archive, cache / "full")
     dates = {}
     for path in inner.glob("*Address*.zip"):
         region, date = re.fullmatch(r"([A-Za-z]+)Address(\d{8})\.zip", path.name).groups()

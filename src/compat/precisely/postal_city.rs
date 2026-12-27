@@ -5,11 +5,11 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BODY_NOT_VALID, Failure, INVALID_REQUEST, Preferences, country_code, found_status, given,
+    BODY_NOT_VALID, Failure, INVALID_REQUEST, Preferences, country_code, found_status,
     invalid_request, read_json,
     result::{AdminField, CountryField, Feature, Product, SimpleFeature},
 };
-use crate::compat::{Args, VendorError, native};
+use crate::compat::{Args, VendorError, given, native};
 use crate::http::server::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -161,14 +161,10 @@ pub(super) async fn postal_city(
     let collection = native::autocomplete(&state, args)
         .await
         .map_err(|problem| Failure::of(&problem, Some(country)).into_error(problem))?;
-    let features = collection
+    let predictions = collection
         .features
         .iter()
-        .map(Feature::from)
-        .collect::<Vec<_>>();
-    let predictions = features
-        .iter()
-        .map(|feature| prediction(feature, kind))
+        .map(|feature| prediction(&Feature::from(feature), kind))
         .collect::<Vec<_>>();
     Ok(Json(PostalCityResponse {
         response: Predictions {

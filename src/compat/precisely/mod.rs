@@ -18,69 +18,44 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 
 use super::VendorError;
-use crate::{http::problem::Problem, http::server::AppState};
+use crate::{http::problem::Problem, http::server::AppState, util::fold::search_key};
 
 pub(crate) use bulk::sweep;
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
-        .route("/v1/geocode", post(realtime::geocode).fallback(not_found))
-        .route(
-            "/v1/reverse-geocode",
-            post(realtime::reverse).fallback(not_found),
-        )
-        .route("/v1/lookup", post(realtime::lookup).fallback(not_found))
-        .route("/v1/verify", post(realtime::verify).fallback(not_found))
-        .route(
-            "/v1/autocomplete",
-            post(realtime::autocomplete).fallback(not_found),
-        )
-        .route(
-            "/v1/express-autocomplete",
-            post(realtime::autocomplete).fallback(not_found),
-        )
+        .route("/v1/geocode", post(realtime::geocode))
+        .route("/v1/reverse-geocode", post(realtime::reverse))
+        .route("/v1/lookup", post(realtime::lookup))
+        .route("/v1/verify", post(realtime::verify))
+        .route("/v1/autocomplete", post(realtime::autocomplete))
+        .route("/v1/express-autocomplete", post(realtime::autocomplete))
         .route(
             "/v2/express-autocomplete",
-            post(realtime::express_autocomplete_v2).fallback(not_found),
+            post(realtime::express_autocomplete_v2),
         )
         .route(
             "/v1/autocomplete/postal-city",
-            post(postal_city::postal_city).fallback(not_found),
+            post(postal_city::postal_city),
         )
         .route(
             "/v1/explain-addresscode",
-            post(explain::explain_addresscode).fallback(not_found),
+            post(explain::explain_addresscode),
         )
-        .route(
-            "/v1/proximity-search",
-            post(proximity::proximity_search).fallback(not_found),
-        )
-        .route(
-            "/v2/files/upload-url",
-            post(bulk::upload_url).fallback(not_found),
-        )
-        .route("/v2/files", get(bulk::list_files).fallback(not_found))
-        .route(
-            "/v2/files/{file_id}",
-            delete(bulk::delete_file).fallback(not_found),
-        )
-        .route(
-            "/v2/files/{file_id}/content",
-            put(bulk::put_content).fallback(not_found),
-        )
-        .route("/v2/bulk-geocode", post(bulk::geocode).fallback(not_found))
-        .route("/v2/bulk-verify", post(bulk::verify).fallback(not_found))
-        .route("/v2/bulk/jobs", get(bulk::list_jobs).fallback(not_found))
+        .route("/v1/proximity-search", post(proximity::proximity_search))
+        .route("/v2/files/upload-url", post(bulk::upload_url))
+        .route("/v2/files", get(bulk::list_files))
+        .route("/v2/files/{file_id}", delete(bulk::delete_file))
+        .route("/v2/files/{file_id}/content", put(bulk::put_content))
+        .route("/v2/bulk-geocode", post(bulk::geocode))
+        .route("/v2/bulk-verify", post(bulk::verify))
+        .route("/v2/bulk/jobs", get(bulk::list_jobs))
         .route(
             "/v2/bulk/jobs/{job_id}",
-            get(bulk::job_status)
-                .delete(bulk::cancel_job)
-                .fallback(not_found),
+            get(bulk::job_status).delete(bulk::cancel_job),
         )
-        .route(
-            "/v2/bulk/jobs/{job_id}/output",
-            get(bulk::output).fallback(not_found),
-        )
+        .route("/v2/bulk/jobs/{job_id}/output", get(bulk::output))
+        .method_not_allowed_fallback(not_found)
         .fallback(not_found)
 }
 
@@ -227,10 +202,6 @@ fn country_code(country: &str) -> String {
     country.to_string()
 }
 
-fn given(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| !value.is_empty())
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Preferences {
@@ -295,9 +266,13 @@ impl FilterBias {
         fields.iter().any(|(field, wanted)| {
             let wanted = wanted.value.trim();
             match field.as_str() {
-                "city" => city.is_some_and(|city| city.eq_ignore_ascii_case(wanted)),
+                "city" => city.is_some_and(|city| search_key(city) == search_key(wanted)),
                 "postalCode" => {
-                    !wanted.is_empty() && postcode.is_some_and(|code| code.starts_with(wanted))
+                    !wanted.is_empty()
+                        && postcode.is_some_and(|code| {
+                            code.get(..wanted.len())
+                                .is_some_and(|start| start.eq_ignore_ascii_case(wanted))
+                        })
                 }
                 _ => false,
             }
@@ -378,6 +353,14 @@ impl DistanceUnit {
             Self::Kilometer => 1000.0,
         }
     }
+
+    fn metres_in(self, distance: f64) -> Result<f64, VendorError> {
+        if distance.is_finite() && distance > 0.0 {
+            Ok(distance * self.metres())
+        } else {
+            Err(invalid_request("Invalid value for distance (DIS-LI-1018)"))
+        }
+    }
 }
 
 const DEFAULT_MAX_RESULTS: i64 = 1;
@@ -393,11 +376,8 @@ impl Preferences {
         let Some(distance) = &self.distance else {
             return Ok(None);
         };
-        if !(distance.value.is_finite() && distance.value > 0.0) {
-            return Err(invalid_request("Invalid value for distance (DIS-LI-1018)"));
-        }
         let unit = distance.distance_unit.unwrap_or(DistanceUnit::Meter);
-        Ok(Some(distance.value * unit.metres()))
+        unit.metres_in(distance.value).map(Some)
     }
 
     fn origin(&self) -> Result<Option<[f64; 2]>, VendorError> {

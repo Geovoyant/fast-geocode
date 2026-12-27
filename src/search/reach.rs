@@ -5,11 +5,13 @@ use crate::{error::Result, record::Layer, util::geo::haversine_m};
 use crate::{
     country::CountryCode,
     pack::{Reader, RowIndex},
+    text_index::FAMED_LAYERS,
 };
 
 use super::{
     BIAS_BANDS, TextAutocompleteOptions, TextSearchHit, TextSearcher, autocomplete_number,
-    autocomplete_query_tokens, name_starts_as, search_key,
+    autocomplete_query_tokens, name_starts_as, names_of, rank_window::band, search_key,
+    search_words,
 };
 
 pub(super) const REACH_BANDS_M: [f64; 7] = [
@@ -53,13 +55,6 @@ pub(super) fn reach_band(importance: u8) -> usize {
         .unwrap_or(REACH_BANDS_M.len())
 }
 
-fn distance_band(distance_m: f64) -> usize {
-    REACH_BANDS_M
-        .iter()
-        .position(|band| distance_m <= *band)
-        .unwrap_or(REACH_BANDS_M.len())
-}
-
 fn is_branch_category(category: &str) -> bool {
     category.starts_with("shop:") && category != "shop:mall"
         || [
@@ -80,16 +75,7 @@ pub(super) fn is_famed(layer: &str) -> bool {
 }
 
 pub(super) fn is_place(layer: &str) -> bool {
-    [
-        Layer::Country,
-        Layer::Region,
-        Layer::District,
-        Layer::Locality,
-        Layer::Neighbourhood,
-        Layer::Place,
-    ]
-    .iter()
-    .any(|place| place.as_str() == layer)
+    FAMED_LAYERS.iter().any(|place| place.as_str() == layer)
 }
 
 pub(crate) fn ranks(options: &TextAutocompleteOptions) -> bool {
@@ -131,10 +117,15 @@ pub(crate) fn rank(
     let typed = tokens.join(" ");
     let width = super::typed_width(&typed);
     let mut around = Vec::new();
+    let mut home_names = Vec::new();
     for &id in &caller.areas {
         let summary = pack.record_summary(id)?;
-        let own = std::iter::once(summary.name.as_str())
+        let names = std::iter::once(summary.name.as_str())
             .chain(pack.language_names(id))
+            .collect::<Vec<_>>();
+        home_names.extend(names.iter().filter_map(|name| super::name_words(name)));
+        let own = names
+            .iter()
             .any(|name| name_starts_as(name, &tokens, false));
         if own {
             let hit = TextSearchHit::of_record(id, summary);
@@ -142,14 +133,6 @@ pub(crate) fn rank(
                 around.push(hit);
             }
         }
-    }
-    let mut home_names = Vec::new();
-    for &id in &caller.areas {
-        home_names.extend(
-            std::iter::once(pack.record_summary(id)?.name)
-                .chain(pack.language_names(id).map(str::to_string))
-                .filter_map(|name| super::name_words(&name)),
-        );
     }
     let mut seen = HashSet::new();
     let hits = hits
@@ -468,39 +451,34 @@ fn fame_ordered(mut famed: Vec<Ranked>) -> impl Iterator<Item = Ranked> {
 }
 
 pub(super) fn names_in_order(name: &str, tokens: &[String]) -> bool {
+    if tokens.len() < 2 {
+        return false;
+    }
     let Some(name) = super::name_words(name) else {
         return false;
     };
     let mut words = name.split_whitespace();
-    let last = tokens.len().saturating_sub(1);
-    tokens.len() > 1
-        && tokens
-            .iter()
-            .enumerate()
-            .all(|(at, typed)| words.any(|word| super::types_word(typed, word, at == last)))
+    let last = tokens.len() - 1;
+    tokens
+        .iter()
+        .enumerate()
+        .all(|(at, typed)| words.any(|word| super::types_word(typed, word, at == last)))
 }
 
 fn named_then_placed(names: &[&str], label: &str, areas: &[String], tokens: &[String]) -> bool {
-    let words = |text: &str| {
-        search_key(text)
-            .map(|key| {
-                key.split_whitespace()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    };
+    if tokens.len() < 2 {
+        return false;
+    }
     let named = names
         .iter()
-        .flat_map(|name| words(name))
+        .flat_map(|name| search_words(name))
         .collect::<Vec<_>>();
-    let mut placed = words(label);
-    placed.extend(areas.iter().flat_map(|area| words(area)));
-    let last = tokens.len().saturating_sub(1);
-    tokens.len() > 1
-        && named
-            .iter()
-            .any(|word| super::types_word(&tokens[0], word, false))
+    let mut placed = search_words(label);
+    placed.extend(areas.iter().flat_map(|area| search_words(area)));
+    let last = tokens.len() - 1;
+    named
+        .iter()
+        .any(|word| super::types_word(&tokens[0], word, false))
         && tokens.iter().enumerate().all(|(at, typed)| {
             named
                 .iter()
@@ -528,6 +506,8 @@ fn merge_items(pack: &Reader, ranked: Vec<Ranked>) -> Result<Vec<Ranked>> {
             held.own_whole |= entry.own_whole;
             held.tier = held.tier.max(entry.tier);
             held.fame = held.fame.max(entry.fame);
+            held.depth = held.depth.min(entry.depth);
+            held.weak = held.weak.filter(|_| held.tier == Tier::Out);
             continue 'entries;
         }
         kept.push((entry, entry_item));
@@ -597,12 +577,11 @@ fn twin(
         return Ok(None);
     }
     let names = |hit: &TextSearchHit| -> Result<HashSet<String>> {
-        let alt_names = alt_names(pack, hit.record_id)?;
-        Ok(std::iter::once(hit.record.name.as_str())
-            .chain(pack.language_names(hit.record_id))
-            .chain(alt_names.iter().map(String::as_str))
-            .filter_map(search_key)
-            .collect())
+        Ok(HashSet::from_iter(names_of(
+            pack,
+            hit.record_id,
+            &hit.record.name,
+        )?))
     };
     if names(district)?.is_disjoint(&names(locality)?) {
         return Ok(None);
@@ -674,7 +653,7 @@ pub(super) fn reaches(importance: u8, distance_m: f64) -> bool {
 fn reach_tier(importance: u8, distance: Option<f64>, same_country: bool) -> Tier {
     let reach = reach_band(importance);
     let at = match distance {
-        Some(distance) => distance_band(distance) + usize::from(!same_country),
+        Some(distance) => band(&REACH_BANDS_M, distance) + usize::from(!same_country),
         None => REACH_BANDS_M.len(),
     }
     .min(REACH_BANDS_M.len());
@@ -713,6 +692,76 @@ mod tests {
     }
 
     #[test]
+    fn a_town_merged_with_its_district_keeps_its_place_whichever_came_first() {
+        use crate::record::{
+            ObjectType, PlaceLayer, PlaceRecord, Prominence, Record, SourceProvenance,
+        };
+        use crate::search::Caller;
+        use crate::search::test_corpus::{chain, corpus, place_record};
+
+        let mut areas = Vec::new();
+        let dir = corpus("merged-town-depth", |writer| {
+            let mut add = |layer, name, id, parents: &[(PlaceLayer, RowIndex)]| {
+                let source = SourceProvenance::osm(ObjectType::Relation, id);
+                let record = Record::Place(
+                    layer,
+                    PlaceRecord {
+                        prominence: Prominence {
+                            importance: 100,
+                            linked: true,
+                            languages: 10,
+                        },
+                        ..place_record(name, "boundary", [-79.4, 43.6], source)
+                    },
+                );
+                let context = (!parents.is_empty()).then(|| chain(parents)).flatten();
+                let row = writer.add(&record, context).expect("place");
+                areas.push(row);
+                row
+            };
+            let district = add(PlaceLayer::District, "Harrow", 1, &[]);
+            let town = add(
+                PlaceLayer::Locality,
+                "Harrow",
+                2,
+                &[(PlaceLayer::District, district)],
+            );
+            add(
+                PlaceLayer::Neighbourhood,
+                "Harrowgate",
+                3,
+                &[
+                    (PlaceLayer::District, district),
+                    (PlaceLayer::Locality, town),
+                ],
+            );
+        });
+        let searcher = TextSearcher::open(&dir).expect("searcher");
+        let caller = Caller {
+            areas: areas.clone(),
+            ..Caller::default()
+        };
+        let [district, town, neighbourhood] = areas[..] else {
+            panic!("three places");
+        };
+        for order in [
+            [district, town, neighbourhood],
+            [town, district, neighbourhood],
+        ] {
+            let hits = order
+                .iter()
+                .map(|&id| {
+                    TextSearchHit::of_record(id, searcher.pack.record_summary(id).expect("summary"))
+                })
+                .collect();
+            let options = TextAutocompleteOptions::new("harr", 5);
+            let found = rank(&searcher, &options, hits, Vec::new(), &caller, 5).expect("rank");
+            let found = found.iter().map(|hit| hit.record_id).collect::<Vec<_>>();
+            assert_eq!(found, [town, neighbourhood], "{order:?}");
+        }
+    }
+
+    #[test]
     fn a_shop_or_cafe_is_a_branch_and_a_monument_is_not() {
         assert!(is_branch_category("shop:supermarket"));
         assert!(is_branch_category("amenity:cafe"));
@@ -722,19 +771,14 @@ mod tests {
     }
 
     #[test]
-    fn a_place_better_known_reaches_farther() {
-        assert_eq!(reach_band(77), 0);
-        assert_eq!(reach_band(114), 3);
-        assert_eq!(reach_band(144), 6);
-        assert_eq!(reach_band(150), REACH_BANDS_M.len());
-    }
-
-    #[test]
     fn a_caller_deep_inside_a_places_reach_is_at_home() {
         assert_eq!(reach_tier(144, Some(168_000.0), false), Tier::Home);
         assert_eq!(reach_tier(144, Some(650_000.0), false), Tier::Reach);
         assert_eq!(reach_tier(143, Some(650_000.0), true), Tier::Home);
-        assert_eq!(reach_tier(77, Some(600_000.0), true), Tier::Out);
+        assert_eq!(reach_tier(77, Some(40_000.0), true), Tier::Reach);
+        assert_eq!(reach_tier(77, Some(60_000.0), true), Tier::Out);
+        assert_eq!(reach_tier(114, Some(450_000.0), true), Tier::Reach);
+        assert_eq!(reach_tier(114, Some(600_000.0), true), Tier::Out);
         assert_eq!(reach_tier(150, Some(17_000_000.0), false), Tier::Reach);
         assert_eq!(reach_tier(169, Some(5_570_000.0), false), Tier::Reach);
         assert_eq!(reach_tier(169, None, false), Tier::Reach);

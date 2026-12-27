@@ -13,7 +13,6 @@
         "area_evidence": {
           "country": {
             "ambiguous": false,
-            "margin_m": null,
             "source": "atom"
           },
           "locality": {

@@ -353,19 +353,6 @@ pub(super) fn reserve(
     )))
 }
 
-pub fn build(input: &Path, output: &Path, date: Option<&str>) -> Result<()> {
-    build_verified(input, output, date, 0)
-}
-
-pub fn build_verified(
-    input: &Path,
-    output: &Path,
-    date: Option<&str>,
-    verify_points: u64,
-) -> Result<()> {
-    build_from(input, output, date, verify_points, None, None)
-}
-
 pub fn build_from(
     input: &Path,
     output: &Path,
@@ -463,12 +450,7 @@ fn build_with_options(
     } = osmium::gather(input, work, &scratch, &progress)?;
     let original = candidates
         .iter()
-        .map(|candidate| {
-            let required = candidate.is_administrative()
-                && (major_tier(candidate.layer().as_str())
-                    || candidate.subdivision_code().is_some());
-            (candidate.atom_source_name(), required)
-        })
+        .map(|candidate| (candidate.atom_source_name(), is_major(candidate)))
         .collect::<BTreeMap<_, _>>();
     let unmatched_levels = assign_layers_by_containment(&mut candidates, &shapes);
     for candidate in &mut candidates {
@@ -702,8 +684,9 @@ impl Continuity {
     }
 }
 
-pub(super) fn read_atom_block(compressed: &[u8], decoded_bytes: u64) -> Result<AtomBlock> {
-    frame::decode(compressed, decoded_bytes)
+fn is_major(area: &BoundaryCandidate) -> bool {
+    area.is_administrative()
+        && (major_tier(area.layer().as_str()) || area.subdivision_code().is_some())
 }
 
 fn write_asset(
@@ -790,7 +773,7 @@ fn write_asset(
             let [west, south, east, north] = cell_box(first);
             let lon = i32::midpoint(west, east);
             let lat = i32::midpoint(south, north);
-            let decoded = read_atom_block(&compressed, encoded.decoded)?;
+            let decoded = frame::decode(&compressed, encoded.decoded)?;
             let source_ids = |rows: Option<Vec<&BoundaryCandidate>>| {
                 rows.map(|areas| {
                     areas
@@ -843,8 +826,6 @@ fn write_asset(
                 });
             }
             let part = part.as_mut().expect("a block has an open data part");
-            let mut block_sha = Sha256::new(&SHA256);
-            block_sha.update(&compressed);
             part.sha.update(&compressed);
             part.file
                 .write_all(&compressed)
@@ -855,7 +836,7 @@ fn write_asset(
                 offset: part.bytes,
                 bytes,
                 decoded_bytes: encoded.decoded,
-                sha256: pinned::hex(block_sha),
+                sha256: pinned::sha256_hex(&compressed),
             });
             part.bytes += bytes;
             Ok(decoded)
@@ -875,10 +856,7 @@ fn write_asset(
         } else {
             let id = candidate.atom_source_name();
             let cause = "the repaired outline covers no atom".to_string();
-            if candidate.is_administrative()
-                && (major_tier(candidate.layer().as_str())
-                    || candidate.subdivision_code().is_some())
-            {
+            if is_major(candidate) {
                 report.missing_major.insert(id.clone(), cause.clone());
             }
             report.omitted.insert(id, cause);
@@ -902,18 +880,18 @@ fn write_asset(
     index_file
         .write_all(&bytes)
         .at("failed to write", &index_path)?;
-    let mut index_sha = Sha256::new(&SHA256);
-    index_sha.update(&bytes);
-    writeln!(sums_file, "{}  {index_name}", pinned::hex(index_sha))
+    writeln!(sums_file, "{}  {index_name}", pinned::sha256_hex(&bytes))
         .at("failed to write", &sums_path)?;
     let report_bytes = serde_json::to_vec_pretty(&report)?;
     report_file
         .write_all(&report_bytes)
         .at("failed to write", &report_path)?;
-    let mut report_sha = Sha256::new(&SHA256);
-    report_sha.update(&report_bytes);
-    writeln!(sums_file, "{}  {report_name}", pinned::hex(report_sha))
-        .at("failed to write", &sums_path)?;
+    writeln!(
+        sums_file,
+        "{}  {report_name}",
+        pinned::sha256_hex(&report_bytes)
+    )
+    .at("failed to write", &sums_path)?;
     parts.push((report_file, report_path));
     publish_asset((sums_file, sums_path), parts, (index_file, index_path))?;
     let data_bytes: u64 = index.parts.iter().sum();

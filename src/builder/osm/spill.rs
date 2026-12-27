@@ -13,7 +13,7 @@ use crate::{
         AddressComponents, AddressRecord, Brand, Building, Contact, DerivedSourceProvenance,
         InterpolationAddressComponents, InterpolationRange, InterpolationRecord, Layer,
         LocationPrecision, ObjectType, PlaceRecord, PoiDetails, PoiRecord, PostcodeRecord,
-        Prominence, Record, RoadClass, SourceProvenance, StreetRecord,
+        Prominence, Record, RoadClass, SortedWayIds, SourceProvenance, StreetRecord,
     },
     util::{
         codec::{
@@ -21,13 +21,15 @@ use crate::{
             get_opt_string, get_string, get_u8, get_u32, get_u64, put_bytes, put_delta,
             put_entrances, put_front, put_i64, put_opt_extent, put_opt_str, put_str, put_u64,
         },
-        geo::line_parts,
+        geo::{COORDINATE_SCALE, line_parts},
     },
 };
 
-use super::{book::Entry, boundary::ContextOrigin, checkpoint::put_f64};
-
-const COORDINATE_SCALE: f64 = 10_000_000.0;
+use super::{
+    book::Entry,
+    boundary::{ContextOrigin, object_type_code, object_type_of},
+    checkpoint::{get_f64, put_f64},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WayKind {
@@ -466,21 +468,11 @@ impl PendingAddress {
         put_bytes(out, &self.order[shared.unwrap_or(0)..]);
     }
 
-    fn encode_rest(&self, previous: Option<&Self>, out: &mut Vec<u8>) {
-        self.encode_order(previous, out);
-        self.encode_payload(out);
-    }
-
     fn encode_payload(&self, out: &mut Vec<u8>) {
         put_u64(out, self.street_len as u64);
         put_u64(out, self.group_len as u64);
         put_u64(out, self.seq);
-        let kind = match self.source.object_type {
-            ObjectType::Node => 0,
-            ObjectType::Way => 1,
-            ObjectType::Relation => 2,
-            ObjectType::Row => 3,
-        };
+        let kind = object_type_code(self.source.object_type);
         let precision = match self.precision {
             LocationPrecision::Point => 0,
             LocationPrecision::Centroid => 4,
@@ -513,10 +505,6 @@ impl PendingAddress {
         }
     }
 
-    fn decode_rest(previous: Option<&Self>, input: &mut &[u8]) -> Result<Self> {
-        Self::decode_with_payload(previous, input).map(|(address, _)| address)
-    }
-
     fn decode_with_payload<'a>(
         previous: Option<&Self>,
         input: &mut &'a [u8],
@@ -546,12 +534,7 @@ impl PendingAddress {
         Fields::parse(&order)?;
         let seq = get_u64(input)?;
         let kind = get_u8(input)?;
-        let object_type = match kind & 3 {
-            0 => ObjectType::Node,
-            1 => ObjectType::Way,
-            2 => ObjectType::Relation,
-            _ => ObjectType::Row,
-        };
+        let object_type = object_type_of(kind & 3)?;
         let object_id = get_i64(input)?;
         let dataset = match object_type {
             ObjectType::Row => u32::try_from(get_u64(input)?)?,
@@ -781,11 +764,12 @@ impl Entry for Lent {}
 
 impl Entry for PendingAddress {
     fn encode_following(&self, previous: Option<&Self>, out: &mut Vec<u8>) {
-        self.encode_rest(previous, out);
+        self.encode_order(previous, out);
+        self.encode_payload(out);
     }
 
     fn decode_following(previous: Option<&Self>, input: &mut &[u8]) -> Result<Self> {
-        Self::decode_rest(previous, input)
+        Self::decode_with_payload(previous, input).map(|(address, _)| address)
     }
 }
 
@@ -820,7 +804,7 @@ fn decode_compact_point(input: &mut &[u8]) -> Result<[f64; 2]> {
     let mut point = [0.0; 2];
     for (index, value) in point.iter_mut().enumerate() {
         *value = match (kinds >> (2 * index)) & 3 {
-            0 => get_spilled_f64(input)?,
+            0 => get_f64(input)?,
             1 => get_i64(input)? as f64 / COORDINATE_SCALE,
             2 => 1e-9 * (get_i64(input)? * 100) as f64,
             _ => return Err(Error::Decode("unknown spilled point")),
@@ -1051,11 +1035,11 @@ impl Ord for PendingAddress {
 
 impl Spill for PendingAddress {
     fn encode(&self, out: &mut Vec<u8>) {
-        self.encode_rest(None, out);
+        self.encode_following(None, out);
     }
 
     fn decode(input: &mut &[u8]) -> Result<Self> {
-        Self::decode_rest(None, input)
+        Self::decode_following(None, input)
     }
 
     fn range_key(&self) -> Option<[u8; 8]> {
@@ -1298,7 +1282,7 @@ pub(super) fn put_strs(out: &mut Vec<u8>, values: &[String]) {
     }
 }
 
-fn get_strings(input: &mut &[u8]) -> Result<Vec<String>> {
+pub(super) fn get_strings(input: &mut &[u8]) -> Result<Vec<String>> {
     let count = get_u64(input)?;
     if count > input.len() as u64 {
         return Err(Error::Decode("spilled string list is truncated"));
@@ -1468,9 +1452,7 @@ pub(super) fn decode_record(input: &mut &[u8]) -> Result<Record> {
                     opening_hours: get_opt_string(input)?,
                     extent: get_opt_extent(input)?,
                     access: get_entrances(input)?,
-                    cuisine: (0..get_u64(input)?)
-                        .map(|_| get_string(input))
-                        .collect::<crate::error::Result<Vec<_>>>()?,
+                    cuisine: get_strings(input)?,
                 }
                 .kept(),
                 source: decode_source(input)?,
@@ -1519,17 +1501,12 @@ pub(super) fn decode_record(input: &mut &[u8]) -> Result<Record> {
                 if count > input.len() as u64 {
                     return Err(Error::Decode("spilled street's ways are truncated"));
                 }
-                (0..count)
-                    .map(|_| get_i64(input))
-                    .collect::<Result<Vec<_>>>()?
-                    .into()
+                SortedWayIds::new((0..count).map(|_| get_i64(input)).collect::<Result<_>>()?)
             },
         }),
         Layer::Postcode => Record::Postcode(PostcodeRecord {
             postcode: get_string(input)?,
-            country: u16::try_from(get_u64(input)?)
-                .ok()
-                .and_then(CountryCode::from_u16),
+            country: CountryCode::from_stored(get_u64(input)?)?,
             source: DerivedSourceProvenance::osm_address_records(get_u64(input)?),
             geometry: decode_geometry(input)?,
         }),
@@ -1609,12 +1586,7 @@ fn decode_precision(input: &mut &[u8]) -> Result<LocationPrecision> {
 }
 
 fn encode_source(out: &mut Vec<u8>, source: &SourceProvenance) {
-    out.push(match source.object_type {
-        ObjectType::Node => 0,
-        ObjectType::Way => 1,
-        ObjectType::Relation => 2,
-        ObjectType::Row => 3,
-    });
+    out.push(object_type_code(source.object_type));
     put_i64(out, source.object_id);
     if source.object_type == ObjectType::Row {
         put_str(out, &source.dataset);
@@ -1649,42 +1621,12 @@ fn encode_point(out: &mut Vec<u8>, point: [f64; 2]) {
 }
 
 fn decode_point(input: &mut &[u8]) -> Result<[f64; 2]> {
-    Ok([get_spilled_f64(input)?, get_spilled_f64(input)?])
-}
-
-fn get_spilled_f64(input: &mut &[u8]) -> Result<f64> {
-    let (bytes, rest) = input
-        .split_first_chunk()
-        .ok_or(Error::Decode("spilled point is truncated"))?;
-    *input = rest;
-    Ok(f64::from_le_bytes(*bytes))
+    Ok([get_f64(input)?, get_f64(input)?])
 }
 
 fn encode_geometry(out: &mut Vec<u8>, geometry: &Geometry) {
     match &geometry.value {
-        GeometryValue::LineString { coordinates } => {
-            let finite = coordinates
-                .iter()
-                .all(|position| position[0].is_finite() && position[1].is_finite());
-            if !finite {
-                out.push(2);
-                put_u64(out, coordinates.len() as u64);
-                for position in coordinates {
-                    encode_point(out, [position[0], position[1]]);
-                }
-                return;
-            }
-            out.push(1);
-            put_u64(out, coordinates.len() as u64);
-            let mut previous = (0i64, 0i64);
-            for position in coordinates {
-                let lon = scale(position[0]);
-                let lat = scale(position[1]);
-                put_i64(out, lon.wrapping_sub(previous.0));
-                put_i64(out, lat.wrapping_sub(previous.1));
-                previous = (lon, lat);
-            }
-        }
+        GeometryValue::LineString { coordinates } => encode_line(out, coordinates),
         GeometryValue::Point { coordinates } => {
             out.push(0);
             encode_point(out, [coordinates[0], coordinates[1]]);
@@ -1693,15 +1635,32 @@ fn encode_geometry(out: &mut Vec<u8>, geometry: &Geometry) {
             out.push(3);
             put_u64(out, coordinates.len() as u64);
             for part in coordinates {
-                encode_geometry(
-                    out,
-                    &Geometry::new(GeometryValue::LineString {
-                        coordinates: part.clone(),
-                    }),
-                );
+                encode_line(out, part);
             }
         }
         _ => unreachable!("builder records are points or lines"),
+    }
+}
+
+fn encode_line(out: &mut Vec<u8>, coordinates: &[geojson::Position]) {
+    let finite = coordinates
+        .iter()
+        .all(|position| position[0].is_finite() && position[1].is_finite());
+    out.push(if finite { 1 } else { 2 });
+    put_u64(out, coordinates.len() as u64);
+    if !finite {
+        for position in coordinates {
+            encode_point(out, [position[0], position[1]]);
+        }
+        return;
+    }
+    let mut previous = (0i64, 0i64);
+    for position in coordinates {
+        let lon = scale(position[0]);
+        let lat = scale(position[1]);
+        put_i64(out, lon.wrapping_sub(previous.0));
+        put_i64(out, lat.wrapping_sub(previous.1));
+        previous = (lon, lat);
     }
 }
 
@@ -1761,7 +1720,10 @@ fn decode_geometry(input: &mut &[u8]) -> Result<Geometry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::PlaceLayer;
+    use crate::{
+        http::test_records::{address, house, poi},
+        record::PlaceLayer,
+    };
 
     fn round_trip<T: Spill + std::fmt::Debug + PartialEq>(value: &T) {
         let mut out = Vec::new();
@@ -1822,7 +1784,7 @@ mod tests {
                 source: SourceProvenance::osm(ObjectType::Way, 13),
             }),
             Record::Street(StreetRecord {
-                other_ways: vec![14, 2_000_000_000].into(),
+                other_ways: SortedWayIds::new(vec![14, 2_000_000_000]),
                 road_class: RoadClass::Residential,
                 alt_names: vec!["Te Huarahi o King".into()],
                 name: "King Street".into(),
@@ -1904,21 +1866,12 @@ mod tests {
                 gers_aliases: Vec::new(),
                 aliases: Vec::new(),
             }),
-            Record::Poi(PoiRecord {
-                alt_names: Vec::new(),
-                name: "Riverdale Farm".into(),
-                category: "tourism:attraction".into(),
-                address: None,
-                geometry: point_geometry(-79.36, 43.67),
-                location_precision: LocationPrecision::Point,
-                source: SourceProvenance::osm(ObjectType::Node, 17),
-                prominence: Default::default(),
-                wikidata: None,
-                brand: None,
-                details: None,
-                gers_aliases: Vec::new(),
-                aliases: Vec::new(),
-            }),
+            Record::Poi(poi(
+                17,
+                "Riverdale Farm",
+                "tourism:attraction",
+                [-79.36, 43.67],
+            )),
         ];
         for (seq, record) in records.into_iter().enumerate() {
             round_trip(&PendingRecord {
@@ -1941,25 +1894,15 @@ mod tests {
         source: SourceProvenance,
     ) -> AddressRecord {
         AddressRecord {
-            building: None,
-            access: Vec::new(),
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address: AddressComponents {
-                block_number_len: None,
-                areas: Vec::new(),
-                number: number.into(),
-                street: street.map(str::to_string),
-                place: None,
-                unit: None,
-                locality: None,
-                region: None,
-                postcode: None,
-                country: None,
-            },
-            geometry: point_geometry(point[0], point[1]),
-            location_precision: LocationPrecision::Point,
             source,
+            ..house(
+                0,
+                point,
+                AddressComponents {
+                    street: street.map(str::to_string),
+                    ..address(number, "")
+                },
+            )
         }
     }
 
@@ -2044,19 +1987,9 @@ mod tests {
     #[test]
     fn a_pending_place_round_trips_with_what_resolves_it() {
         let record = PoiRecord {
-            alt_names: Vec::new(),
-            name: "Shell".into(),
-            category: "amenity:fuel".into(),
-            address: None,
-            geometry: point_geometry(6.5665, 53.2194),
             location_precision: LocationPrecision::Centroid,
             source: SourceProvenance::osm(ObjectType::Way, 16),
-            prominence: Default::default(),
-            wikidata: None,
-            brand: None,
-            details: None,
-            gers_aliases: Vec::new(),
-            aliases: Vec::new(),
+            ..poi(16, "Shell", "amenity:fuel", [6.5665, 53.2194])
         };
         let mut outline = Vec::new();
         super::super::containment::encode_shape(
@@ -2189,19 +2122,8 @@ mod tests {
             ),
         ] {
             let record = PoiRecord {
-                alt_names: Vec::new(),
-                name: "Shell".into(),
-                category: "amenity:fuel".into(),
-                address: None,
-                geometry: point_geometry(6.5665, 53.2194),
-                location_precision: LocationPrecision::Point,
-                source: SourceProvenance::osm(ObjectType::Node, 16),
-                prominence: Default::default(),
-                wikidata: None,
-                brand: None,
                 details,
-                gers_aliases: Vec::new(),
-                aliases: Vec::new(),
+                ..poi(16, "Shell", "amenity:fuel", [6.5665, 53.2194])
             };
             let pending = PendingNamed::place(
                 Place {

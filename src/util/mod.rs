@@ -8,3 +8,18 @@ pub(crate) mod random;
 pub(crate) mod street_words;
 pub(crate) mod text;
 pub(crate) mod transliterate;
+pub(crate) mod unions;
+
+#[cfg(test)]
+pub(crate) fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).expect("create the copy");
+    for entry in std::fs::read_dir(from).expect("read the directory") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy");
+        }
+    }
+}

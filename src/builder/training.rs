@@ -230,8 +230,6 @@ impl Sampler {
         for ((country, draw), reservoir) in self.reservoirs {
             let mut ids = reservoir.ids;
             random.shuffle(&mut ids);
-            let quota = quota(draw).expect("only sampled kinds have reservoirs");
-            ids.truncate((quota as f64 * OVERSAMPLE).ceil() as usize);
             countries.entry(country).or_default().extend(
                 ids.into_iter()
                     .enumerate()
@@ -290,28 +288,6 @@ fn read_candidates(
         read.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         Ok(())
     })
-}
-
-pub fn train(
-    pack: &Path,
-    sample: Sampler,
-    scratch: &Arc<Scratch>,
-    memory: &Arc<Budget>,
-    sort_budget_bytes: usize,
-) -> Result<(Option<Weights>, Report)> {
-    let root = crate::pack::generation_root(pack)
-        .or_else(|| pack.parent())
-        .unwrap_or_else(|| Path::new("."));
-    let typed_queries = TypedQueriesCorpus::fetch(root)?;
-    train_with(
-        pack,
-        sample,
-        &typed_queries,
-        &Readings::checked_in()?,
-        scratch,
-        memory,
-        sort_budget_bytes,
-    )
 }
 
 pub(crate) fn train_with(
@@ -415,10 +391,9 @@ pub(crate) fn train_with(
         Ok(())
     })?;
 
-    let shards = TRAIN_SHARDS;
-    report.shards = shards;
+    report.shards = TRAIN_SHARDS;
     let mut held_out = Spool::<Row>::create(scratch, "parse-held-out")?;
-    let mut parts = (0..shards)
+    let mut parts = (0..TRAIN_SHARDS)
         .map(|_| Spool::<Row>::create(scratch, "parse-train"))
         .collect::<Result<Vec<_>>>()?;
     let mut train_rows = 0;
@@ -443,7 +418,7 @@ pub(crate) fn train_with(
         if reserve {
             held_out.write(&row)?;
         } else {
-            parts[train_rows % shards].write(&row)?;
+            parts[train_rows % TRAIN_SHARDS].write(&row)?;
             train_rows += 1;
         }
     }
@@ -491,7 +466,7 @@ pub(crate) fn train_with(
             let built = batch
                 .into_par_iter()
                 .map(|row| Learned {
-                    lattice: TrainingLattice::for_training(&tagger, &row.tokens, &row.suppression),
+                    lattice: tagger.lattice(&row.tokens, &row.suppression),
                     gold: row.gold,
                     free: row.free,
                     country: row.country,
@@ -526,7 +501,8 @@ pub(crate) fn train_with(
         .map(|(shard, cache)| cache.learn(shard, scratch))
         .collect::<Result<Vec<_>>>()?;
     drop(caches);
-    report.learn_seconds = results.iter().map(|(_, seconds)| seconds).sum::<f64>() / shards as f64;
+    report.learn_seconds =
+        results.iter().map(|(_, seconds)| seconds).sum::<f64>() / TRAIN_SHARDS as f64;
     let weights = Weights::mean(results.iter().map(|(weights, _)| weights));
     report.accuracy = evaluate_file(&tagger, &weights, &held_out)?;
     report.countries = weights.countries().map(|code| code.to_string()).collect();
@@ -898,6 +874,7 @@ impl Spill for Row {
             + self.tokens.breaks.capacity()
             + self.tokens.joiners.capacity() * std::mem::size_of::<Option<char>>()
             + self.gold.capacity()
+            + self.free.capacity()
             + self.suppression.resident_bytes()
     }
 }
@@ -941,7 +918,7 @@ impl Tally {
                 } else {
                     Suppression::default()
                 };
-                TrainingLattice::for_training(tagger, &row.tokens, &shown).best_labels(weights)
+                tagger.lattice(&row.tokens, &shown).best_labels(weights)
             })
             .collect::<Vec<_>>();
         for (row, labels) in rows.iter().zip(&results) {
@@ -1082,6 +1059,15 @@ struct Group {
 }
 
 impl Group {
+    fn new(label: Label, words: Tokens, break_before: bool) -> Self {
+        Self {
+            label,
+            words,
+            break_before,
+            joiner: None,
+        }
+    }
+
     fn is_area(&self) -> bool {
         matches!(
             self.label,
@@ -1102,12 +1088,11 @@ fn render(nodes: &[Node], fields: &Fields, groups: &mut Vec<Group>, pending_brea
             }
             Piece::Field(Some(slot)) => {
                 if let Some(words) = slot.value(fields) {
-                    groups.push(Group {
-                        label: slot.label(),
-                        words: words.clone(),
-                        break_before: std::mem::take(pending_break),
-                        joiner: None,
-                    });
+                    groups.push(Group::new(
+                        slot.label(),
+                        words.clone(),
+                        std::mem::take(pending_break),
+                    ));
                 }
             }
             Piece::Field(None) | Piece::Unfilled => {}
@@ -1154,19 +1139,10 @@ fn insert_area(groups: &mut Vec<Group>, label: Label, words: &Tokens) {
         next.break_before = true;
         next.joiner = None;
     }
-    groups.insert(
-        at,
-        Group {
-            label,
-            words: words.clone(),
-            break_before: at > 0,
-            joiner: None,
-        },
-    );
+    groups.insert(at, Group::new(label, words.clone(), at > 0));
 }
 
 const QUERY_WORDS: &str = include_str!("../parse/lattice/data/query_words.txt");
-const NUMBER_MARKERS: &str = include_str!("../parse/lattice/data/house_number_markers.txt");
 const NUMBER_MARKER_SHARE: f64 = 0.2;
 
 fn number_markers(script: Script) -> &'static [&'static str] {
@@ -1174,10 +1150,7 @@ fn number_markers(script: Script) -> &'static [&'static str] {
     MARKERS
         .get_or_init(|| {
             let mut markers = FxHashMap::<_, Vec<_>>::default();
-            for (role, marker) in NUMBER_MARKERS
-                .lines()
-                .filter_map(|line| line.split_once('\t'))
-            {
+            for (role, marker) in crate::search::house_number_markers() {
                 if matches!(role, "terminal" | "both")
                     && let Some(first) = marker.chars().next()
                 {
@@ -1311,28 +1284,12 @@ impl Seen {
                     None,
                 );
                 let at = 1 + random.below(groups.len() - 1);
-                groups.insert(
-                    at,
-                    Group {
-                        label: Label::Unit,
-                        words: phrase,
-                        break_before: true,
-                        joiner: None,
-                    },
-                );
+                groups.insert(at, Group::new(Label::Unit, phrase, true));
             }
         }
         if !self.venues.is_empty() && fields.house.is_none() && random.chance(VENUE_BEFORE_SHARE) {
             let venue = self.venues[random.below(self.venues.len())].clone();
-            groups.insert(
-                0,
-                Group {
-                    label: Label::Other,
-                    words: venue,
-                    break_before: false,
-                    joiner: None,
-                },
-            );
+            groups.insert(0, Group::new(Label::Other, venue, false));
             if let Some(next) = groups.get_mut(1) {
                 next.break_before = true;
             }
@@ -1343,15 +1300,7 @@ impl Seen {
                 .iter()
                 .position(|group| matches!(group.label, Label::Postcode | Label::Country))
                 .unwrap_or(groups.len());
-            groups.insert(
-                at,
-                Group {
-                    label: Label::Region,
-                    words: region,
-                    break_before: true,
-                    joiner: None,
-                },
-            );
+            groups.insert(at, Group::new(Label::Region, region, true));
         }
         if random.chance(NUMBER_SUFFIX_SHARE)
             && let Some(group) = groups
@@ -1684,15 +1633,7 @@ impl<'a> Renderer<'a> {
         {
             groups.retain(Group::is_area);
             Self::add_near(&mut groups, near);
-            groups.insert(
-                0,
-                Group {
-                    label: Label::Other,
-                    words: category,
-                    break_before: false,
-                    joiner: None,
-                },
-            );
+            groups.insert(0, Group::new(Label::Other, category, false));
         }
         self.seen
             .add_noise(&self.unit_words, &fields, &mut groups, random);
@@ -1708,12 +1649,7 @@ impl<'a> Renderer<'a> {
                 && let (phrase, before) = written[random.below(written.len())]
                 && let Some(words) = words(phrase)
             {
-                let group = Group {
-                    label: Label::Other,
-                    words,
-                    break_before: false,
-                    joiner: None,
-                };
+                let group = Group::new(Label::Other, words, false);
                 if before {
                     if let Some(first) = groups.first_mut() {
                         first.break_before = false;
@@ -1806,15 +1742,7 @@ impl<'a> Renderer<'a> {
             next.break_before = false;
             next.joiner = None;
         }
-        groups.insert(
-            at,
-            Group {
-                label: Label::Other,
-                words: phrase,
-                break_before: false,
-                joiner: None,
-            },
-        );
+        groups.insert(at, Group::new(Label::Other, phrase, false));
     }
 
     fn add_unit(&self, groups: &mut Vec<Group>, unit: Option<Tokens>, random: &mut SplitMix64) {
@@ -1844,15 +1772,7 @@ impl<'a> Renderer<'a> {
                 2 | 3 => Some('-'),
                 _ => Some('/'),
             };
-            groups.insert(
-                at,
-                Group {
-                    label: Label::Unit,
-                    words: value,
-                    break_before,
-                    joiner: None,
-                },
-            );
+            groups.insert(at, Group::new(Label::Unit, value, break_before));
             return;
         }
         let kind = match random.below(10) {
@@ -1921,15 +1841,7 @@ impl<'a> Renderer<'a> {
         {
             first.break_before = true;
         }
-        groups.insert(
-            at,
-            Group {
-                label: Label::Unit,
-                words,
-                break_before: at > 0,
-                joiner: None,
-            },
-        );
+        groups.insert(at, Group::new(Label::Unit, words, at > 0));
     }
 
     fn context(&mut self, id: RowIndex, random: &mut SplitMix64) -> Result<Areas> {
@@ -2233,6 +2145,7 @@ fn typo(word: &str, random: &mut SplitMix64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::test_records;
     use crate::pack::fixture::PackFixture;
     use crate::parse::lattice::dictionary::Entry;
     use crate::test_support::TempDir;
@@ -2352,27 +2265,12 @@ mod tests {
     }
 
     fn address(street: Option<&str>, areas: &[&str]) -> Record {
-        Record::Address(crate::record::AddressRecord {
-            building: None,
-            access: Vec::new(),
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address: AddressComponents {
-                block_number_len: None,
-                areas: areas.iter().map(ToString::to_string).collect(),
-                number: "10-8".into(),
-                street: street.map(str::to_string),
-                place: None,
-                unit: None,
-                locality: None,
-                region: None,
-                postcode: None,
-                country: None,
-            },
-            geometry: crate::geo::point_geometry(0.0, 0.0),
-            location_precision: crate::record::LocationPrecision::Point,
-            source: crate::record::SourceProvenance::osm(crate::record::ObjectType::Node, 1),
-        })
+        let address = AddressComponents {
+            street: street.map(str::to_string),
+            areas: areas.iter().map(ToString::to_string).collect(),
+            ..test_records::address("10-8", "")
+        };
+        Record::Address(test_records::house(1, [0.0, 0.0], address))
     }
 
     #[test]
@@ -2492,16 +2390,11 @@ mod tests {
     #[test]
     fn stated_areas_chain_into_one_field() {
         let address = AddressComponents {
-            block_number_len: None,
             areas: vec!["西区".into(), "みなとみらい".into(), "3丁目".into()],
-            number: "3-1".into(),
             street: None,
-            place: None,
-            unit: None,
             locality: Some("横浜市".into()),
             region: Some("神奈川県".into()),
-            postcode: None,
-            country: None,
+            ..test_records::address("3-1", "")
         };
         let mut chains = std::collections::BTreeSet::new();
         let mut random = SplitMix64(3);
@@ -2585,7 +2478,7 @@ mod tests {
         for _ in 0..10 {
             for row in &rows {
                 model.learn(
-                    &TrainingLattice::for_training(&tagger, &row.tokens, &row.suppression),
+                    &tagger.lattice(&row.tokens, &row.suppression),
                     &row.gold,
                     &[],
                     None,
@@ -2619,7 +2512,7 @@ mod tests {
             (Field::Street, "king street", entry("CA")),
             (Field::Region, "ontario", entry("CA")),
         ])
-        .with_areas(&[("toronto", &[7]), ("ontario", &[3])], &[(7, 3)]);
+        .with_areas(&[("toronto", &[7]), ("ontario", &[3])]);
         let tagger = LatticeTagger::new(dictionaries, Weights::zero());
         let rows = [
             "670 King Street West, Toronto, ON M5V 1M9",
@@ -2634,7 +2527,7 @@ mod tests {
                 gold: vec![Label::Other; tokens.len()],
                 free: Vec::new(),
                 country: None,
-                lattice: TrainingLattice::for_training(&tagger, &tokens, &Suppression::default()),
+                lattice: tagger.lattice(&tokens, &Suppression::default()),
             }
         })
         .collect::<Vec<_>>();
@@ -2680,7 +2573,7 @@ mod tests {
             gold: vec![Label::HouseNumber, Label::Street, Label::Street],
             free: Vec::new(),
             country: None,
-            lattice: TrainingLattice::for_training(&tagger, &tokens, &Suppression::default()),
+            lattice: tagger.lattice(&tokens, &Suppression::default()),
         };
         let budget = Budget::unlimited();
         let resident = row.clone();

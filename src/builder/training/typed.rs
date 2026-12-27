@@ -339,14 +339,11 @@ mod tests {
         }
     }
 
-    fn rows_of(countries: &Countries, rows: &mut Vec<Row>) -> TypedQueries {
-        rows_with(countries, |row| {
-            rows.push(row);
+    fn rows_of(countries: &Countries, out: &mut Vec<Row>) -> TypedQueries {
+        rows(&Corpus(SAMPLE.to_vec()), countries, |row| {
+            out.push(row);
             Ok(())
         })
-    }
-
-    fn rows_with(countries: &Countries, each: impl FnMut(Row) -> Result<()>) -> TypedQueries {
-        rows(&Corpus(SAMPLE.to_vec()), countries, each).expect("rows")
+        .expect("rows")
     }
 }

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::task;
 
-use crate::{http::jobs::unix_now, http::server::AppState};
+use crate::{http::jobs::unix_now, http::server::AppState, util::text::percent_encoded};
 
 use super::{
     Rid,
@@ -35,7 +35,6 @@ struct Stored {
     id: String,
     url: String,
     created: u64,
-    #[serde(default)]
     last_used: Option<u64>,
 }
 
@@ -112,21 +111,9 @@ impl Facts {
 fn fill(url: &str, facts: &Facts) -> String {
     let mut url = url.to_string();
     for (name, value) in facts.properties() {
-        url = url.replace(&format!("${{{name}}}"), &encode(&value));
+        url = url.replace(&format!("${{{name}}}"), &percent_encoded(&value));
     }
     url
-}
-
-fn encode(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
 }
 
 fn dir(state: &AppState) -> PathBuf {

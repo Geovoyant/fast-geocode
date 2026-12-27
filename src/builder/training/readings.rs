@@ -31,13 +31,9 @@ pub(crate) struct Readings {
 
 impl Readings {
     pub(crate) fn checked_in() -> Result<Self> {
-        Ok(Self {
-            golden: parse(GOLDEN_PATH, GOLDEN)?,
-            hard: parse(HARD_PATH, HARD)?,
-        })
+        Self::with_golden(GOLDEN)
     }
 
-    #[cfg(test)]
     pub(crate) fn with_golden(golden: &str) -> Result<Self> {
         Ok(Self {
             golden: parse(GOLDEN_PATH, golden)?,
@@ -229,7 +225,7 @@ mod tests {
     use super::*;
     use crate::parse::lattice::{
         dictionary::{Dictionaries, Entry},
-        training::{Model, TrainingLattice},
+        training::Model,
         weights::Weights,
     };
 
@@ -261,7 +257,7 @@ mod tests {
         let rows = readings
             .hard_rows(tagger, &netherlands(), training_rows, |row| {
                 model.learn(
-                    &TrainingLattice::for_training(tagger, &row.tokens, &row.suppression),
+                    &tagger.lattice(&row.tokens, &row.suppression),
                     &row.gold,
                     &row.free,
                     row.country,

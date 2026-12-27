@@ -21,7 +21,7 @@ use crate::{
     batch::{BatchFile, BatchSession, Run},
     engine::{self, Answer, Engine},
     format,
-    home::{self, BuildRecord, Estimate, Home, PackInfo},
+    home::{self, BuildRecord, Estimate, Home, PackInfo, Packs},
     job::{self, BuildInput, BuildJob, BuildOptions, BuildRequest, Built},
     net,
     regions::{self, Region},
@@ -82,7 +82,7 @@ pub(crate) enum Live {
     #[default]
     Checking,
     Checked {
-        remote: Result<net::Remote, String>,
+        remote_bytes: Result<Option<u64>, String>,
         data_at: Option<i64>,
     },
 }
@@ -149,6 +149,7 @@ pub(crate) struct App {
     pub home: Arc<Home>,
     pub home_cursor: usize,
     pub packs: Vec<PackInfo>,
+    pub unreadable_packs: Vec<String>,
     pub updates: Arc<Mutex<HashMap<PathBuf, i64>>>,
     pub history: Vec<BuildRecord>,
     active: Option<Active>,
@@ -158,7 +159,7 @@ pub(crate) struct App {
     pub region_path: Vec<usize>,
     pub region: &'static Region,
     pub picked: Vec<usize>,
-    pub pack_name: String,
+    updating: Option<PathBuf>,
     pub force_download: bool,
     pub on_disk: Option<OnDisk>,
     pub live: Arc<Mutex<Live>>,
@@ -198,7 +199,10 @@ pub(crate) struct App {
 impl App {
     pub(crate) fn new(home: Home) -> Self {
         let home = Arc::new(home);
-        let packs = home.packs();
+        let Packs {
+            readable: packs,
+            unreadable: unreadable_packs,
+        } = home.packs();
         let history = home.history();
         let region = packs
             .first()
@@ -218,13 +222,14 @@ impl App {
             home,
             home_cursor: 0,
             packs,
+            unreadable_packs,
             updates: Arc::new(Mutex::new(HashMap::new())),
             history,
             active: None,
             region_query: String::new(),
             region_cursor: 0,
             picked: Vec::new(),
-            pack_name: String::new(),
+            updating: None,
             region_scroll: 0,
             region_path: Vec::new(),
             region,
@@ -296,19 +301,19 @@ impl App {
     }
 
     pub(crate) fn pack_dir(&self) -> PathBuf {
-        let regions = self.build_regions();
-        match regions.as_slice() {
-            [region] => self.home.pack_dir(region),
-            _ if !self.pack_name.trim().is_empty() => {
-                self.home.named_pack_dir(self.pack_name.trim())
-            }
-            many => self.home.named_pack_dir(
-                &many
-                    .iter()
-                    .map(|region| region.slug())
-                    .collect::<Vec<_>>()
-                    .join("-"),
-            ),
+        self.updating
+            .clone()
+            .unwrap_or_else(|| self.home.pack_dir(&self.build_regions(), None))
+    }
+
+    pub(crate) fn build_label(&self) -> String {
+        match self.build_regions().as_slice() {
+            [region] => region.label.clone(),
+            many => many
+                .iter()
+                .map(|region| region.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" · "),
         }
     }
 
@@ -320,7 +325,7 @@ impl App {
     }
 
     pub(crate) fn downloads(&self) -> bool {
-        self.force_download || self.on_disk.is_none()
+        self.build_inputs().iter().any(|input| input.download)
     }
 
     pub(crate) fn imported_rows(&self) -> u64 {
@@ -342,9 +347,14 @@ impl App {
     pub(crate) fn download_bytes(&self) -> u64 {
         match &*self.live.lock().expect("live lock") {
             Live::Checked {
-                remote: Ok(remote), ..
-            } => remote.bytes,
-            Live::Checking | Live::Checked { remote: Err(_), .. } => None,
+                remote_bytes: Ok(bytes),
+                ..
+            } => *bytes,
+            Live::Checking
+            | Live::Checked {
+                remote_bytes: Err(_),
+                ..
+            } => None,
         }
         .unwrap_or(self.region.osm.bytes)
     }
@@ -383,6 +393,7 @@ impl App {
                 None,
                 None,
                 true,
+                None,
             )
             .map_err(|error| format!("{error:#}")),
         );
@@ -393,19 +404,26 @@ impl App {
             return Vec::new();
         };
         let mut shortfalls = plan.shortfalls.clone();
-        if self.downloads() {
-            let extract = self.home.extract_path(self.region);
-            let (what, mut needed) = ("the download", self.download_bytes());
-            let what = if resources::same_volume(&extract, &self.pack_dir()) {
+        let inputs = self.build_inputs();
+        let several = inputs.len() > 1;
+        let downloads: Vec<BuildInput> =
+            inputs.into_iter().filter(|input| input.download).collect();
+        if let Some(BuildInput { extract, .. }) = downloads.first() {
+            let mut needed: u64 = if several {
+                downloads.iter().map(|input| input.region.osm.bytes).sum()
+            } else {
+                self.download_bytes()
+            };
+            let what = if resources::same_volume(extract, &self.pack_dir()) {
                 needed += plan.scratch_disk_needed_bytes + plan.output_disk_needed_bytes;
                 "the download and the build"
             } else {
-                what
+                "the download"
             };
-            if let Some(free) = resources::free_disk(&extract)
+            if let Some(free) = resources::free_disk(extract)
                 && needed > free
             {
-                let dir = extract.parent().unwrap_or(&extract);
+                let dir = extract.parent().unwrap_or(extract);
                 shortfalls.push(format!(
                     "disk at {}: {what} need about {}, {} free",
                     dir.display(),
@@ -422,7 +440,17 @@ impl App {
     }
 
     pub(crate) fn command(&self) -> String {
-        let mut command = format!("og build --region {}", self.region.id);
+        let mut command = "og build".to_string();
+        for region in self.build_regions() {
+            command.push_str(" --region ");
+            command.push_str(&region.id);
+        }
+        if let Some(dir) = &self.updating
+            && *dir != self.home.pack_dir(&self.build_regions(), None)
+        {
+            command.push_str(" --name ");
+            command.push_str(&home::dir_name(dir));
+        }
         if self.force_download {
             command.push_str(" --download");
         }
@@ -433,6 +461,10 @@ impl App {
             command.push_str(" --openaddresses");
         }
         command
+    }
+
+    pub(crate) fn serve_command(&self) -> String {
+        format!("og serve {}", home::dir_name(&self.pack_dir()))
     }
 
     pub(crate) fn region_here(&self) -> &'static Region {
@@ -514,8 +546,12 @@ impl App {
             .get(self.region_cursor)
             .map(|row| row.region)?;
         let index = region.index;
+        self.updating = None;
         if let Some(at) = self.picked.iter().position(|picked| *picked == index) {
             self.picked.remove(at);
+            if let Some(last) = self.picked.last() {
+                self.region = tree.at(*last);
+            }
             return None;
         }
         let overlapping: Vec<usize> = self
@@ -579,7 +615,7 @@ impl App {
     fn region_select(&mut self, region: &'static Region) {
         self.region = region;
         self.picked.clear();
-        self.pack_name.clear();
+        self.updating = None;
         self.region_query.clear();
         self.region_path = regions::tree().ancestors(region);
         let cursor = self
@@ -604,12 +640,12 @@ impl App {
         self.live = Arc::clone(&live);
         let region = self.region;
         thread::spawn(move || {
-            let remote = net::head(&region.osm.url);
+            let remote_bytes = net::remote_bytes(&region.osm.url);
             let data_at = region
                 .geofabrik_state_url()
                 .map(|url| net::state_timestamp(&url));
             *live.lock().expect("live lock") = Live::Checked {
-                remote: remote.map_err(|error| format!("{error:#}")),
+                remote_bytes: remote_bytes.map_err(|error| format!("{error:#}")),
                 data_at: data_at.and_then(Result::ok),
             };
         });
@@ -648,8 +684,8 @@ impl App {
             self.free_disk = resources::free_disk(&self.pack_dir());
             self.sampled = Instant::now();
         }
-        self.stopping_builds.retain(|job| !job.is_finished());
-        self.stopping_runs.retain(|run| !run.is_finished());
+        self.stopping_builds.retain(|job| !job.worker.is_finished());
+        self.stopping_runs.retain(|run| !run.worker.is_finished());
         self.tick_build();
         self.tick_batch();
         if self.batch_dirty {
@@ -683,7 +719,7 @@ impl App {
                 *printed += 1;
             }
         }
-        let outcome = job.take();
+        let outcome = job.worker.take();
         self.push_flow(lines);
         let Some(outcome) = outcome else {
             return;
@@ -691,7 +727,10 @@ impl App {
         match outcome {
             Ok(built) => {
                 self.history = self.home.history();
-                self.packs = self.home.packs();
+                Packs {
+                    readable: self.packs,
+                    unreadable: self.unreadable_packs,
+                } = self.home.packs();
                 self.check_updates();
                 self.build = BuildView::Built(built);
                 self.done_cursor = 0;
@@ -709,7 +748,7 @@ impl App {
         let Some(run) = &mut session.run else {
             return;
         };
-        let Some(outcome) = run.take() else {
+        let Some(outcome) = run.worker.take() else {
             return;
         };
         match outcome {
@@ -743,7 +782,7 @@ impl App {
             Reply::Pasted { rows, note } => {
                 self.batch_millis = rows
                     .iter()
-                    .filter_map(|row| row.answer.as_ref())
+                    .filter_map(|row| row.answer.as_ref().ok())
                     .map(|answer| answer.millis)
                     .sum();
                 self.batch_rows = rows;
@@ -752,7 +791,12 @@ impl App {
             }
             Reply::Addresses(hits) => {
                 if let (Some(session), Some(used)) = (&mut self.batch, self.preview_for.take()) {
-                    session.previews.insert(used, hits);
+                    match hits {
+                        Ok(hits) => {
+                            session.previews.insert(used, hits);
+                        }
+                        Err(error) => self.batch_error = Some(error),
+                    }
                 }
             }
         }
@@ -788,7 +832,7 @@ impl App {
     pub(crate) fn on_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             if let Some(job) = self.build.job() {
-                job.cancel();
+                job.worker.cancel();
             }
             self.farewell.push("Cancelled.".to_string());
             self.quit = true;
@@ -839,7 +883,7 @@ impl App {
             KeyCode::Char('u') if !on_build => {
                 let pack = &self.packs[self.home_cursor];
                 let covered = pack.regions.clone();
-                let pack_name = pack.name.clone();
+                let dir = pack.dir.clone();
                 if let (Some((first, rest)), Some(_)) =
                     (covered.split_first(), self.update_for(pack))
                 {
@@ -850,11 +894,7 @@ impl App {
                     } else {
                         covered.iter().map(|region| region.index).collect()
                     };
-                    self.pack_name = if rest.is_empty() {
-                        String::new()
-                    } else {
-                        pack_name
-                    };
+                    self.updating = Some(dir);
                     self.force_download = true;
                     self.open_confirm();
                 } else {
@@ -914,7 +954,11 @@ impl App {
                 self.region_cursor = (self.region_cursor + REGION_ROWS).min(count - 1);
                 self.region_follow();
             }
-            KeyCode::Char(' ') => {
+            KeyCode::Char(c) if c != ' ' || !self.region_browsing() => {
+                self.region_query.push(c);
+                self.region_reset(0);
+            }
+            KeyCode::Tab | KeyCode::Char(' ') => {
                 if let Some(displaced) = self.toggle_picked() {
                     self.flash(displaced);
                 }
@@ -951,7 +995,7 @@ impl App {
                     self.region_reset(0);
                 } else if self.region_path.is_empty() {
                     self.picked.clear();
-                    self.pack_name.clear();
+                    self.updating = None;
                     self.screen = Screen::Home;
                 } else {
                     self.region_up();
@@ -963,10 +1007,6 @@ impl App {
                 } else {
                     self.region_up();
                 }
-            }
-            KeyCode::Char(c) => {
-                self.region_query.push(c);
-                self.region_reset(0);
             }
             _ => {}
         }
@@ -1007,7 +1047,7 @@ impl App {
         }) {
             self.flash(format!(
                 "The last build of {} is still stopping; start again in a moment.",
-                self.region.name
+                self.build_label()
             ));
             return;
         }
@@ -1040,7 +1080,7 @@ impl App {
                 if let BuildView::Running { job, .. } =
                     std::mem::replace(&mut self.build, BuildView::Idle)
                 {
-                    job.cancel();
+                    job.worker.cancel();
                     self.stopping_builds.push(job);
                 }
                 self.erase_flow();
@@ -1376,7 +1416,7 @@ impl App {
             if let Some(session) = &mut self.batch
                 && let Some(run) = session.run.take()
             {
-                run.cancel();
+                run.worker.cancel();
                 self.stopping_runs.push(run);
             }
             self.batch_error = None;
@@ -1393,11 +1433,10 @@ impl App {
                 self.batch_button = wrap_forward(self.batch_button, buttons);
             }
             KeyCode::Enter => {
+                self.erase_flow();
                 if self.batch_button == 0 {
-                    self.erase_flow();
                     self.open_query(Mode::Search);
                 } else {
-                    self.erase_flow();
                     self.screen = Screen::Home;
                 }
             }
@@ -1414,7 +1453,7 @@ impl App {
             return self
                 .batch_rows
                 .get(self.hit_cursor)
-                .and_then(|row| row.answer.as_ref())
+                .and_then(|row| row.answer.as_ref().ok())
                 .map(|answer| answer.collection.json(None))
                 .unwrap_or_default();
         }
@@ -1450,19 +1489,12 @@ impl App {
     fn copy_json(&mut self) {
         let text = self.json_text();
         let lines = text.lines().count();
-        if self.clipboard.is_none() {
-            match arboard::Clipboard::new() {
-                Ok(board) => self.clipboard = Some(board),
-                Err(error) => {
-                    self.flash(format!("Could not copy: {error}"));
-                    return;
-                }
-            }
-        }
-        let Some(board) = &mut self.clipboard else {
-            return;
-        };
-        match board.set_text(text) {
+        let copied = self
+            .clipboard
+            .take()
+            .map_or_else(arboard::Clipboard::new, Ok)
+            .and_then(|board| self.clipboard.insert(board).set_text(text));
+        match copied {
             Ok(()) => self.flash(format!("Copied {lines} lines of GeoJSON.")),
             Err(error) => self.flash(format!("Could not copy: {error}")),
         }
@@ -1521,6 +1553,63 @@ fn wrap_forward(index: usize, count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn unpicking_a_region_leaves_the_app_on_one_it_will_build() {
+        let dir = TempDir::new("og-pick");
+        let mut app = App::new(Home {
+            root: dir.join("home"),
+        });
+        app.screen = Screen::Region;
+        for name in ["monaco", "andorra"] {
+            name.chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
+            app.region_cursor = app
+                .region_rows()
+                .iter()
+                .position(|row| row.region.id == name)
+                .unwrap();
+            press(&mut app, KeyCode::Tab);
+            press(&mut app, KeyCode::Esc);
+        }
+        assert_eq!(app.command(), "og build --region monaco --region andorra");
+        assert_eq!(app.serve_command(), "og serve monaco-andorra");
+
+        "andorra"
+            .chars()
+            .for_each(|c| press(&mut app, KeyCode::Char(c)));
+        app.region_cursor = app
+            .region_rows()
+            .iter()
+            .position(|row| row.region.id == "andorra")
+            .unwrap();
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.region.id, "monaco");
+        assert_eq!(app.command(), "og build --region monaco");
+
+        app.updating = Some(app.home.packs_dir().join("riviera"));
+        assert_eq!(app.command(), "og build --region monaco --name riviera");
+        assert_eq!(app.serve_command(), "og serve riviera");
+    }
+
+    #[test]
+    fn a_region_search_takes_several_words() {
+        let dir = TempDir::new("og-search");
+        let mut app = App::new(Home {
+            root: dir.join("home"),
+        });
+        app.screen = Screen::Region;
+        "new york"
+            .chars()
+            .for_each(|c| press(&mut app, KeyCode::Char(c)));
+        assert_eq!(app.region_query, "new york");
+        assert!(app.picked.is_empty());
+        assert_eq!(app.region_rows()[0].region.name, "New York");
+    }
 
     #[test]
     fn highlights_the_chars_of_the_name_that_matched() {

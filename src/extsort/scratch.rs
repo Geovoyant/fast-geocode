@@ -10,10 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    error::BuildCancelled,
     error::{Error, IoPathExt, Result},
     resources,
 };
@@ -87,6 +87,16 @@ pub struct Owner {
     max_fan_in: AtomicU64,
     live: AtomicU64,
     peak: AtomicU64,
+}
+
+impl DiskProbe {
+    fn refresh(&mut self, path: &Path, live: u64) {
+        *self = Self {
+            free: resources::free_disk(path),
+            live,
+            reserved_since: 0,
+        };
+    }
 }
 
 impl Owner {
@@ -280,7 +290,7 @@ impl Scratch {
             .get()
             .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
         {
-            return Err(BuildCancelled.into());
+            return Err(Error::Cancelled);
         }
         Ok(())
     }
@@ -495,7 +505,7 @@ impl Scratch {
     }
 
     pub fn remove_dir(&self, path: &Path) -> Result<()> {
-        if !self.retire(path, directory_bytes(path)) {
+        if !self.retire(path, tree_bytes(path)) {
             fs::remove_dir_all(path).at("failed to remove", path)?;
         }
         self.unwatch(path);
@@ -527,15 +537,11 @@ impl Scratch {
         pins.voided = Some(self.stage.lock().expect("stage lock").to_string());
         let _ = fs::remove_file(self.path.join(MANIFEST_FILE));
         drop(pins);
-        let mut disk = self.disk.lock().expect("disk lock");
-        disk.free = resources::free_disk(&self.path);
-        disk.live = self.live_bytes();
-        disk.reserved_since = 0;
+        self.disk
+            .lock()
+            .expect("disk lock")
+            .refresh(&self.path, self.live_bytes());
         true
-    }
-
-    pub fn commit(&self, files: &[PathBuf], manifest: &[u8]) -> Result<()> {
-        self.commit_with_directory(files, None, manifest)
     }
 
     pub(crate) fn commit_with_directory(
@@ -668,9 +674,7 @@ impl Scratch {
         let mut disk = self.disk.lock().expect("disk lock");
         disk.reserved_since += bytes;
         if disk.reserved_since >= DISK_PROBE_BYTES {
-            disk.free = resources::free_disk(&self.path);
-            disk.live = self.live_bytes();
-            disk.reserved_since = 0;
+            disk.refresh(&self.path, self.live_bytes());
         }
         match disk.free {
             Some(free) => budget.min(disk.live.saturating_add(free / 10 * 9)),
@@ -756,7 +760,7 @@ impl Scratch {
 
     pub fn measure(&self) {
         for (owner, path) in self.watched.lock().expect("watched lock").iter() {
-            let bytes = directory_bytes(path);
+            let bytes = tree_bytes(path);
             let before = owner.live.swap(bytes, Ordering::Relaxed);
             owner.peak.fetch_max(bytes, Ordering::Relaxed);
             if bytes >= before {
@@ -769,10 +773,10 @@ impl Scratch {
                 self.live.fetch_sub(before - bytes, Ordering::Relaxed);
             }
         }
-        let mut disk = self.disk.lock().expect("disk lock");
-        disk.free = resources::free_disk(&self.path);
-        disk.live = self.live_bytes();
-        disk.reserved_since = 0;
+        self.disk
+            .lock()
+            .expect("disk lock")
+            .refresh(&self.path, self.live_bytes());
     }
 
     #[cfg_attr(
@@ -859,7 +863,7 @@ fn sync_directory(path: &Path) {
     let _ = path;
 }
 
-fn nanos(time: Duration) -> u64 {
+pub(crate) fn nanos(time: Duration) -> u64 {
     u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
 }
 
@@ -890,21 +894,15 @@ fn mib(bytes: u64) -> u64 {
     bytes.div_ceil(1 << 20)
 }
 
-fn directory_bytes(path: &Path) -> u64 {
+pub(crate) fn tree_bytes(path: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(path) else {
         return 0;
     };
     entries
         .flatten()
-        .map(|entry| match entry.metadata() {
-            Ok(metadata) if metadata.is_dir() => fs::read_dir(entry.path()).map_or(0, |inner| {
-                inner
-                    .filter_map(|entry| entry.ok()?.metadata().ok())
-                    .filter(fs::Metadata::is_file)
-                    .map(|metadata| metadata.len())
-                    .sum()
-            }),
-            Ok(metadata) => metadata.len(),
+        .map(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => tree_bytes(&entry.path()),
+            Ok(_) => entry.metadata().map_or(0, |metadata| metadata.len()),
             Err(_) => 0,
         })
         .sum()
@@ -923,6 +921,18 @@ pub(crate) fn flushed<W: Write>(writer: io::BufWriter<W>) -> Result<W> {
     writer
         .into_inner()
         .map_err(|error| Error::Io(error.into_error()))
+}
+
+pub(crate) fn mapped(file: &ScratchFile) -> Result<Option<Mmap>> {
+    if file.bytes() == 0 {
+        return Ok(None);
+    }
+    let path = file.path();
+    let file = File::open(path).at("failed to open scratch file", path)?;
+    // SAFETY: a scratch file of this build, written and closed, that no one
+    // writes while it is mapped.
+    let map = unsafe { Mmap::map(&file) }.at("failed to map scratch file", path)?;
+    Ok(Some(map))
 }
 
 pub(crate) fn file_name(path: &Path) -> String {
@@ -1008,9 +1018,8 @@ impl ScratchFile {
         file.seek(SeekFrom::Start(offset)).at("seek", &self.path)?;
         file.write_all(bytes).at("write", &self.path)?;
         file.seek(SeekFrom::End(0)).at("seek", &self.path)?;
-        self.scratch.add_write_time(started.elapsed());
-        self.owner.wrote(0, bytes.len() as u64, bytes.len() as u64);
-        self.scratch.count_written(bytes.len() as u64);
+        self.scratch
+            .record_file_write(&self.owner, bytes.len() as u64, started.elapsed());
         Ok(())
     }
 }

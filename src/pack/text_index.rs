@@ -1,4 +1,4 @@
-use crate::util::street_words::{direction_word, expand_address_abbreviations};
+use crate::util::street_words::{expand_address_abbreviations, expand_street_name};
 use std::{
     collections::{BTreeSet, HashMap},
     fmt, fs, io,
@@ -30,15 +30,18 @@ use crate::{
     container::{self, Bytes, Container},
     context_postings,
     extsort::Scratch,
-    geo::quantize,
+    geo::{Extent, quantize},
     memory::{Budget, Reservation},
     pack::RowIndex,
     record::{
         AddressComponents, AddressRecord, InterpolationAddressComponents, InterpolationRecord,
         Layer, PlaceRecord, PoiRecord, PostcodeRecord, Record, StreetRecord, place_rank,
     },
-    util::geo::haversine_m,
-    util::{fold::search_key, geo::line_parts, text::collapse_whitespace},
+    util::{
+        fold::search_key,
+        geo::{box_around, haversine_m, line_parts, unit_vector},
+        text::collapse_whitespace,
+    },
 };
 
 pub const TEXT_SECTION_PREFIX: &str = "text/";
@@ -88,7 +91,7 @@ const FAMED_GRAMS_FIELD: &str = "famed_subject_grams";
 const STREET_GRAMS_FIELD: &str = "street_subject_grams";
 pub const PREFIX_GRAM_CHARS: usize = 5;
 const STREET_LAYERS: [Layer; 2] = [Layer::Street, Layer::Interpolation];
-const FAMED_LAYERS: [Layer; 6] = [
+pub(crate) const FAMED_LAYERS: [Layer; 6] = [
     Layer::Country,
     Layer::Region,
     Layer::District,
@@ -256,46 +259,20 @@ pub struct Fields {
     pub street_grams: Option<Field>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Extent {
-    pub min_lon: i32,
-    pub min_lat: i32,
-    pub max_lon: i32,
-    pub max_lat: i32,
-}
-
-impl Extent {
-    pub fn of(record: &Record) -> Option<Self> {
-        let point = |lon: f64, lat: f64| {
-            let (lon, lat) = (quantize(lon).ok()?, quantize(lat).ok()?);
-            Some(Self {
-                min_lon: lon,
-                min_lat: lat,
-                max_lon: lon,
-                max_lat: lat,
-            })
-        };
-        match line_parts(record.geometry()) {
-            Some(parts) => parts
-                .into_iter()
-                .flatten()
-                .map(|position| point(position[0], position[1]))
-                .reduce(|left, right| Some(left?.union(right?)))
-                .flatten(),
-            None => record
-                .display_point()
-                .and_then(|[lon, lat]| point(lon, lat)),
-        }
-    }
-
-    pub fn union(self, other: Self) -> Self {
-        Self {
-            min_lon: self.min_lon.min(other.min_lon),
-            min_lat: self.min_lat.min(other.min_lat),
-            max_lon: self.max_lon.max(other.max_lon),
-            max_lat: self.max_lat.max(other.max_lat),
-        }
-    }
+fn extent_of(record: &Record) -> Option<Extent> {
+    let points = match line_parts(record.geometry()) {
+        Some(parts) => parts
+            .into_iter()
+            .flatten()
+            .map(|position| [position[0], position[1]])
+            .collect(),
+        None => vec![record.display_point()?],
+    };
+    let points = points
+        .into_iter()
+        .map(|[lon, lat]| Some([quantize(lon).ok()?, quantize(lat).ok()?]))
+        .collect::<Option<Vec<_>>>()?;
+    box_around(points)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -513,7 +490,7 @@ impl Writer {
 
     pub fn finish(mut self, pack: &mut container::Writer) -> Result<Commit> {
         if !self.merged {
-            self.merge()?;
+            self.merge_with_checkpoint(|_| {})?;
         }
         let merged = self.path.join(MERGED_DIR);
         let compact = self.path.join(COMPACT_DIR);
@@ -615,10 +592,6 @@ impl Writer {
         })
     }
 
-    pub fn merge(&mut self) -> Result<()> {
-        self.merge_with_checkpoint(|_| {})
-    }
-
     pub(super) fn merge_with_checkpoint(
         &mut self,
         parts_ready: impl FnOnce(WriterState),
@@ -669,10 +642,10 @@ impl Writer {
 
 impl Fields {
     fn add_extent(&self, document: &mut TantivyDocument, extent: Extent) {
-        document.add_i64(self.min_lon, extent.min_lon.into());
-        document.add_i64(self.min_lat, extent.min_lat.into());
-        document.add_i64(self.max_lon, extent.max_lon.into());
-        document.add_i64(self.max_lat, extent.max_lat.into());
+        document.add_i64(self.min_lon, extent.west.into());
+        document.add_i64(self.min_lat, extent.south.into());
+        document.add_i64(self.max_lon, extent.east.into());
+        document.add_i64(self.max_lat, extent.north.into());
     }
 
     pub fn from_schema(schema: &Schema) -> Result<Self> {
@@ -931,7 +904,7 @@ impl Document {
         };
         let mut document = builder.build(context_names);
         document.country_code = country_code.map(str::to_string);
-        document.extent = Extent::of(record);
+        document.extent = extent_of(record);
         if !matches!(record, Record::Place(..)) {
             document.rank_postcodes = match (document.postcode.as_deref(), record) {
                 (Some(postcode), _) => compact_postcode(postcode).into_iter().collect(),
@@ -1027,7 +1000,7 @@ impl Document {
 
     fn project_postcode(record_id: RowIndex, postcode: &PostcodeRecord) -> ProjectionBuilder {
         let mut builder = ProjectionBuilder::new(record_id, Layer::Postcode.as_str());
-        builder.name_for_search(&postcode.name());
+        builder.name_for_search(&postcode.postcode);
         builder.postcode(&postcode.postcode);
         builder
     }
@@ -1370,15 +1343,14 @@ impl ProjectionBuilder {
     }
 
     fn add_optional_autocomplete_text(&mut self, value: Option<&str>) {
-        let Some(cleaned) = value.and_then(collapse_whitespace) else {
-            return;
-        };
-        self.add_autocomplete_subject_text(&cleaned);
+        if let Some(value) = value {
+            self.add_autocomplete_subject_text(value);
+        }
     }
 
     fn add_optional_content_text(&mut self, value: Option<&str>) {
-        if let Some(cleaned) = value.and_then(collapse_whitespace) {
-            self.add_content_text(&cleaned);
+        if let Some(value) = value {
+            self.add_content_text(value);
         }
     }
 
@@ -1483,17 +1455,7 @@ fn add_normalized_text_if_present(
 }
 
 pub(crate) fn street_search_text(value: &str) -> Option<String> {
-    let text = search_text(value)?;
-    let mut street = String::with_capacity(text.len() + 4);
-    let mut words = text.split_whitespace().peekable();
-    while let Some(word) = words.next() {
-        if !street.is_empty() {
-            street.push(' ');
-        }
-        let last = words.peek().is_none();
-        street.push_str(last.then(|| direction_word(word)).flatten().unwrap_or(word));
-    }
-    Some(street)
+    search_key(value).map(|key| expand_street_name(&key))
 }
 
 pub(crate) fn address_number_terms(number: &str) -> impl Iterator<Item = String> + '_ {
@@ -1545,7 +1507,7 @@ impl PostcodeAreas {
             postcodes
                 .iter()
                 .enumerate()
-                .map(|(index, (_, [lon, lat]))| GeomWithData::new(unit_vector(*lon, *lat), index))
+                .map(|(index, (_, point))| GeomWithData::new(unit_vector(*point), index))
                 .collect(),
         );
         Self {
@@ -1557,7 +1519,7 @@ impl PostcodeAreas {
     pub fn nearest(&self, [lon, lat]: [f64; 2]) -> Option<&str> {
         let mut neighbors = self
             .centroids
-            .nearest_neighbor_iter_with_distance_2(unit_vector(lon, lat));
+            .nearest_neighbor_iter_with_distance_2(unit_vector([lon, lat]));
         let (nearest, distance) = neighbors.next()?;
         let (postcode, [centroid_lon, centroid_lat]) = &self.postcodes[nearest.data];
         let inside_radius =
@@ -1569,11 +1531,6 @@ impl PostcodeAreas {
                 .any(|(other, _)| self.postcodes[other.data].0 != *postcode))
         .then_some(postcode.as_str())
     }
-}
-
-fn unit_vector(lon: f64, lat: f64) -> [f64; 3] {
-    let (lon, lat) = (lon.to_radians(), lat.to_radians());
-    [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()]
 }
 
 fn search_text(value: &str) -> Option<String> {
@@ -1635,7 +1592,7 @@ fn context_text(names: &[&str]) -> String {
     text
 }
 
-fn unique_parts(parts: Vec<String>) -> Vec<String> {
+pub(crate) fn unique_parts(parts: Vec<String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     parts
         .into_iter()
@@ -1645,12 +1602,11 @@ fn unique_parts(parts: Vec<String>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use crate::geo::point_geometry;
+    use crate::http::test_records::{address, house, place, poi};
     use crate::record::{
-        AddressRecord, DerivedSourceProvenance, InterpolationRange, LocationPrecision, ObjectType,
-        PlaceLayer, PostcodeRecord, SourceProvenance,
+        DerivedSourceProvenance, InterpolationRange, ObjectType, PlaceLayer, PostcodeRecord,
+        SourceProvenance,
     };
 
     use super::*;
@@ -1679,27 +1635,11 @@ mod tests {
         let mut writer = crate::pack::fixture::PackFixture::create(&dir).expect("writer");
         writer.text.chunk_documents = chunk;
         for index in 0..count {
-            let record = AddressRecord {
-                building: None,
-                access: Vec::new(),
-                disputed: false,
-                street_postcodes: Vec::new(),
-                address: AddressComponents {
-                    block_number_len: None,
-                    areas: Vec::new(),
-                    number: "1".to_string(),
-                    street: Some(format!("Street {index}")),
-                    place: None,
-                    unit: None,
-                    locality: None,
-                    region: None,
-                    postcode: None,
-                    country: None,
-                },
-                geometry: point_geometry(index as f64 * 1e-4, 0.0),
-                location_precision: LocationPrecision::Point,
-                source: SourceProvenance::osm(ObjectType::Node, index as i64 + 1),
-            };
+            let record = house(
+                index as i64 + 1,
+                [index as f64 * 1e-4, 0.0],
+                address("1", &format!("Street {index}")),
+            );
             writer.add(&record.into(), None).expect("address");
         }
         writer.finish().expect("finish");
@@ -1743,27 +1683,16 @@ mod tests {
 
     #[test]
     fn projects_address_fields_for_search() {
-        let record = AddressRecord {
-            building: None,
-            access: Vec::new(),
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address: AddressComponents {
-                block_number_len: None,
-                areas: Vec::new(),
-                number: "221B".to_string(),
-                street: Some("Baker Street".to_string()),
-                place: None,
-                unit: None,
+        let record = house(
+            123,
+            [-0.1586, 51.5237],
+            AddressComponents {
                 locality: Some("London".to_string()),
-                region: None,
                 postcode: Some("NW1".to_string()),
                 country: Some("GB".to_string()),
+                ..address("221B", "Baker Street")
             },
-            geometry: point_geometry(-0.1586, 51.5237),
-            location_precision: LocationPrecision::Point,
-            source: SourceProvenance::osm(ObjectType::Node, 123),
-        };
+        );
 
         let projected = Document::from_record(
             42,
@@ -1835,20 +1764,7 @@ mod tests {
             geometry: point_geometry(-79.4, 43.6),
             source: DerivedSourceProvenance::osm_address_records(2),
         };
-        let place = PlaceRecord {
-            alt_names: Vec::new(),
-            name: "Toronto".to_string(),
-            place_type: "city".to_string(),
-            geometry: point_geometry(-79.4, 43.6),
-            source: SourceProvenance {
-                dataset: "osm".to_string(),
-                object_type: ObjectType::Node,
-                object_id: 1,
-                tags: Some(BTreeMap::new()),
-            },
-            prominence: Default::default(),
-            wikidata: None,
-        };
+        let place = place(1, "Toronto", "city", [-79.4, 43.6]);
 
         let postcode =
             Document::from_record(1, &postcode.into(), &[], &PostcodeAreas::default(), None);
@@ -1870,30 +1786,11 @@ mod tests {
     #[test]
     fn projects_poi_name_category_address_and_context() {
         let poi = PoiRecord {
-            alt_names: Vec::new(),
-            name: "Tim Hortons".to_string(),
-            category: "amenity:cafe".to_string(),
             address: Some(AddressComponents {
-                block_number_len: None,
-                areas: Vec::new(),
-                number: "123".to_string(),
-                street: Some("King Street West".to_string()),
-                place: None,
-                unit: None,
-                locality: None,
-                region: None,
                 postcode: Some("M5V 1A1".to_string()),
-                country: None,
+                ..address("123", "King Street West")
             }),
-            geometry: point_geometry(-79.38, 43.65),
-            location_precision: LocationPrecision::Point,
-            source: SourceProvenance::osm(ObjectType::Node, 5),
-            prominence: Default::default(),
-            wikidata: None,
-            brand: None,
-            details: None,
-            gers_aliases: Vec::new(),
-            aliases: Vec::new(),
+            ..poi(5, "Tim Hortons", "amenity:cafe", [-79.38, 43.65])
         };
 
         let projected = Document::from_record(
@@ -1928,16 +1825,8 @@ mod tests {
         let plain = PoiRecord {
             name: "Walmer Road Parkette".to_string(),
             address: Some(AddressComponents {
-                block_number_len: None,
-                areas: Vec::new(),
-                number: "227".to_string(),
-                street: Some("Walmer Road".to_string()),
-                place: None,
-                unit: None,
                 locality: Some("Toronto".to_string()),
-                region: None,
-                postcode: None,
-                country: None,
+                ..address("227", "Walmer Road")
             }),
             ..poi
         };

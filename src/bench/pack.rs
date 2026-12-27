@@ -277,7 +277,7 @@ fn pack_metrics(reader: &Reader) -> Result<PackMetricReport> {
     })
 }
 
-fn read_build_report(pack_file: &Path) -> Result<Option<BuilderReport>> {
+pub fn read_build_report(pack_file: &Path) -> Result<Option<BuilderReport>> {
     let Some(path) = pack_file
         .parent()
         .map(|dir| dir.join(AUDIT_DIR).join(BUILD_REPORT_FILE))
@@ -285,8 +285,8 @@ fn read_build_report(pack_file: &Path) -> Result<Option<BuilderReport>> {
     else {
         return Ok(None);
     };
-    let file = fs::File::open(&path).at("failed to open", &path)?;
-    Ok(Some(serde_json::from_reader(file)?))
+    let report = fs::read(&path).at("failed to read", &path)?;
+    Ok(Some(serde_json::from_slice(&report)?))
 }
 
 fn build_metrics(report: BuilderReport) -> BuildMetricReport {
@@ -593,14 +593,11 @@ mod tests {
 
     use std::sync::LazyLock;
 
-    use crate::geo::point_geometry;
     use crate::{
+        http::test_records::{address, house, place, poi},
         pack::RecordContext,
         record::context::AdminContextTuple,
-        record::{
-            AddressComponents, AddressRecord, LocationPrecision, ObjectType, PlaceLayer,
-            PlaceRecord, PoiRecord, SourceProvenance,
-        },
+        record::{AddressComponents, PlaceLayer},
         test_support::TempDir,
     };
 
@@ -621,15 +618,7 @@ mod tests {
                 .add(
                     &Record::Place(
                         layer,
-                        PlaceRecord {
-                            alt_names: Vec::new(),
-                            name: name.to_string(),
-                            place_type: "admin_level:8".to_string(),
-                            geometry: point_geometry(-79.4, 43.6),
-                            source: SourceProvenance::osm(ObjectType::Relation, object_id),
-                            prominence: Default::default(),
-                            wikidata: None,
-                        },
+                        place(object_id, name, "admin_level:8", [-79.4, 43.6]),
                     ),
                     None,
                 )
@@ -672,22 +661,8 @@ mod tests {
             (15, "Ali Baba", in_area(Some(north_york), Some(toronto))),
             (16, "Ali Baba", downtown),
         ] {
-            let poi = PoiRecord {
-                alt_names: Vec::new(),
-                name: name.to_string(),
-                category: "amenity:cafe".to_string(),
-                address: None,
-                geometry: point_geometry(-79.4, 43.6),
-                location_precision: LocationPrecision::Point,
-                source: SourceProvenance::osm(ObjectType::Node, object_id),
-                prominence: Default::default(),
-                wikidata: None,
-                brand: None,
-                details: None,
-                gers_aliases: Vec::new(),
-                aliases: Vec::new(),
-            };
-            writer.add(&poi.into(), context).expect("POI");
+            let cafe = poi(object_id, name, "amenity:cafe", [-79.4, 43.6]);
+            writer.add(&cafe.into(), context).expect("POI");
         }
     }
 
@@ -786,7 +761,6 @@ mod tests {
             report.pack.build.is_none(),
             "a Pack written directly has no build report"
         );
-        assert!(report.open.pack_reader_ms >= 0.0);
         assert_eq!(report.queries.search.case_count, 0);
     }
 
@@ -824,27 +798,17 @@ mod tests {
     fn write_wellington_address(writer: &mut PackFixture) {
         writer
             .add(
-                &AddressRecord {
-                    building: None,
-                    access: Vec::new(),
-                    disputed: false,
-                    street_postcodes: Vec::new(),
-                    address: AddressComponents {
-                        block_number_len: None,
-                        areas: Vec::new(),
-                        number: "10".to_string(),
-                        street: Some("Queen Street".to_string()),
-                        place: None,
-                        unit: None,
+                &house(
+                    1,
+                    [174.776, -41.288],
+                    AddressComponents {
                         locality: Some("Wellington".to_string()),
                         region: Some("Wellington".to_string()),
                         postcode: Some("6011".to_string()),
                         country: Some("NZ".to_string()),
+                        ..address("10", "Queen Street")
                     },
-                    geometry: point_geometry(174.776, -41.288),
-                    location_precision: LocationPrecision::Point,
-                    source: SourceProvenance::osm(ObjectType::Node, 1),
-                }
+                )
                 .into(),
                 None,
             )

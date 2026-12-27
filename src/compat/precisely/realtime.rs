@@ -10,11 +10,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BODY_NOT_VALID, Failure, INVALID_REQUEST, Preferences, country_code, error, found_status,
-    given, invalid_request, read_json,
+    invalid_request, read_json,
     result::{Autocomplete, Candidate, Feature, FoundBy, Product},
 };
 use crate::{
-    compat::{Args, VendorError, decode_id, native},
+    api::ForwardFeature,
+    compat::{Args, VendorError, decode_id, given, native},
     http::server::AppState,
     http::{
         problem::Problem,
@@ -171,20 +172,6 @@ struct Outcome {
 }
 
 impl Outcome {
-    fn found(
-        address_id: Option<String>,
-        features: &[Feature],
-        max: usize,
-        product: Product,
-    ) -> Self {
-        let results = features
-            .iter()
-            .take(max)
-            .map(|feature| feature.candidate(product))
-            .collect::<Vec<_>>();
-        Self::answered(address_id, results)
-    }
-
     fn answered(address_id: Option<String>, results: Vec<Candidate>) -> Self {
         let status = found_status(&results);
         Self {
@@ -214,27 +201,24 @@ impl Outcome {
         Self::failed(address_id, Failure::of(&problem, country), Some(problem))
     }
 
-    fn of_features<'a, T: 'a>(
+    fn of_features(
         address_id: Option<String>,
-        features: &'a [T],
+        features: &[ForwardFeature],
         max: usize,
         product: Product,
         asked_street: Option<&str>,
         lang: Option<&str>,
-    ) -> Self
-    where
-        &'a T: Into<Feature>,
-    {
-        let features = features.iter().map(Into::into).collect::<Vec<_>>();
+    ) -> Self {
         let results = features
             .iter()
             .take(max)
+            .map(Feature::from)
             .map(|feature| {
                 let mut candidate = feature.candidate(product);
                 feature.judge_street_parts(&mut candidate, asked_street);
                 candidate.in_language(lang)
             })
-            .collect::<Vec<_>>();
+            .collect();
         Self::answered(address_id, results)
     }
 }
@@ -390,7 +374,7 @@ pub(super) async fn reverse(
         let wanted = given(location.country.as_deref()).map(country_code);
         outcomes.push(match native::reverse(&state, args).await {
             Ok(collection) => {
-                let features = collection
+                let results = collection
                     .features
                     .iter()
                     .map(Feature::from)
@@ -406,9 +390,6 @@ pub(super) async fn reverse(
                                 .is_some_and(|code| code.eq_ignore_ascii_case(wanted))
                         })
                     })
-                    .collect::<Vec<_>>();
-                let results = features
-                    .iter()
                     .take(max)
                     .map(|feature| feature.reverse_candidate().in_language(lang.as_deref()))
                     .collect();
@@ -492,7 +473,7 @@ async fn lookup_key(
             None,
         );
     };
-    let empty = || Outcome::found(None, &[], 1, Product::Geocode);
+    let empty = || Outcome::answered(None, Vec::new());
     let Some(named) = decode_id(value) else {
         return empty();
     };
@@ -585,13 +566,10 @@ async fn complete(
     let collection = native::autocomplete(state, args)
         .await
         .map_err(|problem| Failure::of(&problem, address.country()).into_error(problem))?;
-    let features = collection
+    let mut predictions = collection
         .features
         .iter()
         .map(Feature::from)
-        .collect::<Vec<_>>();
-    let mut predictions = features
-        .iter()
         .map(|feature| {
             let mut candidate = feature.prediction(version);
             if version == Autocomplete::V1 {
@@ -700,7 +678,7 @@ mod tests {
                 &log,
                 vec![
                     busy("1"),
-                    Outcome::found(Some("2".to_string()), &[], 1, Product::Geocode)
+                    Outcome::answered(Some("2".to_string()), Vec::new())
                 ]
             )
             .await,
@@ -735,10 +713,7 @@ mod tests {
         );
         let (status, _, body) = answer(
             &log,
-            vec![
-                Outcome::found(Some("1".to_string()), &[], 1, Product::Geocode),
-                broken,
-            ],
+            vec![Outcome::answered(Some("1".to_string()), Vec::new()), broken],
         )
         .await;
         assert_eq!(status, StatusCode::PARTIAL_CONTENT);

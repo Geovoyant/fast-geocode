@@ -2,6 +2,7 @@ use crate::licences::OSM_DATASET;
 use crate::{
     country::CountryCode,
     record::{AddressComponents, InterpolationAddressComponents, InterpolationRange, ObjectType},
+    util::text::percent_encoded,
 };
 
 pub fn address_name(components: &AddressComponents) -> String {
@@ -123,17 +124,13 @@ pub fn interpolation_label(
         end = range.end,
         kind = range.kind
     );
-    [
-        Some(primary),
-        components.locality.clone(),
-        components.region.clone(),
-        components.postcode.clone(),
-        components.country.clone(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(", ")
+    comma_joined([
+        Some(primary.as_str()),
+        components.locality.as_deref(),
+        components.region.as_deref(),
+        components.postcode.as_deref(),
+        components.country.as_deref(),
+    ])
 }
 
 pub fn osm_record_id(object_type: ObjectType, object_id: i64) -> String {
@@ -145,7 +142,7 @@ pub fn record_id(dataset: &str, object_type: ObjectType, object_id: i64) -> Stri
 }
 
 pub fn derived_postcode_id(country: Option<CountryCode>, postcode: &str) -> String {
-    let postcode = url_safe_id_component(postcode);
+    let postcode = percent_encoded(postcode);
     match country {
         Some(country) => format!(
             "derived:osm:postcode:{}:{postcode}",
@@ -153,10 +150,6 @@ pub fn derived_postcode_id(country: Option<CountryCode>, postcode: &str) -> Stri
         ),
         None => format!("derived:osm:postcode:{postcode}"),
     }
-}
-
-pub fn derived_country_id(code: &str) -> String {
-    format!("derived:country:{code}")
 }
 
 pub fn estimated_address_id(number: u32, low_id: &str, high_id: &str) -> String {
@@ -169,7 +162,7 @@ pub fn interpolation_record_id(way_id: i64, low_node_id: i64, high_node_id: i64)
 
 pub(crate) fn place_record_id(object_type: ObjectType, object_id: i64, place_type: &str) -> String {
     match place_type.strip_prefix("derived_country:") {
-        Some(code) => derived_country_id(code),
+        Some(code) => format!("derived:country:{code}"),
         None => osm_record_id(object_type, object_id),
     }
 }
@@ -181,18 +174,6 @@ pub fn object_type_name(object_type: ObjectType) -> &'static str {
         ObjectType::Relation => "relation",
         ObjectType::Row => "row",
     }
-}
-
-fn url_safe_id_component(value: &str) -> String {
-    value
-        .bytes()
-        .flat_map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                vec![byte as char]
-            }
-            _ => format!("%{byte:02X}").chars().collect::<Vec<_>>(),
-        })
-        .collect()
 }
 
 #[cfg(test)]

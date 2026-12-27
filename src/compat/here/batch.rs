@@ -3,7 +3,7 @@ use std::{
     io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use axum::{
@@ -22,11 +22,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    compat::VendorError,
+    batch::BYTE_ORDER_MARK,
+    compat::{ChunkWriter, VendorError, first_language, write_chunks},
     http::server::AppState,
     http::{
         bounds::{MAX_BATCH_ID_CHARS, UPLOAD_STALL_SECONDS},
-        jobs::{self, Endpoint, Status},
+        jobs::{self, Endpoint, Status, Upload, unix_now},
         problem::{ErrorCode, Problem},
     },
 };
@@ -35,7 +36,7 @@ use super::{
     Area, Gs7Error, LatLng, Params, Rid,
     item::{Feature, Item, item},
     notify,
-    search::{Geocode, Qualified, first_language, reverse_items},
+    search::{Geocode, Qualified, reverse_items},
 };
 
 pub(super) const GEOCODE_HRN: &str = "hrn:here:service::olp-here:search-geocode-7";
@@ -99,17 +100,13 @@ impl OutputType {
 struct Meta {
     id: String,
     service: Service,
-    #[serde(default)]
     tag: Option<String>,
     billing_tags: Vec<String>,
     output_type: OutputType,
     output_delimiter: String,
-    #[serde(default)]
     output_columns: Option<Vec<String>>,
-    #[serde(default)]
     output_filter: Option<Vec<String>>,
     created: u64,
-    #[serde(default)]
     started: Option<u64>,
     items: usize,
     invalid: usize,
@@ -119,7 +116,6 @@ struct Meta {
     deleted: bool,
     expires_at: u64,
     request_id: String,
-    #[serde(default)]
     frozen: Option<Frozen>,
     #[serde(default)]
     notification_ids: Vec<String>,
@@ -304,12 +300,6 @@ pub(super) async fn version() -> Response {
 pub(super) async fn health(State(state): State<AppState>) -> Response {
     let status = if state.is_ready() { "ok" } else { "fail" };
     axum::Json(json!({ "status": status })).into_response()
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs())
 }
 
 pub(super) fn date_time(seconds: u64) -> String {
@@ -803,28 +793,6 @@ fn billing_tags(value: Option<&str>) -> Result<Vec<String>, BatchError> {
     Ok(tags)
 }
 
-#[derive(Debug)]
-struct Upload {
-    chunks: mpsc::Receiver<io::Result<Bytes>>,
-    chunk: Bytes,
-}
-
-impl Read for Upload {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        while self.chunk.is_empty() {
-            match self.chunks.blocking_recv() {
-                Some(Ok(chunk)) => self.chunk = chunk,
-                Some(Err(error)) => return Err(error),
-                None => return Ok(0),
-            }
-        }
-        let length = buf.len().min(self.chunk.len());
-        buf[..length].copy_from_slice(&self.chunk[..length]);
-        self.chunk = self.chunk.slice(length..);
-        Ok(length)
-    }
-}
-
 #[derive(Debug, Default)]
 struct Intake {
     items: usize,
@@ -958,8 +926,8 @@ impl Reader<'_> {
             }
             if first_line {
                 first_line = false;
-                if line.starts_with("\u{feff}".as_bytes()) {
-                    line.drain(..3);
+                if line.starts_with(BYTE_ORDER_MARK) {
+                    line.drain(..BYTE_ORDER_MARK.len());
                 }
             }
             while matches!(line.last(), Some(b'\n' | b'\r')) {
@@ -1011,14 +979,14 @@ impl Reader<'_> {
             read_record(layout, text, self.plan.input_delimiter)
         };
         let Some(record) = record else {
-            return self.invalid(&format!("InputLine_{number}"), text, &Invalid::line());
+            return self.invalid(number, text, &Invalid::line());
         };
         let rec_id = match record.get("recid") {
             None => number.to_string(),
             Some(rec_id) => match check_rec_id(rec_id) {
                 Ok(()) => rec_id.to_string(),
                 Err(invalid) => {
-                    return self.invalid(&format!("InputLine_{number}"), text, &invalid);
+                    return self.invalid(number, text, &invalid);
                 }
             },
         };
@@ -1043,14 +1011,14 @@ impl Reader<'_> {
             }
             Err(error) => {
                 let message = error.body_text(&format!("{}-{number}", self.request_id));
-                self.reject(&rec_id, error.status.as_u16(), &message)?;
+                self.reject(number, &rec_id, error.status.as_u16(), &message)?;
                 self.intake.rejected += 1;
             }
         }
         Ok(())
     }
 
-    fn invalid(&mut self, rec_id: &str, text: &str, invalid: &Invalid) -> io::Result<()> {
+    fn invalid(&mut self, number: usize, text: &str, invalid: &Invalid) -> io::Result<()> {
         #[derive(serde::Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Message<'a> {
@@ -1061,23 +1029,24 @@ impl Reader<'_> {
             action: &'a str,
             job_record: &'a str,
         }
+        let rec_id = format!("InputLine_{number}");
         let message = serde_json::to_string(&Message {
             status: 999,
-            record_id: rec_id,
+            record_id: &rec_id,
             title: "Illegal input line",
             cause: &invalid.cause,
             action: invalid.action,
             job_record: text,
         })?;
         self.intake.invalid += 1;
-        self.reject(rec_id, 999, &message)
+        self.reject(number, &rec_id, 999, &message)
     }
 
-    fn reject(&mut self, rec_id: &str, code: u16, message: &str) -> io::Result<()> {
+    fn reject(&mut self, number: usize, rec_id: &str, code: u16, message: &str) -> io::Result<()> {
         write_staged(
             &mut self.rejects,
             &mut self.remaining,
-            &json!({ "recId": rec_id, "code": code, "message": message }),
+            &json!({ "number": number, "recId": rec_id, "code": code, "message": message }),
         )
     }
 }
@@ -1207,7 +1176,10 @@ fn translate(service: Service, record: &Record) -> Result<Translated, Gs7Error> 
             .filter(|limit| (1..=100).contains(limit))
             .ok_or_else(|| Gs7Error::illegal("limit", value, "Provide an integer from 1 to 100"))?,
     };
-    let lang = record.get("lang").and_then(first_language);
+    let lang = record
+        .get("lang")
+        .and_then(first_language)
+        .map(str::to_string);
     super::check_show(
         record.get("show"),
         match service {
@@ -1279,6 +1251,7 @@ fn translate(service: Service, record: &Record) -> Result<Translated, Gs7Error> 
             })
         }
         Service::Revgeocode => {
+            const MAX: f64 = crate::reverse::MAX_RADIUS_M;
             let area = record.get("in").map(bare_circle);
             let (center, radius_m) = match (record.get("at"), area.as_deref()) {
                 (Some(at), None) => (LatLng::parse("at", at)?, None),
@@ -1305,23 +1278,24 @@ fn translate(service: Service, record: &Record) -> Result<Translated, Gs7Error> 
                     ));
                 }
             };
-            let mut fields = vec![
-                ("lon", center.lng.to_string()),
-                ("lat", center.lat.to_string()),
-            ];
-            if let Some(radius) = radius_m {
-                const MAX: f64 = crate::reverse::MAX_RADIUS_M;
-                if radius > MAX {
-                    return Err(Gs7Error::illegal(
-                        "in",
-                        area.as_deref().unwrap_or_default(),
-                        format!("Provide a radius greater than zero and at most {MAX} meters"),
-                    ));
-                }
-                fields.push(("radius", radius.to_string()));
+            if radius_m.is_some_and(|radius| radius > MAX) {
+                return Err(Gs7Error::illegal(
+                    "in",
+                    area.as_deref().unwrap_or_default(),
+                    format!("Provide a radius greater than zero and at most {MAX} meters"),
+                ));
             }
             Ok(Translated {
-                fields,
+                fields: vec![
+                    ("lon", center.lng.to_string()),
+                    ("lat", center.lat.to_string()),
+                    (
+                        "radius",
+                        crate::compat::radius(
+                            radius_m.unwrap_or(crate::compat::NEAREST_HOUSE_RADIUS_M),
+                        ),
+                    ),
+                ],
                 limit,
                 radius_m: radius_m.map(|radius| radius.ceil() as u64),
             })
@@ -1503,10 +1477,7 @@ async fn stage_upload(
     gzip: bool,
 ) -> Result<(Staging, Plan, Intake, u64), BatchError> {
     let (chunks_tx, chunks) = mpsc::channel(32);
-    let upload = Upload {
-        chunks,
-        chunk: Bytes::new(),
-    };
+    let upload = Upload::new(chunks);
     let max_items = stage.state.limits().max_job_rows();
     let stopping = stage.state.stopping().clone();
     let request_id = request_id.to_string();
@@ -1603,7 +1574,7 @@ async fn launch(
     };
     let items = File::open(file(state, &meta.id, "items")).map_err(internal)?;
     let (lines_tx, lines_rx) = mpsc::channel::<io::Result<Bytes>>(16);
-    task::spawn_blocking(move || feed(items, &answered, &lines_tx));
+    task::spawn_blocking(move || feed(items, &answered, lines_tx));
     let body = crate::compat::channel_body(lines_rx);
     let job = jobs::submit(
         state,
@@ -1661,51 +1632,36 @@ async fn announce_end(state: &AppState, id: &str, run: &str) {
     notify::deliver(state, &view.meta.notification_ids, &facts);
 }
 
-fn feed(items: File, answered: &[u64], lines: &mpsc::Sender<io::Result<Bytes>>) {
-    let mut items = BufReader::new(items);
-    let mut chunk = Vec::with_capacity(crate::http::jobs::STREAM_CHUNK_BYTES);
-    let mut line = Vec::new();
-    let mut ordinal = 0usize;
-    loop {
-        line.clear();
-        match items.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(error) => {
-                let _ = lines.blocking_send(Err(error));
-                return;
+fn feed(items: File, answered: &[u64], lines: mpsc::Sender<io::Result<Bytes>>) {
+    write_chunks(lines, |out| {
+        let mut items = BufReader::new(items);
+        let mut line = Vec::new();
+        let mut ordinal = 0usize;
+        while items.read_until(b'\n', &mut line)? > 0 {
+            let done = answered
+                .get(ordinal / 64)
+                .is_some_and(|word| word & (1 << (ordinal % 64)) != 0);
+            ordinal += 1;
+            if !done {
+                out.write_all(&line)?;
             }
+            line.clear();
         }
-        let done = answered
-            .get(ordinal / 64)
-            .is_some_and(|word| word & (1 << (ordinal % 64)) != 0);
-        ordinal += 1;
-        if done {
-            continue;
-        }
-        chunk.extend_from_slice(&line);
-        if chunk.len() >= crate::http::jobs::STREAM_CHUNK_BYTES
-            && lines
-                .blocking_send(Ok(Bytes::from(std::mem::take(&mut chunk))))
-                .is_err()
-        {
-            return;
-        }
-    }
-    if !chunk.is_empty() {
-        let _ = lines.blocking_send(Ok(Bytes::from(chunk)));
-    }
+        Ok(())
+    });
 }
 
 #[derive(Debug, Deserialize)]
 struct OgLine {
-    #[serde(default)]
     id: Option<String>,
     status: u16,
-    #[serde(default)]
     response: Option<OgResponse>,
-    #[serde(default)]
     error: Option<OgProblem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LineId {
+    id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1715,11 +1671,8 @@ struct OgResponse {
 
 #[derive(Debug, Deserialize)]
 struct OgProblem {
-    #[serde(default)]
     error_code: Option<String>,
-    #[serde(default)]
     detail: Option<String>,
-    #[serde(default)]
     request_id: Option<String>,
     #[serde(default)]
     invalid_params: Vec<OgParam>,
@@ -1759,7 +1712,7 @@ fn carried(id: &str) -> Option<Carried<'_>> {
 fn each_line_as_written(
     state: &AppState,
     meta: &Meta,
-    mut each: impl FnMut(&Carried<'_>, OgLine, Written) -> io::Result<()>,
+    mut each: impl FnMut(&Carried<'_>, Written),
 ) -> io::Result<()> {
     for (run_index, run) in meta.runs.iter().enumerate() {
         let Some(job) = state.jobs().get(run) else {
@@ -1779,16 +1732,13 @@ fn each_line_as_written(
                 offset,
             };
             offset += read as u64;
-            let Ok(parsed) = serde_json::from_str::<OgLine>(&line) else {
-                continue;
-            };
-            let Some(id) = parsed.id.clone() else {
+            let Ok(LineId { id }) = serde_json::from_str(&line) else {
                 continue;
             };
             let Some(carried) = carried(&id) else {
                 continue;
             };
-            each(&carried, parsed, at)?;
+            each(&carried, at);
         }
     }
     Ok(())
@@ -1806,11 +1756,10 @@ fn each_line(
     mut each: impl FnMut(&Carried<'_>, OgLine) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut at: Vec<Option<Written>> = vec![None; meta.items];
-    each_line_as_written(state, meta, |carried, _, written| {
+    each_line_as_written(state, meta, |carried, written| {
         if let Some(slot) = at.get_mut(carried.ordinal) {
             slot.get_or_insert(written);
         }
-        Ok(())
     })?;
     let mut runs = meta
         .runs
@@ -1847,11 +1796,10 @@ fn each_line(
 
 fn answered(state: &AppState, meta: &Meta) -> io::Result<Vec<u64>> {
     let mut answered = vec![0u64; meta.items.div_ceil(64)];
-    each_line_as_written(state, meta, |carried, _, _| {
+    each_line_as_written(state, meta, |carried, _| {
         if let Some(word) = answered.get_mut(carried.ordinal / 64) {
             *word |= 1 << (carried.ordinal % 64);
         }
-        Ok(())
     })?;
     Ok(answered)
 }
@@ -1918,7 +1866,7 @@ pub(super) async fn stop(
     UrlPath(id): UrlPath<String>,
 ) -> Response {
     let answer = async {
-        let _guard = LOCK.lock().await;
+        let guard = LOCK.lock().await;
         let current = find(&state, &id)?;
         if current.status != "inProgress" {
             return Ok(current);
@@ -1926,11 +1874,13 @@ pub(super) async fn stop(
         let mut meta = current.meta;
         meta.stopped = true;
         save(&state, &meta).map_err(internal)?;
-        if let Some(job) = meta.runs.last().and_then(|run| state.jobs().get(run)) {
+        let job = meta.runs.last().and_then(|run| state.jobs().get(run));
+        drop(guard);
+        if let Some(job) = job {
             job.cancel();
             let _ = tokio::time::timeout(STOP_WAIT, job.ended()).await;
         }
-        view(&state, meta).ok_or_else(BatchError::job_not_found)
+        read_view(&state, &id).await
     };
     job_answer(
         answer.await,
@@ -2379,22 +2329,22 @@ fn write_results(state: &AppState, meta: &Meta, out: &mut impl Write) -> io::Res
 fn write_errors(state: &AppState, meta: &Meta, out: &mut impl Write) -> io::Result<()> {
     let delimiter = meta.output_delimiter.as_str();
     writeln!(out, "recId{delimiter}errorCode{delimiter}errorMessage")?;
-    if let Ok(rejects) = File::open(file(state, &meta.id, "rejects")) {
-        for line in BufReader::new(rejects).lines() {
-            let line = line?;
-            let Ok(reject) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            writeln!(
-                out,
-                "{}{delimiter}{}{delimiter}{}",
-                quoted(reject["recId"].as_str().unwrap_or_default(), delimiter),
-                reject["code"],
-                reject["message"]
-                    .as_str()
-                    .map_or_else(|| reject["message"].to_string(), str::to_string),
-            )?;
+    let mut accepted_before = Vec::new();
+    let rejects = File::open(file(state, &meta.id, "rejects"))?;
+    for line in BufReader::new(rejects).lines() {
+        let reject = serde_json::from_str::<Value>(&line?)?;
+        if let Some(number) = reject["number"].as_u64() {
+            accepted_before.push(number - 1 - accepted_before.len() as u64);
         }
+        writeln!(
+            out,
+            "{}{delimiter}{}{delimiter}{}",
+            quoted(reject["recId"].as_str().unwrap_or_default(), delimiter),
+            reject["code"],
+            reject["message"]
+                .as_str()
+                .map_or_else(|| reject["message"].to_string(), str::to_string),
+        )?;
     }
     each_line(state, meta, |carried, line| {
         let Some(problem) = line.error.as_ref().filter(|_| line.status != 200) else {
@@ -2410,12 +2360,13 @@ fn write_errors(state: &AppState, meta: &Meta, out: &mut impl Write) -> io::Resu
             problem.detail.as_deref(),
         );
         let request_id = problem.request_id.as_deref().unwrap_or(&meta.request_id);
+        let rejected = accepted_before.partition_point(|before| *before <= carried.ordinal as u64);
         writeln!(
             out,
             "{}{delimiter}{}{delimiter}{}",
             quoted(carried.rec_id, delimiter),
             line.status,
-            error.body_text(&format!("{request_id}-{}", carried.ordinal + 1)),
+            error.body_text(&format!("{request_id}-{}", carried.ordinal + 1 + rejected)),
         )
     })
 }
@@ -2428,16 +2379,7 @@ fn download(
 ) -> Response {
     let (chunks_tx, chunks_rx) = mpsc::channel::<io::Result<Bytes>>(16);
     let state = state.clone();
-    task::spawn_blocking(move || {
-        let mut out = ChunkWriter {
-            chunk: Vec::with_capacity(crate::http::jobs::STREAM_CHUNK_BYTES),
-            chunks: chunks_tx,
-        };
-        let written = write(&state, &meta, &mut out).and_then(|()| out.flush());
-        if let Err(error) = written {
-            let _ = out.chunks.blocking_send(Err(error));
-        }
-    });
+    task::spawn_blocking(move || write_chunks(chunks_tx, |out| write(&state, &meta, out)));
     let body = crate::compat::channel_body(chunks_rx);
     let disposition = HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
         .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
@@ -2449,32 +2391,6 @@ fn download(
         body,
     )
         .into_response()
-}
-
-#[derive(Debug)]
-struct ChunkWriter {
-    chunk: Vec<u8>,
-    chunks: mpsc::Sender<io::Result<Bytes>>,
-}
-
-impl Write for ChunkWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.chunk.extend_from_slice(bytes);
-        if self.chunk.len() >= crate::http::jobs::STREAM_CHUNK_BYTES {
-            self.flush()?;
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if self.chunk.is_empty() {
-            return Ok(());
-        }
-        let chunk = Bytes::from(std::mem::take(&mut self.chunk));
-        self.chunks
-            .blocking_send(Ok(chunk))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the download was dropped"))
-    }
 }
 
 pub(super) async fn results(
@@ -2504,9 +2420,7 @@ pub(super) async fn results(
         return StatusCode::NO_CONTENT.into_response();
     }
     let name = format!("{}-results.txt", view.meta.id);
-    download(&state, view.meta, &name, |state, meta, out| {
-        write_results(state, meta, out)
-    })
+    download(&state, view.meta, &name, write_results)
 }
 
 pub(super) async fn errors(
@@ -2532,9 +2446,7 @@ pub(super) async fn errors(
         return StatusCode::NO_CONTENT.into_response();
     }
     let name = format!("{}-errors.txt", view.meta.id);
-    download(&state, view.meta, &name, |state, meta, out| {
-        write_errors(state, meta, out)
-    })
+    download(&state, view.meta, &name, write_errors)
 }
 
 #[cfg(test)]
@@ -2704,8 +2616,7 @@ mod tests {
         fs::write(&path, lines.collect::<String>()).expect("items");
         let answered = [0b101, 0b10];
         let (sender, mut receiver) = mpsc::channel(16);
-        feed(File::open(&path).expect("items"), &answered, &sender);
-        drop(sender);
+        feed(File::open(&path).expect("items"), &answered, sender);
         let mut fed = Vec::new();
         while let Some(chunk) = receiver.blocking_recv() {
             fed.extend_from_slice(&chunk.expect("chunk"));
@@ -2890,6 +2801,19 @@ mod tests {
             translate(Service::Geocode, &record).unwrap().fields
         };
         assert_eq!(fields("CAN"), fields("countryCode:CAN"));
+    }
+
+    #[test]
+    fn revgeocode_looks_as_far_as_the_live_endpoint() {
+        for (name, value, radius, stated) in [
+            ("at", "52.5,13.3", "150", None),
+            ("in", "52.5,13.3,5", "30", Some(5)),
+        ] {
+            let record = Record(vec![(name.into(), value.into())]);
+            let translated = translate(Service::Revgeocode, &record).unwrap();
+            assert_eq!(translated.fields[2], ("radius", radius.to_string()));
+            assert_eq!(translated.radius_m, stated);
+        }
     }
 
     #[test]

@@ -38,7 +38,7 @@ impl Spill for Use {
     fn decode(input: &mut &[u8]) -> Result<Self> {
         Ok(Self {
             name: get_str(input)?.to_string(),
-            country: country_of(get_u64(input)?)?,
+            country: CountryCode::from_stored(get_u64(input)?)?,
             level: u8::try_from(get_u64(input)?).map_err(|_| Error::Decode("a level past u8"))?,
             count: get_u64(input)?,
         })
@@ -91,7 +91,7 @@ impl Spill for Named {
             seq: get_u64(input)?,
             entry: Entry {
                 count: get_u64(input)?,
-                country: country_of(get_u64(input)?)?,
+                country: CountryCode::from_stored(get_u64(input)?)?,
                 levels: u8::try_from(get_u64(input)?)
                     .map_err(|_| Error::Decode("levels past u8"))?,
             },
@@ -105,17 +105,6 @@ impl Spill for Named {
 
 fn country_value(country: Option<CountryCode>) -> u64 {
     country.map_or(0, |country| u64::from(country.to_u16()))
-}
-
-fn country_of(value: u64) -> Result<Option<CountryCode>> {
-    match value {
-        0 => Ok(None),
-        value => u16::try_from(value)
-            .ok()
-            .and_then(CountryCode::from_u16)
-            .map(Some)
-            .ok_or(Error::Decode("not a country code")),
-    }
 }
 
 #[derive(Debug)]

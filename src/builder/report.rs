@@ -52,9 +52,7 @@ pub struct BuilderReport {
     pub checkpoints: CheckpointReport,
     #[serde(default)]
     pub resumes: Vec<ResumeReport>,
-    #[serde(default)]
     pub qrank: Option<QRankReport>,
-    #[serde(default)]
     pub timezones: Option<TimezoneReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overture: Option<super::osm::OvertureReport>,
@@ -336,7 +334,6 @@ pub struct StageReport {
     pub peak_scratch_bytes: u64,
     pub peak_rss_bytes: u64,
     pub peak_budget_bytes: u64,
-    #[serde(default)]
     pub peak_heap_bytes: Option<u64>,
     pub shares: BoundShares,
     pub bound: Bound,
@@ -792,7 +789,7 @@ impl BuilderReport {
         source_tags: Option<&BTreeMap<String, String>>,
     ) {
         self.accept_layer("address");
-        match address.location_precision() {
+        match address.location_precision {
             LocationPrecision::Point => self.accepted.node_addresses += 1,
             LocationPrecision::Centroid => self.accepted.way_centroid_addresses += 1,
         }
@@ -928,7 +925,7 @@ impl BuilderReport {
 
             *quality
                 .by_location_precision
-                .entry(location_precision_name(address.location_precision()).to_string())
+                .entry(location_precision_name(address.location_precision).to_string())
                 .or_default() += 1;
             *quality
                 .by_context_shape
@@ -1501,8 +1498,7 @@ const POI_CONTEXT_KEYS: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use crate::geo::point_geometry;
-    use crate::record::{AddressComponents, SourceProvenance};
+    use crate::http::test_records::{address, house};
 
     #[test]
     fn a_stage_is_bound_by_the_resource_it_kept_busiest() {
@@ -1541,12 +1537,6 @@ mod tests {
         assert!(rows[0].contains("      5M "), "{}", rows[0]);
         assert!(rows[1].contains("     n/a "), "{}", rows[1]);
         assert!(rows[2].contains("      0M "), "{}", rows[2]);
-        let mut old = serde_json::to_value(stage(Some(1))).expect("json");
-        old.as_object_mut()
-            .expect("object")
-            .remove("peak_heap_bytes");
-        let old: StageReport = serde_json::from_value(old).expect("json");
-        assert_eq!(old.peak_heap_bytes, None);
     }
 
     #[test]
@@ -1572,7 +1562,7 @@ mod tests {
                     false,
                 );
                 report.accept_address_with_tags(
-                    &address_record("", object_id, Some("King Street"), None, None, None, None),
+                    &house(object_id, [-79.3832, 43.6532], address("10", "King Street")),
                     None,
                 );
             }
@@ -1588,15 +1578,7 @@ mod tests {
 
     #[test]
     fn records_accepted_address_quality_and_samples_missing_context() {
-        let address = address_record(
-            "osm:node:10",
-            10,
-            Some("King Street"),
-            None,
-            None,
-            None,
-            None,
-        );
+        let address = house(10, [-79.3832, 43.6532], address("10", "King Street"));
         let tags = tag_map(&[("addr:housenumber", "10"), ("addr:street", "King Street")]);
         let mut report = BuilderReport::default();
 
@@ -1821,38 +1803,5 @@ mod tests {
                 .get("likely_usable_missing_source_data"),
             Some(&10)
         );
-    }
-
-    fn address_record(
-        _id: &str,
-        object_id: i64,
-        street: Option<&str>,
-        locality: Option<&str>,
-        region: Option<&str>,
-        postcode: Option<&str>,
-        country: Option<&str>,
-    ) -> AddressRecord {
-        let street = street.map(str::to_string);
-        AddressRecord {
-            building: None,
-            access: Vec::new(),
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address: AddressComponents {
-                block_number_len: None,
-                areas: Vec::new(),
-                number: "10".to_string(),
-                street,
-                place: None,
-                unit: None,
-                locality: locality.map(str::to_string),
-                region: region.map(str::to_string),
-                postcode: postcode.map(str::to_string),
-                country: country.map(str::to_string),
-            },
-            geometry: point_geometry(-79.3832, 43.6532),
-            location_precision: LocationPrecision::Point,
-            source: SourceProvenance::osm(ObjectType::Node, object_id),
-        }
     }
 }

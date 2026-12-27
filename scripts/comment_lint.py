@@ -7,7 +7,7 @@ from pathlib import Path
 import tree_sitter_rust
 from tree_sitter import Language, Parser
 
-RUST = Language(tree_sitter_rust.language())
+PARSER = Parser(Language(tree_sitter_rust.language()))
 CONTRACT_DERIVES = re.compile(r"\b(ToSchema|IntoParams|ToResponse|OpenApi|Parser|Args|Subcommand|ValueEnum)\b")
 ITEMS = {
     "function_item",
@@ -80,29 +80,27 @@ def kind(comment):
 
 
 class Crate:
-    def __init__(self, root, library):
-        self.root = root
+    def __init__(self, library):
         self.library = library
         self.public_modules = set()
         self.reexported = {}
         if library is not None:
-            self.walk_module(library, (), True)
+            self.walk_module(library, True)
 
-    def module_file(self, parent_file, parent_is_root, name):
-        directory = parent_file.parent if parent_is_root else parent_file.with_suffix("")
+    def module_file(self, directory, name):
         for candidate in (directory / f"{name}.rs", directory / name / "mod.rs"):
             if candidate.exists():
                 return candidate
         return None
 
-    def walk_module(self, path, module, public):
+    def walk_module(self, path, public):
         tree = PARSER.parse(path.read_bytes())
         if public:
             self.public_modules.add(path.resolve())
         is_root = path.name in ("lib.rs", "main.rs", "mod.rs")
-        self.walk_items(tree.root_node, path, is_root, module, public)
+        self.walk_items(tree.root_node, path, path.parent if is_root else path.with_suffix(""), public)
 
-    def walk_items(self, node, path, is_root, module, public):
+    def walk_items(self, node, path, directory, public):
         for child in node.named_children:
             if child.type == "mod_item" and not is_cfg_test(child):
                 name = text(child.child_by_field_name("name"))
@@ -110,26 +108,21 @@ class Crate:
                 body = child.child_by_field_name("body")
                 if body is not None:
                     continue
-                file = self.module_file(path, is_root, name)
+                file = self.module_file(directory, name)
                 if file is not None:
-                    self.walk_module(file, module + (name,), child_public)
+                    self.walk_module(file, child_public)
             elif child.type == "use_declaration" and visibility(child) == "pub" and public and not is_doc_hidden(child):
-                self.record_reexport(child, path, is_root)
+                self.record_reexport(child, path, directory)
 
-    def record_reexport(self, node, path, is_root):
+    def record_reexport(self, node, path, module_directory):
         argument = node.child_by_field_name("argument")
         for target in use_paths(text(argument)):
             segments = [segment for segment in target if segment not in ("self", "crate")]
             if not segments:
                 continue
-            base = self.library.parent if target[0] == "crate" else (path.parent if is_root else path.with_suffix(""))
-            directory = base
+            directory = self.library.parent if target[0] == "crate" else module_directory
             for index, segment in enumerate(segments):
-                file = None
-                for candidate in (directory / f"{segment}.rs", directory / segment / "mod.rs"):
-                    if candidate.exists():
-                        file = candidate
-                        break
+                file = self.module_file(directory, segment)
                 if file is None:
                     owner = directory.with_suffix(".rs") if index else path
                     if not owner.exists():
@@ -137,7 +130,7 @@ class Crate:
                     self.reexported.setdefault(owner.resolve(), set()).add(segment)
                     break
                 if index == len(segments) - 1:
-                    self.walk_module(file, (), True)
+                    self.walk_module(file, True)
                 directory = file.parent if file.name == "mod.rs" else file.with_suffix("")
 
 
@@ -168,9 +161,6 @@ def use_paths(source):
         return out
 
     return [path for path in expand([], source) if path and path[-1] != "*"]
-
-
-PARSER = Parser(RUST)
 
 
 def target_of(comment):
@@ -310,8 +300,8 @@ def lint_source(source, display, path, crate):
 def lint(root, paths):
     root = Path(root)
     library = root / "src" / "lib.rs"
-    library_crate = Crate(root, library if library.exists() else None)
-    binary_crate = Crate(root, None)
+    library_crate = Crate(library if library.exists() else None)
+    binary_crate = Crate(None)
     problems = []
     for relative in paths:
         path = root / relative
@@ -328,17 +318,16 @@ def tracked(root):
     return [path for path in output.decode().split("\0") if path]
 
 
-def main(argv):
+def run(lint, summary, argv):
     root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"]).decode().strip())
-    paths = argv or tracked(root)
-    problems = lint(root, paths)
+    problems = lint(root, argv or tracked(root))
     for problem in problems:
         print(problem)
     if problems:
-        print(f"\n{len(problems)} comment(s) break the rule in AGENTS.md#comments.", file=sys.stderr)
+        print(f"\n{len(problems)} {summary}", file=sys.stderr)
         return 1
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(run(lint, "comment(s) break the rule in AGENTS.md#comments.", sys.argv[1:]))

@@ -29,7 +29,6 @@ pub(crate) const STREET_TYPE_ABBREVIATIONS: &[(&str, &str)] = &[
 pub(crate) fn expand_address_abbreviations(value: &str) -> String {
     let mut words = Vec::<Cow<'_, str>>::new();
     let mut previous: Option<&str> = None;
-    let mut last_word: Option<&str> = None;
     for token in value.split_whitespace() {
         let replacement = match token {
             "st" if previous.is_none_or(is_numeric_token) => None,
@@ -38,8 +37,9 @@ pub(crate) fn expand_address_abbreviations(value: &str) -> String {
                 .find(|(abbreviation, _)| *abbreviation == token)
                 .map(|(_, word)| *word)
                 .or_else(|| {
-                    last_word
-                        .is_some_and(is_street_type)
+                    words
+                        .last()
+                        .is_some_and(|word| is_street_type(word))
                         .then(|| direction_word(token))
                         .flatten()
                 }),
@@ -59,9 +59,17 @@ pub(crate) fn expand_address_abbreviations(value: &str) -> String {
         }
         words.push(word.into());
         previous = Some(token);
-        last_word = Some(word);
     }
     words.join(" ")
+}
+
+pub(crate) fn expand_street_name(key: &str) -> String {
+    let text = expand_address_abbreviations(key);
+    let last = text.rfind(' ').map_or(0, |space| space + 1);
+    match direction_word(&text[last..]) {
+        Some(direction) => format!("{}{direction}", &text[..last]),
+        None => text,
+    }
 }
 
 fn ordinal_number(word: &str) -> Option<u32> {
@@ -130,18 +138,22 @@ pub(crate) fn expand_final_direction(words: &mut [String]) {
     }
 }
 
+pub(crate) const DIRECTIONS: [(&str, &str); 8] = [
+    ("n", "north"),
+    ("s", "south"),
+    ("e", "east"),
+    ("w", "west"),
+    ("ne", "northeast"),
+    ("nw", "northwest"),
+    ("se", "southeast"),
+    ("sw", "southwest"),
+];
+
 pub(crate) fn direction_word(abbreviation: &str) -> Option<&'static str> {
-    Some(match abbreviation {
-        "e" => "east",
-        "n" => "north",
-        "s" => "south",
-        "w" => "west",
-        "ne" => "northeast",
-        "nw" => "northwest",
-        "se" => "southeast",
-        "sw" => "southwest",
-        _ => return None,
-    })
+    DIRECTIONS
+        .iter()
+        .find(|(short, _)| *short == abbreviation)
+        .map(|(_, full)| *full)
 }
 
 pub(crate) fn is_street_type(word: &str) -> bool {

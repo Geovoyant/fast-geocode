@@ -56,9 +56,6 @@ impl Segment {
             let high = bounds[axis + 2];
             let origin = self.0[axis];
             if delta == 0 {
-                if !(low..=high).contains(&origin) {
-                    return None;
-                }
                 continue;
             }
             let a = ratio(i128::from(low) - i128::from(origin), delta);

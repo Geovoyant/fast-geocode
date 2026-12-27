@@ -3,7 +3,7 @@ import io
 import re
 import zipfile
 
-from . import fetch, paths, unzip
+from . import capitalised, fetch, paths, unzip
 
 BASE = "https://www150.statcan.gc.ca/n1/en/pub/46-26-0001/2021001/"
 # StatCan publishes no file for NL, YT or NU.
@@ -40,7 +40,8 @@ RELEASE = "v1.0, 2021"
 UPPER = {"NE", "NW", "SE", "SW", "RR", "PEI", "BC"}
 ROMAN = re.compile(r"\b(?=[ivx]{2,}\b)[ivx]+\b", re.IGNORECASE)
 # French particles, lower-cased inside a name as Canada Post writes them.
-PARTICLES = {"de", "du", "des", "la", "le", "les", "d'", "l'", "et", "aux", "au"}
+PARTICLES = {"de", "du", "des", "la", "le", "les", "et", "aux", "au"}
+ELIDED = ("d'", "l'")
 # Some sources write the suite before the civic number in street_no ('10 - 4271',
 # '206 52521') and leave unit empty.
 UNIT_FIRST = r"^[0-9]+[A-Za-z]?( +| *- *)[0-9]"
@@ -81,13 +82,15 @@ def providers(path):
 def title(text):
     if not text or not text.isupper():
         return text
-    words = re.sub(r"\b([^\W\d_])", lambda m: m[1].upper(), text.lower()).split(" ")
+    words = capitalised(text).split(" ")
     out = []
     for i, word in enumerate(words):
         if word.upper() in UPPER:
             out.append(word.upper())
         elif i and word.lower() in PARTICLES:
             out.append(word.lower())
+        elif i and word.lower().startswith(ELIDED):
+            out.append(word[0].lower() + word[1:])
         else:
             out.append(word)
     return ROMAN.sub(lambda m: m[0].upper(), " ".join(out))
@@ -114,7 +117,7 @@ def place(text):
     # recased whole.
     slug = "_" in text
     text = PLACE_SUFFIX.sub("", PLACE_PREFIX.sub("", text.replace("_", " "))).replace("-County", " County")
-    return text.title() if slug or not any(ch.isupper() for ch in text) else text
+    return capitalised(text) if slug or not any(ch.isupper() for ch in text) else text
 
 
 def finish(row):

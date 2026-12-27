@@ -50,6 +50,11 @@ impl Named {
 
 fn letters(postcode: &str) -> Option<String> {
     compact_postcode(postcode)
-        .map(|postcode| postcode_letters(&postcode))
+        .map(|postcode| {
+            postcode
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect::<String>()
+        })
         .filter(|postcode| !postcode.is_empty())
 }

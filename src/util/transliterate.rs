@@ -3,7 +3,7 @@ pub(crate) fn to_latin(name: &str) -> Option<String> {
     let mut out = String::with_capacity(lower.len());
     let mut changed = false;
     let mut kana = Vec::new();
-    let mut chars = lower.chars().peekable();
+    let mut chars = lower.chars();
     while let Some(character) = chars.next() {
         if let Some(hiragana) = as_hiragana(character) {
             kana.push(hiragana);
@@ -14,7 +14,8 @@ pub(crate) fn to_latin(name: &str) -> Option<String> {
             kana.clear();
             changed = true;
         }
-        if let Some(latin) = greek_digraph(character, chars.peek().copied()) {
+        let mut ahead = chars.clone();
+        if let Some(latin) = greek_digraph(character, ahead.next(), ahead.next()) {
             chars.next();
             out.push_str(latin);
             changed = true;
@@ -136,10 +137,40 @@ fn small(kana: char) -> Option<(&'static str, bool)> {
     })
 }
 
+fn voiced(kana: char) -> char {
+    match kana {
+        'か' => 'が',
+        'き' => 'ぎ',
+        'く' => 'ぐ',
+        'け' => 'げ',
+        'こ' => 'ご',
+        'さ' => 'ざ',
+        'し' => 'じ',
+        'す' => 'ず',
+        'せ' => 'ぜ',
+        'そ' => 'ぞ',
+        'た' => 'だ',
+        'ち' => 'ぢ',
+        'つ' => 'づ',
+        'て' => 'で',
+        'と' => 'ど',
+        'は' => 'ば',
+        'ひ' => 'び',
+        'ふ' => 'ぶ',
+        'へ' => 'べ',
+        'ほ' => 'ぼ',
+        _ => kana,
+    }
+}
+
 fn romanize_kana(kana: &[char]) -> Option<String> {
     let mut syllables: Vec<String> = Vec::with_capacity(kana.len());
     let mut double_next = false;
-    for &character in kana {
+    for (at, &character) in kana.iter().enumerate() {
+        let character = match at.checked_sub(1) {
+            Some(before) if character == 'ゞ' => voiced(kana[before]),
+            _ => character,
+        };
         match character {
             'っ' => {
                 double_next = true;
@@ -165,8 +196,9 @@ fn romanize_kana(kana: &[char]) -> Option<String> {
         }
         let syllable = syllable(character)?;
         let previous = syllables.last().map(String::as_str).unwrap_or_default();
+        let starts_w = matches!(kana.get(at + 1), Some('ぁ' | 'ぃ' | 'ぇ' | 'ぉ'));
         let long = match syllable {
-            "u" => previous.ends_with('o') || previous.ends_with('u'),
+            "u" => !starts_w && (previous.ends_with('o') || previous.ends_with('u')),
             "o" => previous.ends_with('o'),
             _ => false,
         };
@@ -286,13 +318,21 @@ fn greek(character: char) -> Option<&'static str> {
     })
 }
 
-fn greek_digraph(character: char, next: Option<char>) -> Option<&'static str> {
+fn greek_digraph(
+    character: char,
+    next: Option<char>,
+    following: Option<char>,
+) -> Option<&'static str> {
     if !matches!(next?, 'υ' | 'ύ') {
         return None;
     }
+    let voiceless =
+        following.is_none_or(|letter| !letter.is_alphabetic() || "θκξπσςτφχψ".contains(letter));
     Some(match character {
         'ο' | 'ό' => "ou",
+        'α' | 'ά' if voiceless => "af",
         'α' | 'ά' => "av",
+        'ε' | 'έ' if voiceless => "ef",
         'ε' | 'έ' => "ev",
         _ => return None,
     })
@@ -319,7 +359,11 @@ mod tests {
             ("まっちゃ", "matcha"),
             ("ヴィラ", "vira"),
             ("サッポロ・ビール", "sapporo biru"),
-            ("いすゞ", "isusu"),
+            ("いすゞ", "isuzu"),
+            ("イスヾ", "isuzu"),
+            ("みすゝ", "misusu"),
+            ("ハロウィン", "harowin"),
+            ("ソウェト", "soweto"),
         ] {
             assert_eq!(to_latin(kana).as_deref(), Some(latin), "{kana}");
         }
@@ -334,7 +378,11 @@ mod tests {
             ("Львів", "lviv"),
             ("Αθήνα", "athina"),
             ("Θεσσαλονίκη", "thessaloniki"),
-            ("Πλατεία Αυστρίας", "plateia avstrias"),
+            ("Πλατεία Αυστρίας", "plateia afstrias"),
+            ("Ναύπλιο", "nafplio"),
+            ("Λευκωσία", "lefkosia"),
+            ("Παύλος", "pavlos"),
+            ("Ευαγγελισμός", "evaggelismos"),
             ("Ούλα", "oula"),
             ("Hotel Москва", "hotel moskva"),
         ] {

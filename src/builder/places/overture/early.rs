@@ -14,7 +14,7 @@ use tempfile::NamedTempFile;
 
 use super::{Engine, Footprint, assets, encode_rows, query, read_places};
 use crate::{
-    error::{BuildCancelled, Result},
+    error::{Error, Result},
     extsort::{Owner, Scratch},
     memory::Budget,
     resources,
@@ -60,7 +60,7 @@ impl EarlyQuery {
             .spawn(move || {
                 let check = || {
                     if cancelled.load(Ordering::Relaxed) {
-                        return Err(BuildCancelled.into());
+                        return Err(Error::Cancelled);
                     }
                     scratch.check_cancelled()
                 };

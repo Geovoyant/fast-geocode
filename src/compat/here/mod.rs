@@ -27,10 +27,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{MethodRouter, get, post, put},
 };
-use serde_json::{Value, json};
 
 use crate::{
-    compat::VendorError,
+    compat::{VendorError, first_language},
     http::server::AppState,
     http::{problem::Problem, request_id::RequestId},
     iso,
@@ -200,48 +199,24 @@ impl Gs7Error {
         }
     }
 
-    fn body(&self, request_id: &str) -> Value {
-        let mut body = json!({
-            "status": self.status.as_u16(),
-            "title": self.title,
-            "correlationId": request_id,
-            "requestId": request_id,
-        });
-        if let Some(cause) = &self.cause {
-            body["cause"] = cause.as_str().into();
-        }
-        if let Some(action) = &self.action {
-            body["action"] = action.as_str().into();
-        }
-        body
-    }
-
-    fn body_text(&self, request_id: &str) -> String {
-        #[derive(serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Text<'a> {
-            status: u16,
-            title: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            cause: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            action: Option<&'a str>,
-            correlation_id: &'a str,
-            request_id: &'a str,
-        }
-        serde_json::to_string(&Text {
+    fn body<'a>(&'a self, request_id: &'a str) -> ErrorBody<'a> {
+        ErrorBody {
             status: self.status.as_u16(),
             title: &self.title,
             cause: self.cause.as_deref(),
             action: self.action.as_deref(),
             correlation_id: request_id,
             request_id,
-        })
-        .unwrap_or_default()
+        }
+    }
+
+    fn body_text(&self, request_id: &str) -> String {
+        serde_json::to_string(&self.body(request_id)).unwrap_or_default()
     }
 
     fn into_vendor(self, request_id: &str) -> VendorError {
-        let error = VendorError::new(self.status, self.body(request_id));
+        let body = serde_json::to_value(self.body(request_id)).unwrap_or_default();
+        let error = VendorError::new(self.status, body);
         match self.problem {
             Some(problem) => error.caused_by(problem),
             None => error,
@@ -249,9 +224,21 @@ impl Gs7Error {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ErrorBody<'a> {
+    status: u16,
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<&'a str>,
+    correlation_id: &'a str,
+    request_id: &'a str,
+}
+
 fn here_param(og: &str) -> &str {
     match og {
-        "q" => "q",
         "address" | "locality" | "region" | "postcode" => "qq",
         "country" | "bbox" => "in",
         "focus" | "lat" | "lon" => "at",
@@ -324,7 +311,9 @@ impl Params {
     }
 
     fn lang(&self) -> Option<String> {
-        self.get("lang").and_then(search::first_language)
+        self.get("lang")
+            .and_then(first_language)
+            .map(str::to_string)
     }
 
     fn limit(&self, default: usize, max: usize) -> Result<usize, Gs7Error> {
@@ -501,6 +490,15 @@ impl Area {
             let [west, south, east, north] = parts[..] else {
                 return Err(illegal());
             };
+            let on_earth = -180.0 <= west
+                && west <= east
+                && east <= 180.0
+                && -90.0 <= south
+                && south <= north
+                && north <= 90.0;
+            if !on_earth {
+                return Err(illegal());
+            }
             return Ok(Self::Bbox([west, south, east, north]));
         }
         Err(Gs7Error::illegal(

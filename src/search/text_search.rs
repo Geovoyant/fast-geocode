@@ -13,26 +13,6 @@ pub(super) struct Reach {
     estimate: bool,
 }
 
-fn around([lon, lat]: [f64; 2], radius_m: f64) -> BoundingBox {
-    const METRES_PER_DEGREE: f64 = 110_000.0;
-    let lat_span = radius_m / METRES_PER_DEGREE;
-    let min_lat = (lat - lat_span).max(-90.0);
-    let max_lat = (lat + lat_span).min(90.0);
-    let cos = min_lat
-        .abs()
-        .max(max_lat.abs())
-        .to_radians()
-        .cos()
-        .max(0.01);
-    let lon_span = (lat_span / cos).min(180.0);
-    BoundingBox {
-        min_lon: (lon - lon_span).max(-180.0),
-        min_lat,
-        max_lon: (lon + lon_span).min(180.0),
-        max_lat,
-    }
-}
-
 pub(super) enum Retrieval<'a> {
     Query(Depth),
     AddressLine(&'a [ContextPart]),
@@ -495,7 +475,7 @@ impl TextSearcher {
                 }
                 if area.point {
                     let (_, lon, lat) = self.pack.records().point(area.id)?;
-                    points.push(around([lon, lat], POINT_TOWN_REACH_M));
+                    points.push(bounds_around([lon, lat], POINT_TOWN_REACH_M));
                 } else if let Some(entry) = table.by_row(area.id)? {
                     outlines.extend(bounding_box(table.entry(entry)?.bbox));
                 }
@@ -727,10 +707,15 @@ fn numbered_plan(readings: &[Reading]) -> Option<&QueryPlan> {
 
 fn bounding_box(bbox: [i32; 4]) -> Option<BoundingBox> {
     let [west, south, east, north] = bbox.map(dequantize);
-    (west < east && south < north).then_some(BoundingBox {
-        min_lon: west,
+    let (min_lon, max_lon) = if west > east {
+        (-180.0, 180.0)
+    } else {
+        (west, east)
+    };
+    (min_lon < max_lon && south < north).then_some(BoundingBox {
+        min_lon,
         min_lat: south,
-        max_lon: east,
+        max_lon,
         max_lat: north,
     })
 }
@@ -863,6 +848,19 @@ mod tests {
     }
 
     #[test]
+    fn a_search_box_across_the_antimeridian_covers_both_sides() {
+        let crossing = [1_799_000_000, -170_000_000, -1_799_000_000, -160_000_000];
+        for bounds in [
+            bounds_around([179.98, -16.8], POINT_TOWN_REACH_M),
+            bounding_box(crossing).expect("a box"),
+        ] {
+            assert!(bounds.contains(179.99, -16.8), "{bounds:?}");
+            assert!(bounds.contains(-179.99, -16.8), "{bounds:?}");
+            assert!(!bounds.contains(179.99, -20.0), "{bounds:?}");
+        }
+    }
+
+    #[test]
     fn an_estimate_is_never_built_from_a_neighbour_outside_the_stated_place() {
         let hits = scoped_text()
             .search(&TextSearchOptions::new(
@@ -955,27 +953,10 @@ mod tests {
             .expect("searcher")
             .without_structured();
         let text = "8 Main Street, Springfield, Alda";
-        let Readings {
-            plans,
-            scores,
-            pieces,
-            nestings,
-            ..
-        } = readings(&searcher.queries(), text, &[], Parses::All).expect("readings");
-        let readings = plans
-            .into_iter()
-            .zip(scores)
-            .zip(pieces)
-            .zip(nestings)
-            .map(|(((plan, score), pieces), nesting)| Reading {
-                text: plan.text(),
-                plan,
-                score,
-                pieces,
-                nesting,
-            })
-            .take(1)
-            .collect::<Vec<_>>();
+        let mut readings = readings(&searcher.queries(), text, &[], Parses::All)
+            .expect("readings")
+            .into_readings();
+        readings.truncate(1);
         let stated = searcher
             .judging()
             .placer()
@@ -1035,27 +1016,10 @@ mod tests {
     fn a_document_outside_the_stated_place_is_never_scored() {
         let searcher = scoped_text();
         let text = "7 Oak Lane, Ashby, Alda";
-        let Readings {
-            plans,
-            scores,
-            pieces,
-            nestings,
-            ..
-        } = readings(&searcher.queries(), text, &[], Parses::All).expect("readings");
-        let readings = plans
-            .into_iter()
-            .zip(scores)
-            .zip(pieces)
-            .zip(nestings)
-            .map(|(((plan, score), pieces), nesting)| Reading {
-                text: plan.text(),
-                plan,
-                score,
-                pieces,
-                nesting,
-            })
-            .take(1)
-            .collect::<Vec<_>>();
+        let mut readings = readings(&searcher.queries(), text, &[], Parses::All)
+            .expect("readings")
+            .into_readings();
+        readings.truncate(1);
         let judging = searcher.judging();
         let stated = judging
             .placer()

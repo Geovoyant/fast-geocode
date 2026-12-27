@@ -32,25 +32,25 @@ def affected(path):
     if path.startswith("docs/"):
         return {"docs"}
     if path.startswith("contract/"):
-        return {"docs", "tests"}
+        return {"docs", "engine"}
     if path.startswith("tools/xtask/"):
         return {"tooling"}
     if path.startswith("bench/"):
         return {"bench"}
     if path == "LICENSE":
-        return {"binary", "deps"}
+        return {"engine", "deps"}
     if path in {"about.toml", "about.hbs", "deny.toml", "NOTICE"}:
         return {"deps"}
     if path.startswith("catalog/"):
         if path.endswith(".py") or path in {"catalog/requirements.txt", "catalog/README.md"}:
             return {"catalog"}
         if path.startswith("catalog/upstream/"):
-            return {"catalog", "tests"}
-        return {"catalog", "binary", "storage"}
+            return {"catalog", "engine"}
+        return {"catalog", "engine", "storage"}
     if path.startswith(("tests/", "examples/", "fixtures/")):
-        return {"tests"}
+        return {"engine"}
     if path.startswith("src/"):
-        components = {"binary"}
+        components = {"engine"}
         if path.startswith(("src/pack/", "src/builder/", "src/extsort/")):
             components.add("storage")
         if path in {
@@ -59,9 +59,7 @@ def affected(path):
         }:
             components.add("catalog")
         return components
-    if path.startswith(".github/workflows/") and not path.endswith(
-        ("/ci.yml", "/size.yml", "/release.yml", "/crate-publish.yml")
-    ):
+    if path.startswith(".github/workflows/") and not path.endswith("/ci.yml"):
         return {"workflows"}
     return {"full"}
 
@@ -78,8 +76,7 @@ def plan(paths, event, head=""):
         pr and head.startswith("release-please--")
     )
     full = release or not paths or "full" in components
-    binary = full or "binary" in components
-    engine = binary or "tests" in components
+    engine = full or "engine" in components
     bench = full or "bench" in components
     tooling = full or "tooling" in components
     return {
@@ -96,7 +93,6 @@ def plan(paths, event, head=""):
         "catalog": full or "catalog" in components,
         "package": release or (pr and full),
         "workflows": full or "workflows" in components,
-        "size": binary and event in ("pull_request", "push"),
     }
 
 

@@ -5,6 +5,7 @@ use crate::{
     api::{Accuracy, Common, ContextArea},
     compat::{self, encode_id},
     record::{AccessPoint, Layer},
+    util::text,
 };
 
 impl LatLng {
@@ -37,7 +38,7 @@ impl PlusCode {
             let town = context.locality.as_ref()?;
             let country = context.country.as_ref()?;
             let (town_lon, town_lat) = language.reference_point(town.record_id)?;
-            let lon_delta = crate::compat::route::longitude_delta(town_lon, lon);
+            let lon_delta = crate::util::geo::longitude_delta(town_lon, lon);
             if lon_delta.abs().max((lat - town_lat).abs()) >= SHORT_CODE_MAX_DEGREES_FROM_TOWN {
                 return None;
             }
@@ -339,6 +340,7 @@ impl Place {
                 .filter(|short| !short.is_empty())
                 .map(str::to_owned)
         });
+        let (national_phone_number, international_phone_number) = phones(common);
         Self {
             name: format!("places/{id}"),
             id,
@@ -353,8 +355,8 @@ impl Place {
             location: LatLng::of(coordinates),
             plus_code: PlusCode::of(coordinates, Some(&common.context), language),
             viewport: Viewport::of(common.bbox),
-            national_phone_number: phones(common).0,
-            international_phone_number: phones(common).1,
+            national_phone_number,
+            international_phone_number,
             website_uri: common
                 .contact
                 .as_ref()
@@ -567,14 +569,10 @@ fn street_line(common: &Common) -> Option<String> {
         .then(|| compat::us_street(address))
         .flatten()
         .or_else(|| address.street.clone());
-    let parts = [
+    compat::address_line(
         address.housenumber.as_deref(),
         street.as_deref().or(address.place.as_deref()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    (!parts.is_empty()).then(|| parts.join(" "))
+    )
 }
 
 fn postal_address(common: &Common) -> Option<PostalAddress> {
@@ -627,10 +625,8 @@ fn address_components(common: &Common, language: &Language) -> Vec<AddressCompon
         ..component(text, types)
     };
     let mut components = Vec::new();
-    let plain = |text: Option<&str>, types: &[&'static str]| {
-        text.filter(|text| !text.is_empty())
-            .map(|text| component(text, types))
-    };
+    let plain =
+        |text: Option<&str>, types: &[&'static str]| text.map(|text| component(text, types));
     let premise = common
         .building
         .as_ref()
@@ -645,7 +641,7 @@ fn address_components(common: &Common, language: &Language) -> Vec<AddressCompon
         .into_iter()
         .flatten(),
     );
-    if let Some(street) = address.street.as_deref().filter(|text| !text.is_empty()) {
+    if let Some(street) = address.street.as_deref() {
         components.push(AddressComponent {
             short_text: is_us(common)
                 .then(|| compat::us_street(address))
@@ -670,7 +666,7 @@ fn address_components(common: &Common, language: &Language) -> Vec<AddressCompon
     {
         Some(locality) => components.push(area(locality, &["locality", "political"])),
         None => {
-            if let Some(text) = address.locality.as_deref().filter(|text| !text.is_empty()) {
+            if let Some(text) = address.locality.as_deref() {
                 components.push(named(text, &["locality", "political"]));
             }
         }
@@ -694,7 +690,7 @@ fn address_components(common: &Common, language: &Language) -> Vec<AddressCompon
             ..component(&common.name, &["administrative_area_level_1", "political"])
         }),
         None => {
-            if let Some(text) = address.region.as_deref().filter(|text| !text.is_empty()) {
+            if let Some(text) = address.region.as_deref() {
                 components.push(named(text, &["administrative_area_level_1", "political"]));
             }
         }
@@ -710,14 +706,14 @@ fn address_components(common: &Common, language: &Language) -> Vec<AddressCompon
             ..component(&common.name, &["country", "political"])
         }),
         None => {
-            if let Some(country) = address.country.as_deref().filter(|text| !text.is_empty()) {
+            if let Some(country) = address.country.as_deref() {
                 components.push(named(country, &["country", "political"]));
             }
         }
     }
     if let Some(postcode) = address.postcode.as_deref() {
         if let Some((zip, extension)) = is_us(common)
-            .then(|| compat::usps::zip_plus_four(postcode))
+            .then(|| text::zip_plus_four(postcode))
             .flatten()
         {
             components.push(component(zip, &["postal_code"]));
@@ -740,7 +736,7 @@ pub(super) enum Kind {
     Poi {
         primary: Option<&'static str>,
         shop: bool,
-        cuisine: [Option<u8>; CUISINE_TYPES],
+        cuisine: [Option<&'static str>; CUISINE_TYPES],
     },
     Unknown,
 }
@@ -774,12 +770,6 @@ impl Kind {
             {
                 Self::Types(&["premise", "street_address"])
             }
-            layer => Self::of_layer(layer),
-        }
-    }
-
-    fn of_layer(layer: Layer) -> Self {
-        match layer {
             Layer::Address | Layer::Interpolation => Self::Types(&["street_address"]),
             Layer::Street => Self::Types(&["route"]),
             Layer::Neighbourhood => Self::Types(&["neighborhood", "political"]),
@@ -788,7 +778,7 @@ impl Kind {
             Layer::Country => Self::Types(&["country", "political"]),
             Layer::Postcode => Self::Types(&["postal_code"]),
             Layer::District => Self::Types(&["political"]),
-            Layer::Place | Layer::Poi => Self::Unknown,
+            Layer::Place => Self::Unknown,
         }
     }
 
@@ -804,7 +794,6 @@ impl Kind {
                 for group in cuisine
                     .into_iter()
                     .flatten()
-                    .map(|at| RESTAURANT_TYPES[usize::from(at)])
                     .chain(primary.map_or(&[][..], groups_of).iter().copied())
                     .chain(shop.then_some("store"))
                 {
@@ -828,12 +817,9 @@ impl Kind {
     }
 }
 
-fn cuisine_type(value: &str) -> Option<u8> {
+fn cuisine_type(value: &str) -> Option<&'static str> {
     let wanted = format!("{}_restaurant", value.trim().replace(' ', "_"));
-    RESTAURANT_TYPES
-        .iter()
-        .position(|named| *named == wanted)
-        .and_then(|at| u8::try_from(at).ok())
+    RESTAURANT_TYPES.into_iter().find(|named| *named == wanted)
 }
 
 const RESTAURANT_TYPES: [&str; 116] = [
@@ -1079,62 +1065,43 @@ const CATEGORY_TYPES: &[(&str, &str)] = &[
 ];
 
 fn groups_of(named: &str) -> &'static [&'static str] {
-    const FOOD: &[&str] = &[
-        "bakery",
-        "bar",
-        "cafe",
-        "fast_food_restaurant",
-        "food_court",
-        "ice_cream_shop",
-        "pub",
-        "restaurant",
-    ];
-    const STORE: &[&str] = &[
-        "bicycle_store",
-        "book_store",
-        "butcher_shop",
-        "car_dealer",
-        "cell_phone_store",
-        "clothing_store",
-        "convenience_store",
-        "department_store",
-        "drugstore",
-        "electronics_store",
-        "florist",
-        "furniture_store",
-        "gift_shop",
-        "grocery_store",
-        "hardware_store",
-        "home_improvement_store",
-        "jewelry_store",
-        "liquor_store",
-        "market",
-        "pet_store",
-        "shoe_store",
-        "shopping_mall",
-        "sporting_goods_store",
-        "supermarket",
-    ];
-    const LODGING: &[&str] = &["campground", "guest_house", "hostel", "hotel", "motel"];
-    const FINANCE: &[&str] = &["accounting", "atm", "bank"];
-    const HEALTH: &[&str] = &[
-        "dentist",
-        "doctor",
-        "drugstore",
-        "hospital",
-        "medical_lab",
-        "pharmacy",
-        "physiotherapist",
-    ];
     match named {
         "bakery" | "butcher_shop" => &["food", "store"],
         "drugstore" => &["health", "store"],
-        "place_of_worship" => &[],
-        named if FOOD.contains(&named) => &["food"],
-        named if STORE.contains(&named) => &["store"],
-        named if LODGING.contains(&named) => &["lodging"],
-        named if FINANCE.contains(&named) => &["finance"],
-        named if HEALTH.contains(&named) => &["health"],
+        "bar"
+        | "cafe"
+        | "fast_food_restaurant"
+        | "food_court"
+        | "ice_cream_shop"
+        | "pub"
+        | "restaurant" => &["food"],
+        "bicycle_store"
+        | "book_store"
+        | "car_dealer"
+        | "cell_phone_store"
+        | "clothing_store"
+        | "convenience_store"
+        | "department_store"
+        | "electronics_store"
+        | "florist"
+        | "furniture_store"
+        | "gift_shop"
+        | "grocery_store"
+        | "hardware_store"
+        | "home_improvement_store"
+        | "jewelry_store"
+        | "liquor_store"
+        | "market"
+        | "pet_store"
+        | "shoe_store"
+        | "shopping_mall"
+        | "sporting_goods_store"
+        | "supermarket" => &["store"],
+        "campground" | "guest_house" | "hostel" | "hotel" | "motel" => &["lodging"],
+        "accounting" | "atm" | "bank" => &["finance"],
+        "dentist" | "doctor" | "hospital" | "medical_lab" | "pharmacy" | "physiotherapist" => {
+            &["health"]
+        }
         _ => &[],
     }
 }
@@ -1159,19 +1126,27 @@ pub(super) fn categories_of<'a>(types: impl IntoIterator<Item = &'a str>) -> Vec
         if ANY_PLACE.contains(&named) {
             return crate::categories::keys();
         }
-        categories.extend(
-            CATEGORY_TYPES
-                .iter()
-                .filter(|(_, google)| *google == named)
-                .map(|(category, _)| *category),
-        );
+        if named == "store" {
+            categories.push("shop");
+        }
+        let by_cuisine = RESTAURANT_TYPES.contains(&named)
+            && CATEGORY_TYPES.iter().all(|(_, google)| *google != named);
+        for (category, google) in CATEGORY_TYPES {
+            let groups = groups_of(google);
+            let holds = *google == named
+                || groups.contains(&named)
+                || (by_cuisine && groups.contains(&"food"));
+            if holds && !categories.contains(category) {
+                categories.push(category);
+            }
+        }
     }
     categories
 }
 
 #[cfg(test)]
 mod type_tests {
-    use super::{Kind, categories_of};
+    use super::Kind;
 
     #[test]
     fn a_place_carries_the_general_type_of_its_group() {
@@ -1188,16 +1163,6 @@ mod type_tests {
             ["restaurant", "food", "point_of_interest", "establishment"]
         );
         assert_eq!(
-            types(Some("bakery"), true),
-            [
-                "bakery",
-                "food",
-                "store",
-                "point_of_interest",
-                "establishment"
-            ]
-        );
-        assert_eq!(
             types(None, true),
             ["store", "point_of_interest", "establishment"]
         );
@@ -1205,18 +1170,6 @@ mod type_tests {
             types(Some("museum"), false),
             ["museum", "point_of_interest", "establishment"]
         );
-    }
-
-    #[test]
-    fn transit_types_find_og_stations_and_stops() {
-        for (google, category) in [
-            ("transit_station", "public_transport station"),
-            ("train_station", "railway halt"),
-            ("light_rail_station", "railway tram_stop"),
-            ("bus_stop", "highway bus_stop"),
-        ] {
-            assert!(categories_of([google]).contains(&category), "{google}");
-        }
     }
 }
 

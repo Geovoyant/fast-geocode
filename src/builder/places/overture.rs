@@ -23,6 +23,7 @@ use crate::{
     error::{Error, Result},
     licences,
     memory::{Budget, Reservation},
+    pinned::fetch_error,
     record::{
         AddressComponents, Brand, Contact, LocationPrecision, PoiDetails, PoiRecord,
         SourceProvenance,
@@ -106,7 +107,7 @@ struct Asset {
     href: String,
 }
 
-pub(crate) fn check_duckdb() -> Result<()> {
+pub fn check_duckdb() -> Result<()> {
     let output = Command::new("duckdb")
         .args(["-no-agent", "-version"])
         .stdin(Stdio::null())
@@ -162,7 +163,7 @@ fn agent() -> ureq::Agent {
 }
 
 fn json<T: serde::de::DeserializeOwned>(agent: &ureq::Agent, url: &str) -> Result<T> {
-    serde_json::from_slice(&json_body(agent, url)?).map_err(|error| fetch_error(url, &error))
+    serde_json::from_slice(&json_body(agent, url)?).map_err(|error| fetch_error(url, error))
 }
 
 #[inline(never)]
@@ -171,17 +172,10 @@ fn json_body(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
         .get(url)
         .call()
         .and_then(|mut response| response.body_mut().read_to_vec())
-        .map_err(|error| fetch_error(url, &error))
+        .map_err(|error| fetch_error(url, error))
 }
 
-fn fetch_error(url: &str, error: &dyn std::fmt::Display) -> Error {
-    Error::Fetch {
-        url: url.into(),
-        message: error.to_string(),
-    }
-}
-
-fn intersects(a: &[f64; 4], b: &[f64; 4]) -> bool {
+pub(in crate::builder) fn intersects(a: &[f64; 4], b: &[f64; 4]) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
 }
 
@@ -616,9 +610,6 @@ pub(in crate::builder) fn import(
     if let Some(captured) = early.and_then(EarlyQuery::wait)
         && captured.footprint == footprint.key
     {
-        if captured.rows.is_some() && path.is_some() {
-            fs::create_dir_all(cache)?;
-        }
         let pending = if let Some(rows) = captured.rows {
             replay(
                 rows.file.reopen()?,
@@ -1982,10 +1973,7 @@ mod tests {
         assert_eq!(
             catalogue
                 .find_id(pack.records(), &ids::parse(&id).unwrap().unwrap())
-                .unwrap()
-                .into_iter()
-                .map(ids::PackRow::index)
-                .collect::<Vec<_>>(),
+                .unwrap(),
             [0]
         );
         let compact = format!(
@@ -1995,10 +1983,7 @@ mod tests {
         assert_eq!(
             catalogue
                 .find_id(pack.records(), &ids::parse(&compact).unwrap().unwrap())
-                .unwrap()
-                .into_iter()
-                .map(ids::PackRow::index)
-                .collect::<Vec<_>>(),
+                .unwrap(),
             [0]
         );
     }

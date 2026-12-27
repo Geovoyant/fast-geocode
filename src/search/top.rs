@@ -226,19 +226,14 @@ fn room(request: &Request) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::random::SplitMix64;
 
     fn shuffled(count: u32) -> Vec<(u32, DocAddress)> {
-        let mut seed = 0x9e37_79b9u32;
+        let mut random = SplitMix64(7);
         let mut entries = (0..count)
-            .map(|at| {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                (seed % 37, DocAddress::new(at / 500, at % 500))
-            })
+            .map(|at| (random.below(37) as u32, DocAddress::new(at / 500, at % 500)))
             .collect::<Vec<_>>();
-        for at in (1..entries.len()).rev() {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            entries.swap(at, seed as usize % (at + 1));
-        }
+        random.shuffle(&mut entries);
         entries
     }
 
@@ -270,31 +265,25 @@ mod tests {
 
     #[test]
     fn the_text_bound_is_never_below_a_plain_key() {
-        let mut seed = 0x2545_f491u64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
+        let mut random = SplitMix64(7);
         for numbered in [false, true] {
             for postcode in [false, true] {
                 for _ in 0..20_000 {
-                    let text_score = (next() % 1_000) as Score / 7.0;
+                    let text_score = (random.next() % 1_000) as Score / 7.0;
                     let mut key = RankKey::text(text_score);
-                    key.name_words = next() as u8;
-                    key.place_rank = next() as u8;
-                    key.nearness = next() as u8;
-                    match next() % 2 {
-                        0 => key.prominence = next() >> (next() % 64),
-                        _ => key.poi_prominence = next() >> (next() % 64),
+                    key.name_words = random.next() as u8;
+                    key.place_rank = random.next() as u8;
+                    key.nearness = random.next() as u8;
+                    match random.next() % 2 {
+                        0 => key.prominence = random.next() >> (random.next() % 64),
+                        _ => key.poi_prominence = random.next() >> (random.next() % 64),
                     }
-                    if numbered && next() % 2 == 0 {
-                        key.house_level = next() % 2 == 0;
+                    if numbered && random.next().is_multiple_of(2) {
+                        key.house_level = random.next().is_multiple_of(2);
                         key.stated = false;
                     }
                     if postcode {
-                        key.postcode_agreement = next() as u8;
+                        key.postcode_agreement = random.next() as u8;
                     }
                     let bound = bound(text_score, postcode);
                     assert!(

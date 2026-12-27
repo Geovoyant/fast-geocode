@@ -1,4 +1,4 @@
-use std::{cell::Cell, collections::BTreeMap, sync::OnceLock};
+use std::{borrow::Cow, cell::Cell, collections::BTreeMap, sync::OnceLock};
 
 use crate::feature_properties::Address;
 use crate::feature_properties::Context;
@@ -73,7 +73,7 @@ fn parts<'a>(
     context: &'a Context,
     country: &'a ContextArea,
     country_code: &str,
-) -> [Option<String>; PARTS] {
+) -> [Option<Cow<'a, str>>; PARTS] {
     let name = |area: &'a Option<ContextArea>| area.as_ref().map(|area| area.name.as_str());
     let region_code = short_code(context.region.as_ref(), country_code);
     let region_agrees = address.region.as_deref().is_none_or(|stated| {
@@ -83,7 +83,7 @@ fn parts<'a>(
             .any(|known| known.eq_ignore_ascii_case(stated))
     });
     let stated_area = address.areas.first().map(String::as_str);
-    let mut values: [Option<String>; PARTS] = Default::default();
+    let mut values: [Option<Cow<'a, str>>; PARTS] = Default::default();
     for (part, value) in [
         (Part::HouseNumber, address.housenumber.as_deref()),
         (Part::Street, address.street.as_deref()),
@@ -124,9 +124,12 @@ fn parts<'a>(
         values[part as usize] = value
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_string);
+            .map(Cow::Borrowed);
     }
-    values[Part::Unit as usize] = address.unit.as_deref().map(labels::unit_label);
+    values[Part::Unit as usize] = address
+        .unit
+        .as_deref()
+        .map(|unit| labels::unit_label(unit).into());
     values
 }
 
@@ -183,7 +186,7 @@ impl Line<'_> {
     }
 }
 
-fn render(template: &Template, values: &[Option<String>; PARTS]) -> Vec<String> {
+fn render(template: &Template, values: &[Option<Cow<'_, str>>; PARTS]) -> Vec<String> {
     let written = Cell::new(0u32);
     let value = |part: &Option<Part>| {
         (*part)

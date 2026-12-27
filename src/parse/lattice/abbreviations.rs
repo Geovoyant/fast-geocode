@@ -2,10 +2,9 @@ use std::{collections::BTreeSet, sync::OnceLock};
 
 use rustc_hash::FxHashMap;
 
+use super::dictionary::{LIBPOSTAL_DIRECTIONALS, LIBPOSTAL_STREET_TYPES};
 use crate::util::fold::search_key;
 
-const STREET_TYPES: &str = include_str!("data/street_types.txt");
-const DIRECTIONALS: &str = include_str!("data/directionals.txt");
 const CONCATENATED_SUFFIXES: &str = include_str!("data/concatenated_suffixes.txt");
 
 const MAX_SPELLINGS: usize = 8;
@@ -24,7 +23,10 @@ pub(super) fn abbreviations() -> &'static Abbreviations {
         let gluing = languages(CONCATENATED_SUFFIXES);
         let mut table = Abbreviations::default();
         let mut glued = FxHashMap::<String, BTreeSet<String>>::default();
-        for (list, glues) in [(STREET_TYPES, true), (DIRECTIONALS, false)] {
+        for (list, glues) in [
+            (LIBPOSTAL_STREET_TYPES, true),
+            (LIBPOSTAL_DIRECTIONALS, false),
+        ] {
             for (language, forms) in phrases(list) {
                 let [full, variants @ ..] = &forms[..] else {
                     continue;

@@ -40,14 +40,6 @@ impl Table {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.countries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.countries.is_empty()
-    }
-
     pub fn matches(&self, text: &str) -> Vec<CountryCode> {
         let mut countries = self
             .patterns
@@ -57,10 +49,6 @@ impl Table {
             .collect::<Vec<_>>();
         countries.sort_unstable();
         countries
-    }
-
-    pub fn matches_country(&self, country: CountryCode, text: &str) -> bool {
-        self.matches(text).contains(&country)
     }
 }
 
@@ -76,16 +64,21 @@ mod tests {
             .collect()
     }
 
+    fn matches_country(table: &Table, country: &str, text: &str) -> bool {
+        table
+            .matches(text)
+            .contains(&CountryCode::parse(country).unwrap())
+    }
+
     #[test]
     fn patterns_match_whole_postcodes_in_any_case() {
         let table = Table::global();
-        let ca = CountryCode::parse("CA").unwrap();
-        assert!(table.matches_country(ca, "m5v 1m9"));
-        assert!(table.matches_country(ca, "M5V1M9"));
-        assert!(!table.matches_country(ca, "m5v"));
-        assert!(!table.matches_country(ca, "670"));
-        assert!(table.matches_country(CountryCode::parse("GB").unwrap(), "sw1a 1aa"));
-        assert!(table.matches_country(CountryCode::parse("NL").unwrap(), "1234 ab"));
+        assert!(matches_country(table, "CA", "m5v 1m9"));
+        assert!(matches_country(table, "CA", "M5V1M9"));
+        assert!(!matches_country(table, "CA", "m5v"));
+        assert!(!matches_country(table, "CA", "670"));
+        assert!(matches_country(table, "GB", "sw1a 1aa"));
+        assert!(matches_country(table, "NL", "1234 ab"));
         let five = codes(table, "72100");
         for code in ["DE", "FR", "US", "IT", "ES"] {
             assert!(five.contains(&code.to_string()), "{five:?}");
@@ -108,9 +101,8 @@ mod tests {
             ("ZA", "2001"),
             ("ZM", "10101"),
         ] {
-            let code = CountryCode::parse(country).unwrap();
             assert!(
-                table.matches_country(code, postcode),
+                matches_country(table, country, postcode),
                 "{country} {postcode}"
             );
         }
@@ -119,7 +111,7 @@ mod tests {
     #[test]
     fn rows_without_a_pattern_or_code_are_skipped() {
         let table = Table::parse("CA\t\\d{3}\nbad row\nXYZ\t\\d\n");
-        assert_eq!(table.len(), 1);
+        assert_eq!(table.countries.len(), 1);
         assert_eq!(codes(&table, "123"), vec!["CA"]);
     }
 }

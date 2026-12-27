@@ -98,9 +98,7 @@ pub(crate) fn read(cache: &Path, asset: &Asset<'_>) -> Result<Vec<u8>> {
 pub(crate) fn read_from(cache: &Path, asset: &Asset<'_>, url: &str) -> Result<(Vec<u8>, u64)> {
     let (path, transferred) = cached_from(cache, asset, url)?;
     let bytes = fs::read(&path).at("failed to read", &path)?;
-    let mut sha = Sha256::new(&SHA256);
-    sha.update(&bytes);
-    if bytes.len() as u64 != asset.bytes || hex(sha) != asset.sha256 {
+    if bytes.len() as u64 != asset.bytes || sha256_hex(&bytes) != asset.sha256 {
         return Err(Error::BadInput(format!(
             "{} changed after its checksum was checked; delete it to download it again",
             path.display()
@@ -115,6 +113,12 @@ pub(crate) fn hex(sha: Sha256) -> String {
         write!(&mut hex, "{byte:02x}").expect("writing to a String succeeds");
     }
     hex
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut sha = Sha256::new(&SHA256);
+    sha.update(bytes);
+    hex(sha)
 }
 
 fn matches(path: &Path, asset: &Asset<'_>) -> Result<bool> {
@@ -339,7 +343,7 @@ fn download_error(url: &str, name: &str, error: impl std::fmt::Display) -> Error
     fetch_error(url, format!("could not download {name}. {error}"))
 }
 
-fn fetch_error(url: &str, message: impl std::fmt::Display) -> Error {
+pub(crate) fn fetch_error(url: &str, message: impl std::fmt::Display) -> Error {
     Error::Fetch {
         url: url.to_string(),
         message: message.to_string(),

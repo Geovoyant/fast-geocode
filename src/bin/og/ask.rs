@@ -29,17 +29,17 @@ pub(crate) enum Reply {
         rows: Vec<PastedRow>,
         note: String,
     },
-    Addresses(Vec<Option<Hit>>),
+    Addresses(Result<Vec<Option<Hit>>, String>),
 }
 
 pub(crate) struct PastedRow {
     pub input: String,
-    pub answer: Option<Arc<Answer>>,
+    pub answer: Result<Arc<Answer>, String>,
 }
 
 impl PastedRow {
     pub(crate) fn hit(&self) -> Option<&Hit> {
-        self.answer.as_ref().and_then(|answer| answer.hits.first())
+        self.answer.as_ref().ok()?.hits.first()
     }
 }
 
@@ -112,7 +112,7 @@ impl Drop for Asker {
 }
 
 fn answer(engine: &Engine, shared: &Shared) {
-    let mut known: HashMap<String, Option<Arc<Answer>>> = HashMap::new();
+    let mut known: HashMap<String, Arc<Answer>> = HashMap::new();
     loop {
         let (id, question) = {
             let mut inbox = shared.inbox.lock().expect("question lock");
@@ -127,7 +127,7 @@ fn answer(engine: &Engine, shared: &Shared) {
         let newest = || shared.newest.load(Ordering::Relaxed) == id;
         let reply = match question {
             Question::Search(query) => Some(Reply::Search {
-                reading: engine.read(&query).parts,
+                reading: engine.read(&query),
                 answer: engine.search(&query).map_err(|error| format!("{error:#}")),
             }),
             Question::Reverse { lat, lon } => Some(Reply::Reverse(
@@ -144,11 +144,16 @@ fn answer(engine: &Engine, shared: &Shared) {
                         break;
                     }
                     let answer = if let Some(answer) = known.get(&input) {
-                        answer.clone()
+                        Ok(Arc::clone(answer))
                     } else {
-                        let answer = engine.geocode_address(&input).ok().map(Arc::new);
-                        if open != Some(index) {
-                            known.insert(input.clone(), answer.clone());
+                        let answer = engine
+                            .geocode_address(&input)
+                            .map(Arc::new)
+                            .map_err(|error| format!("{error:#}"));
+                        if let Ok(answer) = &answer
+                            && open != Some(index)
+                        {
+                            known.insert(input.clone(), Arc::clone(answer));
                         }
                         answer
                     };
@@ -162,8 +167,8 @@ fn answer(engine: &Engine, shared: &Shared) {
                     .map(|address| {
                         engine
                             .geocode_address(address)
-                            .ok()
-                            .and_then(|answer| answer.hits.into_iter().next())
+                            .map(|answer| answer.hits.into_iter().next())
+                            .map_err(|error| format!("{error:#}"))
                     })
                     .collect(),
             )),

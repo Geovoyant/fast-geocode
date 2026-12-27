@@ -141,12 +141,6 @@ pub(crate) fn building_of(tags: &BTreeMap<String, String>) -> Option<Building> {
     })
 }
 
-pub(crate) fn validate_address_tags(
-    tags: &BTreeMap<String, String>,
-) -> std::result::Result<(), CandidateIssue> {
-    address_components(tags).map(|_| ())
-}
-
 #[cfg(test)]
 mod tests {
     use geojson::GeometryValue;

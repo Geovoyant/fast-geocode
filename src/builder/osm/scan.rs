@@ -13,8 +13,8 @@ use crate::{
 
 use super::{
     address::{
-        AddressCandidate, collect_addr_tags_from_map, collect_clean_tags, emit_address,
-        validate_address_tags,
+        AddressCandidate, address_components, collect_addr_tags_from_map, collect_clean_tags,
+        emit_address,
     },
     boundary::{
         BoundaryRelationMember, PolygonRelation, has_area_tags, is_label_role, relation_member_role,
@@ -22,10 +22,11 @@ use super::{
     emitted::Emitted,
     footprint::Footprint,
     interpolation::has_interpolation_tag,
-    place::{emit_place_node, has_place_tag},
+    place::emit_place_node,
     poi::{Drawn, PoiCandidate, count_left_out, emit_poi, is_place_key, is_poi, poi_tags},
     spill::{WayFeature, WayKind},
     street::{has_highway_tag, is_street, missing_street_name_issue, street_name, street_tags},
+    tags::OsmTags,
 };
 
 pub(crate) fn may_matter<'a>(keys: impl Iterator<Item = &'a str>) -> bool {
@@ -120,11 +121,8 @@ fn scan_node(
     lon: f64,
     all_tags: &BTreeMap<String, String>,
 ) {
-    if all_tags.is_empty() {
-        return;
-    }
     let out = &mut output.emitted;
-    if has_place_tag(all_tags) {
+    if all_tags.has("place") {
         emit_place_node(object_id, lat, lon, all_tags, out);
     }
 
@@ -189,18 +187,33 @@ fn node_address_tags(
         return None;
     }
 
-    if let Err(issue) = validate_address_tags(&tags) {
+    accepted_address(tags, ObjectType::Node, object_id, all_tags, Some(out))
+}
+
+fn accepted_address(
+    tags: BTreeMap<String, String>,
+    object_type: ObjectType,
+    object_id: i64,
+    all_tags: &BTreeMap<String, String>,
+    out: Option<&mut Emitted>,
+) -> Option<BTreeMap<String, String>> {
+    if tags.is_empty() {
+        return None;
+    }
+    let Err(issue) = address_components(&tags) else {
+        return Some(tags);
+    };
+    if let Some(out) = out {
         out.reject(
             issue,
-            ObjectType::Node,
+            object_type,
             object_id,
             all_tags,
             Some(&tags),
             Some("address"),
         );
-        return None;
     }
-    Some(tags)
+    None
 }
 
 pub(crate) fn way_features<'a>(
@@ -289,23 +302,13 @@ fn scan_way<'a>(
         return;
     }
 
-    let address = if tags.is_empty() {
-        None
-    } else if let Err(issue) = validate_address_tags(&tags) {
-        if let Some(out) = out.as_deref_mut() {
-            out.reject(
-                issue,
-                ObjectType::Way,
-                object_id,
-                all_tags,
-                Some(&tags),
-                Some("address"),
-            );
-        }
-        None
-    } else {
-        Some(tags)
-    };
+    let address = accepted_address(
+        tags,
+        ObjectType::Way,
+        object_id,
+        all_tags,
+        out.as_deref_mut(),
+    );
 
     let poi = is_poi(all_tags, Drawn::Area);
     if !poi && let Some(out) = out.as_deref_mut() {
@@ -380,9 +383,13 @@ fn scan_relation(
     if is_area_relation(all_tags) && is_poi(all_tags, Drawn::Area) {
         let (members, _) = relation_members(relation);
         if !members.is_empty() {
-            let address = collect_addr_tags_from_map(all_tags);
-            let address =
-                (!address.is_empty() && validate_address_tags(&address).is_ok()).then_some(address);
+            let address = accepted_address(
+                collect_addr_tags_from_map(all_tags),
+                ObjectType::Relation,
+                object_id,
+                all_tags,
+                Some(&mut output.emitted),
+            );
             output.relations.push(PolygonRelation {
                 object_id,
                 members,

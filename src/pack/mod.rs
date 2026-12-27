@@ -48,14 +48,12 @@ pub mod record_store;
 pub mod spatial_index;
 pub mod text_index;
 pub(crate) mod tiger;
-pub(crate) use publication::generation_root;
 pub use publication::{resolve_pack_path, unpublished_generations};
 
 pub const PACK_FILE: &str = "pack.ogp";
 pub const AUDIT_DIR: &str = "audit";
 pub const REJECTIONS_FILE: &str = "rejections.jsonl";
 pub const BUILD_REPORT_FILE: &str = "build-report.json";
-pub const MIN_PACK_SCHEMA_VERSION: u32 = PACK_SCHEMA_VERSION;
 pub const PACK_SCHEMA_VERSION: u32 = 13;
 
 pub(crate) const OVERTURE_NOTICES_SECTION: &str = "overture/notices";
@@ -536,10 +534,6 @@ impl Generation {
     pub fn path(&self) -> &Path {
         &self.path
     }
-
-    pub fn destination(&self) -> &Path {
-        &self.destination
-    }
 }
 
 impl Drop for Generation {
@@ -566,10 +560,6 @@ impl<T> InGeneration<T> {
             contents,
             generation,
         }
-    }
-
-    pub fn split_mut(&mut self) -> (&mut T, &Generation) {
-        (&mut self.contents, &self.generation)
     }
 
     pub fn map<U>(self, change: impl FnOnce(T, &Path) -> Result<U>) -> Result<InGeneration<U>> {
@@ -621,7 +611,8 @@ impl InGeneration<Writer> {
     ) -> Result<(Self, RowIndex)> {
         let first = self.record_count();
         let batch = self.preparer().prepare(vec![(record.clone(), context)])?;
-        let writer = self.map(|writer, _| writer.commit(batch))?;
+        let writer =
+            self.map(|writer, _| writer.commit_stream(std::iter::once(Ok(batch)), |_| Ok(())))?;
         Ok((writer, first))
     }
 
@@ -634,10 +625,6 @@ impl InGeneration<Writer> {
             while sealing.seal_part()?.is_some() {}
             let (mut sealed, mut sealed_stats) = sealing.finish()?;
             sealed.add_section(runtime::SECTION, runtime::VERSION, &runtime::EMPTY)?;
-            sealed_stats.sections.insert(
-                runtime::SECTION.to_string(),
-                u64::try_from(runtime::EMPTY.len())?,
-            );
             sealed_stats.bytes = sealed.bytes();
             stats = sealed_stats;
             Ok(sealed)
@@ -657,7 +644,6 @@ impl InGeneration<SealedPack> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuildStats {
     pub bytes: u64,
-    pub sections: BTreeMap<String, u64>,
     pub text_index_bytes: u64,
 }
 
@@ -784,10 +770,6 @@ impl Writer {
             postcode_areas: Arc::clone(&self.postcode_areas),
             parcels: Arc::from(self.records.parcel_datasets()),
         }
-    }
-
-    pub fn commit(self, batch: PreparedBatch) -> Result<Self> {
-        self.commit_stream(std::iter::once(Ok(batch)), |_| Ok(()))
     }
 
     pub(crate) fn commit_stream(
@@ -1323,17 +1305,18 @@ impl Sealing {
     }
 
     pub fn finish(mut self) -> Result<(SealedPack, BuildStats)> {
-        if self.records.is_some() || self.text.is_some() || self.spatial.is_some() {
+        let counts = &self.counts;
+        let (None, None, None, Some(text), Some(spatial)) = (
+            &self.records,
+            &self.text,
+            &self.spatial,
+            &counts.text,
+            &counts.spatial,
+        ) else {
             return Err(Error::Inconsistent(
                 "a Pack was finished before every part was sealed".into(),
             ));
-        }
-        let counts = &self.counts;
-        let text = counts.text.unwrap_or(text_index::Commit {
-            document_count: 0,
-            bytes: 0,
-        });
-        let spatial = counts.spatial.clone().unwrap_or_default();
+        };
         let manifest = Manifest {
             schema_version: PACK_SCHEMA_VERSION,
             crate_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1362,11 +1345,6 @@ impl Sealing {
         let bytes = self.pack.finish()?;
         let stats = BuildStats {
             bytes,
-            sections: sections
-                .sections
-                .iter()
-                .map(|(name, info)| (name.clone(), info.len))
-                .collect(),
             text_index_bytes: text.bytes,
         };
         Ok((
@@ -1486,7 +1464,7 @@ impl Reader {
         let container = Container::open(&path)?;
         let manifest: Manifest =
             serde_json::from_slice(&container.section(MANIFEST_SECTION, MANIFEST_VERSION)?)?;
-        if !(MIN_PACK_SCHEMA_VERSION..=PACK_SCHEMA_VERSION).contains(&manifest.schema_version) {
+        if manifest.schema_version != PACK_SCHEMA_VERSION {
             return Err(Error::UnsupportedFormat {
                 part: "schema".to_string(),
                 found: manifest.schema_version,
@@ -1630,10 +1608,8 @@ impl Reader {
     }
 
     pub fn language_names(&self, record_id: RowIndex) -> impl Iterator<Item = &str> {
-        self.language_names
-            .get(&record_id)
-            .into_iter()
-            .flatten()
+        self.names_by_language(record_id)
+            .iter()
             .map(|(_, name)| name.as_str())
     }
 
@@ -1646,16 +1622,14 @@ impl Reader {
                 .map(|(code, name)| (code.as_str(), name.as_str()))
         };
         find(language).or_else(|| {
-            let mut subtags = language.split(['-', '_']);
-            let base = subtags.next()?;
-            if base.len() == language.len() {
-                return None;
-            }
-            let found = find(base)?;
-            match subtags.find(|subtag| is_script_subtag(subtag)) {
-                Some(script) => written_in(found.1, script).then_some(found),
-                None => Some(found),
-            }
+            language.rmatch_indices(['-', '_']).find_map(|(end, _)| {
+                let found = find(&language[..end])?;
+                let mut dropped = language[end..].split(['-', '_']);
+                match dropped.find(|subtag| is_script_subtag(subtag)) {
+                    Some(script) => written_in(found.1, script).then_some(found),
+                    None => Some(found),
+                }
+            })
         })
     }
 
@@ -1936,14 +1910,6 @@ pub struct PreparedBatch {
 }
 
 impl PreparedBatch {
-    pub fn len(&self) -> usize {
-        self.records.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
-    }
-
     pub fn records(&self) -> impl Iterator<Item = (RowIndex, &Record)> {
         self.records
             .iter()
@@ -1991,13 +1957,13 @@ impl crate::parse::lattice::LatticeTagger {
     pub fn open(pack: &Path) -> Result<Self> {
         let pack = Reader::open(pack)?;
         let tagger = Self::from_container(pack.container())?;
-        let table = places::Reader::open(
+        let table = places::Reader::open_if_current(
             &places::sidecar_path(pack.path()),
             pack.container().fingerprint(),
-        );
+        )?;
         Ok(match table {
-            Ok(table) => tagger.with_places(std::sync::Arc::new(table)),
-            Err(_) => tagger,
+            Some(table) => tagger.with_places(std::sync::Arc::new(table)),
+            None => tagger,
         })
     }
 }
@@ -2010,10 +1976,7 @@ mod tests {
 
     use crate::geo::point_geometry;
     use crate::{
-        record::{
-            AddressComponents, AddressRecord, LocationPrecision, ObjectType, PoiRecord,
-            SourceProvenance,
-        },
+        http::test_records::{address, house, poi},
         search::{TextSearchOptions, TextSearcher},
         test_support::TempDir,
     };
@@ -2032,6 +1995,38 @@ mod tests {
         assert!(is_script_subtag("Latn"));
         assert!(!is_script_subtag("CH"));
         assert!(!is_script_subtag("419"));
+    }
+
+    #[test]
+    fn a_language_tag_falls_back_one_subtag_at_a_time() {
+        let dir = TempDir::new("language-fallback");
+        let root = dir.join("pack");
+        let mut writer = PackFixture::create(&root).expect("writer");
+        let row = writer
+            .add(&address_record(1, "10", "King Street"), None)
+            .expect("write");
+        let names = [
+            ("sr", "Београд"),
+            ("sr-Latn", "Beograd"),
+            ("zh", "东京"),
+            ("zh-Hant", "東京"),
+        ]
+        .map(|(code, name)| (code.to_string(), name.to_string()))
+        .to_vec();
+        writer.set_language_names(HashMap::from([(row, names)]));
+        writer.finish().expect("finish");
+
+        let reader = Reader::open(&root).expect("reader");
+        for (language, held) in [
+            ("zh-Hant-TW", Some(("zh-Hant", "東京"))),
+            ("zh_Hans_CN", Some(("zh", "东京"))),
+            ("sr-Latn-RS", Some(("sr-Latn", "Beograd"))),
+            ("sr-Cyrl-RS", Some(("sr", "Београд"))),
+            ("zh-Latn-CN", None),
+            ("de-CH", None),
+        ] {
+            assert_eq!(reader.language_name_as(row, language), held, "{language}");
+        }
     }
 
     #[test]
@@ -2153,27 +2148,7 @@ mod tests {
     }
 
     fn address_record(object_id: i64, number: &str, street: &str) -> Record {
-        Record::Address(AddressRecord {
-            building: None,
-            access: Vec::new(),
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address: AddressComponents {
-                block_number_len: None,
-                areas: Vec::new(),
-                number: number.to_string(),
-                street: Some(street.to_string()),
-                place: None,
-                unit: None,
-                locality: None,
-                region: None,
-                postcode: None,
-                country: None,
-            },
-            geometry: point_geometry(-79.0, 43.0),
-            location_precision: LocationPrecision::Point,
-            source: SourceProvenance::osm(ObjectType::Node, object_id),
-        })
+        Record::Address(house(object_id, [-79.0, 43.0], address(number, street)))
     }
 
     fn write_pack(root: &Path, records: &[Record]) -> Manifest {
@@ -2187,14 +2162,7 @@ mod tests {
     fn first_hit(root: &Path, query: &str) -> Option<String> {
         TextSearcher::open(root)
             .expect("searcher")
-            .search(&TextSearchOptions {
-                query: query.into(),
-                limit: 1,
-                layer: None,
-                countries: Vec::new(),
-                focus: None,
-                bbox: None,
-            })
+            .search(&TextSearchOptions::new(query, 1))
             .expect("search")
             .first()
             .map(|hit| hit.record.id.clone())
@@ -2251,7 +2219,7 @@ mod tests {
             );
         }
 
-        let older = MIN_PACK_SCHEMA_VERSION - 1;
+        let older = PACK_SCHEMA_VERSION - 1;
         let newer = PACK_SCHEMA_VERSION + 1;
         for (path, version, guidance) in [
             (
@@ -2375,11 +2343,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_text_checkpoint_resumes_from_the_parts_during_a_merge() {
-        let dir = TempDir::new("text-checkpoint");
-        let scratch_path = dir.join("scratch");
-        let scratch = Scratch::create(&scratch_path).expect("scratch");
+    fn text_of_one_document(dir: &TempDir) -> (Arc<Scratch>, Arc<Budget>, text_index::Writer) {
+        let scratch = Scratch::create(dir.join("scratch")).expect("scratch");
         let budget = Budget::new(32 << 20);
         let mut text = text_index::Writer::create(&scratch, &budget, 16 << 20).expect("text");
         let document = text.fields().prepare(
@@ -2390,6 +2355,30 @@ mod tests {
             None,
         );
         text.add_batch(vec![document], false).expect("add document");
+        (scratch, budget, text)
+    }
+
+    fn assert_resumes_with_one_document(
+        dir: &TempDir,
+        files: &[PathBuf],
+        budget: &Arc<Budget>,
+        manifest: &[u8],
+    ) {
+        let scratch = Scratch::reopen(dir.join("scratch"), files, 0).expect("reopen scratch");
+        let state = serde_json::from_slice(manifest).expect("read checkpoint");
+        let restored =
+            text_index::Writer::restore(&scratch, budget, 16 << 20, &state).expect("restore text");
+        let mut pack = container::Writer::create(dir.join("pack.ogp")).expect("pack writer");
+        let commit = restored
+            .finish(&mut pack)
+            .expect("finish text after resume");
+        assert_eq!(commit.document_count, 1);
+    }
+
+    #[test]
+    fn a_text_checkpoint_resumes_from_the_parts_during_a_merge() {
+        let dir = TempDir::new("text-checkpoint");
+        let (scratch, budget, mut text) = text_of_one_document(&dir);
         let path = text.path().to_path_buf();
         let (parts_ready, ready) = std::sync::mpsc::sync_channel(1);
         let (resume, paused) = std::sync::mpsc::channel();
@@ -2424,33 +2413,14 @@ mod tests {
         resume.send(()).expect("resume original merge");
         drop(merging.into_writer().expect("initial merge"));
         fs::write(path.join("merged/meta.json"), b"incomplete").expect("partial merge");
-        let state = serde_json::from_slice(&manifest).expect("read checkpoint");
         drop(scratch);
-        let scratch = Scratch::reopen(scratch_path, &files, 0).expect("reopen scratch");
-        let restored =
-            text_index::Writer::restore(&scratch, &budget, 16 << 20, &state).expect("restore text");
-        let mut pack = container::Writer::create(dir.join("pack.ogp")).expect("pack writer");
-        let commit = restored
-            .finish(&mut pack)
-            .expect("finish text after resume");
-        assert_eq!(commit.document_count, 1);
+        assert_resumes_with_one_document(&dir, &files, &budget, &manifest);
     }
 
     #[test]
     fn a_failed_text_merge_keeps_its_committed_parts_for_resume() {
         let dir = TempDir::new("failed-text-merge");
-        let scratch_path = dir.join("scratch");
-        let scratch = Scratch::create(&scratch_path).expect("scratch");
-        let budget = Budget::new(32 << 20);
-        let mut text = text_index::Writer::create(&scratch, &budget, 16 << 20).expect("text");
-        let document = text.fields().prepare(
-            0,
-            &address_record(1, "10", "King Street"),
-            &[],
-            &PostcodeAreas::default(),
-            None,
-        );
-        text.add_batch(vec![document], false).expect("add document");
+        let (scratch, budget, mut text) = text_of_one_document(&dir);
         let path = text.path().to_path_buf();
         let merged = path.join("merged");
         let (parts_ready, ready) = std::sync::mpsc::sync_channel(1);
@@ -2491,15 +2461,7 @@ mod tests {
         ));
 
         drop(scratch);
-        let scratch = Scratch::reopen(scratch_path, &files, 0).expect("reopen scratch");
-        let state = serde_json::from_slice(&manifest).expect("read checkpoint");
-        let restored =
-            text_index::Writer::restore(&scratch, &budget, 16 << 20, &state).expect("restore text");
-        let mut pack = container::Writer::create(dir.join("pack.ogp")).expect("pack writer");
-        let commit = restored
-            .finish(&mut pack)
-            .expect("finish text after resume");
-        assert_eq!(commit.document_count, 1);
+        assert_resumes_with_one_document(&dir, &files, &budget, &manifest);
     }
 
     #[test]
@@ -2508,21 +2470,7 @@ mod tests {
         let root = dir.join("pack");
         let writer = Writer::create(&root).expect("writer");
         let mut preparer = writer.preparer();
-        let poi = Record::Poi(PoiRecord {
-            name: "Park Cafe".to_string(),
-            alt_names: Vec::new(),
-            category: "amenity:cafe".to_string(),
-            address: None,
-            geometry: point_geometry(-79.0, 43.0),
-            location_precision: LocationPrecision::Point,
-            source: SourceProvenance::osm(ObjectType::Node, 4),
-            prominence: Default::default(),
-            wikidata: None,
-            brand: None,
-            details: None,
-            aliases: Vec::new(),
-            gers_aliases: Vec::new(),
-        });
+        let poi = Record::Poi(poi(4, "Park Cafe", "amenity:cafe", [-79.0, 43.0]));
         let batches = [
             vec![
                 address_record(1, "10", "King Street"),
@@ -2671,14 +2619,7 @@ mod tests {
             "osm:node:1"
         );
         let hits = searcher
-            .search(&TextSearchOptions {
-                query: "king".into(),
-                limit: 5,
-                layer: None,
-                countries: Vec::new(),
-                focus: None,
-                bbox: None,
-            })
+            .search(&TextSearchOptions::new("king", 5))
             .expect("existing searcher after publish");
         assert_eq!(hits[0].record.id, "osm:node:1");
     }

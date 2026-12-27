@@ -26,8 +26,6 @@ struct Entry {
     kind: Kind,
     parent: Option<String>,
     #[serde(default)]
-    codes: Vec<String>,
-    #[serde(default)]
     takes: Vec<String>,
     #[serde(default)]
     excludes: Vec<String>,
@@ -62,7 +60,6 @@ pub struct Region {
     pub kind: Kind,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
-    pub codes: Vec<String>,
     pub takes: Vec<String>,
     pub excludes: Vec<String>,
     pub aliases: Vec<String>,
@@ -225,7 +222,6 @@ fn load(text: &str) -> Tree {
             kind: entry.kind,
             parent: entry.parent.as_deref().and_then(index_of),
             children: Vec::new(),
-            codes: entry.codes.clone(),
             takes: entry.takes.clone(),
             excludes: entry.excludes.clone(),
             aliases: entry.aliases.clone(),

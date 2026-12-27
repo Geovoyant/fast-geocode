@@ -2,24 +2,26 @@ use std::{path::Path, sync::LazyLock};
 
 use axum::{
     Router,
-    body::{Body, to_bytes},
-    http::{Request, StatusCode},
+    body::Body,
+    http::{Request, StatusCode, header},
 };
 use geojson::{Geometry, GeometryValue};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
-use crate::geo::point_geometry;
 use crate::{
     batch,
     confidence::{FEATURES, Model},
-    http::server::AppState,
+    http::{
+        server::AppState,
+        test_records::{address, house, place, poi},
+        test_reply::{self, get_ok as get, send},
+    },
     pack::fixture::PackFixture,
     record::context::{AdminContextTuple, RecordContext},
     record::{
-        AddressComponents, AddressRecord, Contact, InterpolationAddressComponents,
-        InterpolationRange, InterpolationRecord, LocationPrecision, ObjectType, PlaceLayer,
-        PlaceRecord, PoiDetails, PoiRecord, Record, SourceProvenance, StreetRecord,
+        AddressComponents, Contact, InterpolationAddressComponents, InterpolationRange,
+        InterpolationRecord, LocationPrecision, ObjectType, PlaceLayer, PlaceRecord, PoiDetails,
+        PoiRecord, Record, SourceProvenance, StreetRecord,
     },
     runtime::build_router,
     test_support::{TempDir, assert_committed},
@@ -39,20 +41,10 @@ async fn committed_openapi_is_the_served_contract() {
 
     let jobs = TempDir::new("contract-openapi");
     let router = served(&CONTRACT, &jobs);
-    let response = router
-        .oneshot(
-            Request::get("/openapi.json")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("router response");
-    assert_eq!(response.status(), StatusCode::OK);
-    let served = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read body");
+    let served = send(&router, test_reply::get("/openapi.json")).await;
+    assert_eq!(served.status, StatusCode::OK);
     assert_eq!(
-        String::from_utf8(served.to_vec()).expect("spec is UTF-8"),
+        served.text(),
         document,
         "/openapi.json differs from the committed contract"
     );
@@ -212,7 +204,6 @@ async fn a_circle_outside_a_town_can_reach_its_boundary() {
         properties["area_evidence"]["locality"],
         json!({
             "source": "atom",
-            "margin_m": null,
             "ambiguous": true,
             "alternatives": [{"id": "osm:way:30", "name": "East Town"}]
         })
@@ -237,7 +228,6 @@ async fn a_circle_can_reach_a_town_outside_the_cell_coverage() {
         properties["area_evidence"]["locality"],
         json!({
             "source": "atom",
-            "margin_m": null,
             "ambiguous": true,
             "alternatives": [{"id": "osm:way:60", "name": "Seam Village"}]
         })
@@ -297,6 +287,25 @@ async fn responses_match_the_committed_examples() {
         .map(|feature| feature["properties"]["id"].as_str().expect("id"))
         .collect::<Vec<_>>();
     assert_eq!(found, ["osm:way:11", "osm:relation:3"]);
+    for (scope, found) in [
+        ("ids=osm:way:11&country=CA", 1),
+        ("ids=osm:way:11&country=NZ", 0),
+        ("ids=osm:way:11&bbox=-79.01,42.99,-78.99,43.01", 1),
+        ("ids=osm:way:11&bbox=10,10,11,11", 0),
+        ("ids=osm:way:11,osm:relation:3&limit=1", 1),
+    ] {
+        let answer = get(&router, &format!("/places?{scope}")).await;
+        let features = answer["features"].as_array().expect("features");
+        assert_eq!(features.len(), found, "{scope}");
+    }
+    let measured = get(&router, "/places?ids=osm:way:11&focus=-79.005,43.0").await;
+    assert_eq!(measured["features"][0]["properties"]["distance_m"], 0.0);
+    let (status, refused) = get_error(&router, "/places?ids=osm:way:11&limit=51").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["error_code"], "limit_too_large");
+    let (status, refused) = get_error(&router, "/places?ids=osm:way:11&country=Canada").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(refused["invalid_params"][0]["name"], "country");
     let (status, malformed) = get_error(&router, "/places?ids=11").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(malformed["error_code"], "malformed_parameter");
@@ -323,6 +332,18 @@ async fn responses_match_the_committed_examples() {
         get_error(&router, "/geocode?q=10%20King%20Street&address=10%20King").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(both["invalid_params"][0]["name"], "q");
+    let long = "a".repeat(257);
+    for (field, query) in [
+        ("address", format!("address={long}")),
+        ("locality", format!("address=10%20King&locality={long}")),
+    ] {
+        let (status, refused) = get_error(&router, &format!("/geocode?{query}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            refused["detail"],
+            format!("{field} must be at most 256 characters")
+        );
+    }
 
     let estimated = get(&router, "/geocode?q=50%20Queen%20Street").await;
     assert_example("geocode-interpolation", &estimated);
@@ -677,86 +698,36 @@ async fn send_raw(
         .uri(uri)
         .header("x-request-id", "contract-example");
     if body.is_some() {
-        request = request.header(axum::http::header::CONTENT_TYPE, "application/json");
+        request = request.header(header::CONTENT_TYPE, "application/json");
     }
-    let response = router
-        .clone()
-        .oneshot(
-            request
-                .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
-                .expect("request"),
-        )
-        .await
-        .expect("router response");
-    let status = response.status();
-    let body = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read body");
-    (status, body.to_vec())
+    let request = request
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .expect("request");
+    let reply = send(router, request).await;
+    (reply.status, reply.body)
 }
 
 async fn get_error(router: &Router, uri: &str) -> (StatusCode, Value) {
-    let response = router
-        .clone()
-        .oneshot(
-            Request::get(uri)
-                .header("x-request-id", "contract-example")
-                .body(Body::empty())
-                .expect("request"),
-        )
-        .await
-        .expect("router response");
-    let status = response.status();
+    let mut request = test_reply::get(uri);
+    request.headers_mut().insert(
+        "x-request-id",
+        header::HeaderValue::from_static("contract-example"),
+    );
+    let reply = send(router, request).await;
     assert_eq!(
-        response
-            .headers()
-            .get(axum::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok()),
-        Some("application/problem+json"),
+        reply.content_type(),
+        "application/problem+json",
         "{uri} should be served as a problem document"
     );
-    let body = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read body");
-    (
-        status,
-        serde_json::from_slice(&body).expect("problem is JSON"),
-    )
-}
-
-async fn get(router: &Router, uri: &str) -> Value {
-    let response = router
-        .clone()
-        .oneshot(Request::get(uri).body(Body::empty()).expect("request"))
-        .await
-        .expect("router response");
-    assert_eq!(response.status(), StatusCode::OK, "{uri}");
-    let body = to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("read body");
-    serde_json::from_slice(&body).expect("response body is JSON")
+    (reply.status, reply.json())
 }
 
 fn write_pack(dir: &Path) {
-    let _ = std::fs::remove_dir_all(dir);
     let mut writer = PackFixture::create(dir).expect("writer");
     let place = |writer: &mut PackFixture, layer, name: &str, id| {
+        let area = place(id, name, "admin_level:8", [-79.0, 43.0]);
         writer
-            .add(
-                &Record::Place(
-                    layer,
-                    PlaceRecord {
-                        alt_names: Vec::new(),
-                        name: name.to_string(),
-                        place_type: "admin_level:8".to_string(),
-                        geometry: point_geometry(-79.0, 43.0),
-                        source: SourceProvenance::osm(ObjectType::Relation, id),
-                        prominence: Default::default(),
-                        wikidata: None,
-                    },
-                ),
-                None,
-            )
+            .add(&Record::Place(layer, area), None)
             .expect("place")
     };
     let country = place(&mut writer, PlaceLayer::Country, "Canada", 1);
@@ -800,50 +771,22 @@ fn write_pack(dir: &Path) {
         flags: 0,
         ..Default::default()
     });
-    let king = AddressComponents {
-        block_number_len: None,
-        areas: Vec::new(),
-        number: "10".to_string(),
-        street: Some("King Street".to_string()),
-        place: None,
-        unit: None,
-        locality: None,
-        region: None,
+    let king = |number| AddressComponents {
         postcode: Some("M5V 1A1".to_string()),
-        country: None,
+        ..address(number, "King Street")
     };
     writer
         .add(
-            &AddressRecord {
-                building: None,
-                access: Vec::new(),
-                disputed: false,
-                street_postcodes: Vec::new(),
-                address: king.clone(),
-                geometry: point_geometry(-79.0, 43.0),
-                location_precision: LocationPrecision::Point,
-                source: SourceProvenance::osm(ObjectType::Node, 10),
-            }
-            .into(),
+            &house(10, [-79.0, 43.0], king("10")).into(),
             context.clone(),
         )
         .expect("address");
     writer
         .add(
             &PoiRecord {
-                alt_names: Vec::new(),
-                name: "Queen Bakery".to_string(),
-                category: "shop:bakery".to_string(),
-                address: Some(AddressComponents {
-                    number: "12".to_string(),
-                    ..king
-                }),
-                geometry: point_geometry(-79.005, 43.0),
+                address: Some(king("12")),
                 location_precision: LocationPrecision::Centroid,
                 source: SourceProvenance::osm(ObjectType::Way, 11),
-                prominence: Default::default(),
-                wikidata: None,
-                brand: None,
                 details: PoiDetails {
                     contact: Contact::stated(
                         Some("+1 416-555-0111".to_string()),
@@ -864,8 +807,7 @@ fn write_pack(dir: &Path) {
                     cuisine: vec!["coffee_shop".to_string()],
                 }
                 .kept(),
-                gers_aliases: Vec::new(),
-                aliases: Vec::new(),
+                ..poi(11, "Queen Bakery", "shop:bakery", [-79.005, 43.0])
             }
             .into(),
             context.clone(),
@@ -934,25 +876,14 @@ fn line(from_lon: f64, from_lat: f64, to_lon: f64, to_lat: f64) -> Geometry {
 }
 
 fn write_geneva_pack(dir: &Path) {
-    let _ = std::fs::remove_dir_all(dir);
     let mut writer = PackFixture::create(dir).expect("writer");
     let mut place = |layer, name: &str, alt_names: &[&str], id, context| {
+        let area = PlaceRecord {
+            alt_names: alt_names.iter().map(|name| (*name).to_string()).collect(),
+            ..place(id, name, "admin_level:8", [6.14, 46.2])
+        };
         writer
-            .add(
-                &Record::Place(
-                    layer,
-                    PlaceRecord {
-                        alt_names: alt_names.iter().map(|name| (*name).to_string()).collect(),
-                        name: name.to_string(),
-                        place_type: "admin_level:8".to_string(),
-                        geometry: point_geometry(6.14, 46.2),
-                        source: SourceProvenance::osm(ObjectType::Relation, id),
-                        prominence: Default::default(),
-                        wikidata: None,
-                    },
-                ),
-                context,
-            )
+            .add(&Record::Place(layer, area), context)
             .expect("place")
     };
     let country = place(
@@ -1013,27 +944,14 @@ fn write_geneva_pack(dir: &Path) {
     });
     writer
         .add(
-            &AddressRecord {
-                building: None,
-                access: Vec::new(),
-                disputed: false,
-                street_postcodes: Vec::new(),
-                address: AddressComponents {
-                    block_number_len: None,
-                    areas: Vec::new(),
-                    number: "1".to_string(),
-                    street: Some("Rue du Rhône".to_string()),
-                    place: None,
-                    unit: None,
-                    locality: None,
-                    region: None,
+            &house(
+                20,
+                [6.145, 46.203],
+                AddressComponents {
                     postcode: Some("1204".to_string()),
-                    country: None,
+                    ..address("1", "Rue du Rhône")
                 },
-                geometry: point_geometry(6.145, 46.203),
-                location_precision: LocationPrecision::Point,
-                source: SourceProvenance::osm(ObjectType::Node, 20),
-            }
+            )
             .into(),
             context,
         )

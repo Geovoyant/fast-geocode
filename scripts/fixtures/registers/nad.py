@@ -3,7 +3,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from . import fetch, to_parquet
+from . import capitalised, fetch, to_parquet
 
 SOURCE = {
     "register": "National Address Database",
@@ -66,7 +66,7 @@ def title(text):
     words = []
     for word in text.split(" "):
         if word.isupper() and word not in UPPER:
-            word = re.sub(r"\b([^\W\d_])", lambda m: m[1].upper(), word.lower())
+            word = capitalised(word)
         words.append(word)
     return ROMAN.sub(lambda m: m[0].upper(), " ".join(words))
 

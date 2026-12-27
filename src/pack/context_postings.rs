@@ -528,7 +528,7 @@ impl ContextPostings {
             .map_or(Ok(0), |value| self.value_doc_freq(value))
     }
 
-    fn value_doc_freq(&self, value: u64) -> Result<u64> {
+    pub fn value_doc_freq(&self, value: u64) -> Result<u64> {
         if value & INLINE != 0 {
             return Ok(1);
         }
@@ -557,10 +557,6 @@ impl ContextPostings {
             }
         }
         Ok(())
-    }
-
-    pub fn doc_freq_of(&self, value: u64) -> Result<u64> {
-        self.value_doc_freq(value)
     }
 
     pub fn segment_matches(&self, segment: &SegmentReader) -> bool {
@@ -612,7 +608,6 @@ impl ContextPostings {
                 at,
                 left: len,
                 previous: 0,
-                started: false,
             }
         } else {
             let roaring_len = usize::try_from(read_varint(bytes, &mut at).ok_or_else(malformed)?)?;
@@ -679,7 +674,6 @@ enum Body {
         at: usize,
         left: u32,
         previous: DocId,
-        started: bool,
     },
     Roaring(Box<Roaring>),
 }
@@ -746,24 +740,13 @@ impl Cursor {
                 let found = doc.take();
                 found.filter(|doc| *doc >= target)
             }
-            Body::Deltas {
-                at,
-                left,
-                previous,
-                started,
-            } => loop {
+            Body::Deltas { at, left, previous } => loop {
                 if *left == 0 {
                     return None;
                 }
                 *left -= 1;
                 let delta = read_varint(bytes, at)?;
-                let doc = if *started {
-                    u64::from(*previous).checked_add(delta)?
-                } else {
-                    delta
-                };
-                let doc = DocId::try_from(doc).ok()?;
-                *started = true;
+                let doc = DocId::try_from(u64::from(*previous).checked_add(delta)?).ok()?;
                 *previous = doc;
                 if doc >= target {
                     return Some(doc);
@@ -1014,14 +997,10 @@ impl Roaring {
                 }
                 Container::Run { at, runs, .. } => {
                     for run in 0..*runs {
-                        let (Some(start), Some(length)) = (
-                            u16_at(bytes, *at + 4 * run),
-                            u16_at(bytes, *at + 4 * run + 2),
-                        ) else {
+                        let Some((start, last)) = run_bounds(bytes, *at, run) else {
                             break;
                         };
-                        let start = base | u32::from(start);
-                        set_range(words, start, start.saturating_add(u32::from(length)));
+                        set_range(words, base | start, base | last);
                     }
                 }
                 Container::Empty => {}
@@ -1190,7 +1169,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::test_support::TempDir;
+    use crate::{test_support::TempDir, util::random::SplitMix64};
 
     fn postings_of(lists: &[Vec<(DocId, u32)>], max_doc: DocId) -> ContextPostings {
         let (terms, data) = parts_of(lists, max_doc);
@@ -1273,14 +1252,9 @@ mod tests {
         let lists = lists();
         let postings = postings_of(&lists, 3_000_000);
         for (at, docs) in lists.iter().enumerate() {
-            let mut state = 0x9e37_79b9u32;
+            let mut random = SplitMix64(1);
             let mut targets = (0..300)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 17;
-                    state ^= state << 5;
-                    state % 3_000_000
-                })
+                .map(|_| random.below(3_000_000) as DocId)
                 .collect::<Vec<_>>();
             targets.extend(docs.iter().map(|&(doc, _)| doc).step_by(97));
             targets.extend(docs.iter().map(|&(doc, _)| doc + 1).step_by(89));

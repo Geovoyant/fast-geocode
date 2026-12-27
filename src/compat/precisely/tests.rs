@@ -396,34 +396,36 @@ fn assert_carries(
     );
 }
 
+const ADDRESS_LABELS: [&str; 13] = [
+    "placeName",
+    "addressNumber",
+    "admin1",
+    "admin2",
+    "city",
+    "neighborhood",
+    "suburb",
+    "street",
+    "postalCode",
+    "streetType",
+    "postalCodeExt",
+    "streetDirectional",
+    "unitMatch",
+];
+
 fn address_result(score: &Value, exact: &[&str]) -> Value {
-    let description = [
-        "placeName",
-        "addressNumber",
-        "admin1",
-        "admin2",
-        "city",
-        "neighborhood",
-        "suburb",
-        "street",
-        "postalCode",
-        "streetType",
-        "postalCodeExt",
-        "streetDirectional",
-        "unitMatch",
-    ]
-    .iter()
-    .map(|label| {
-        let street_part =
-            matches!(*label, "streetType" | "streetDirectional") && exact.contains(&"street");
-        let kind = if exact.contains(label) || street_part {
-            "EXACT"
-        } else {
-            "NONE"
-        };
-        json!({"label": label, "matchType": kind})
-    })
-    .collect::<Vec<_>>();
+    let description = ADDRESS_LABELS
+        .iter()
+        .map(|label| {
+            let street_part =
+                matches!(*label, "streetType" | "streetDirectional") && exact.contains(&"street");
+            let kind = if exact.contains(label) || street_part {
+                "EXACT"
+            } else {
+                "NONE"
+            };
+            json!({"label": label, "matchType": kind})
+        })
+        .collect::<Vec<_>>();
     json!({
         "score": score,
         "address": {
@@ -714,25 +716,14 @@ async fn a_poi_says_what_it_is_and_where() {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK);
-    let typed = [
-        "placeName",
-        "addressNumber",
-        "admin1",
-        "admin2",
-        "city",
-        "neighborhood",
-        "suburb",
-        "street",
-        "postalCode",
-        "streetType",
-        "postalCodeExt",
-        "streetDirectional",
-    ]
-    .map(|label| match label {
-        "placeName" => json!({"label": label, "matchType": "EXACT",
-                              "matchedSubstring": "QUEEN BAKERY"}),
-        _ => json!({"label": label, "matchType": "NONE"}),
-    });
+    let typed = ADDRESS_LABELS[..12]
+        .iter()
+        .map(|label| match *label {
+            "placeName" => json!({"label": label, "matchType": "EXACT",
+                                  "matchedSubstring": "QUEEN BAKERY"}),
+            _ => json!({"label": label, "matchType": "NONE"}),
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
         reply.json(),
         json!({"response": {"status": "OK", "predictions": [{
@@ -936,13 +927,10 @@ async fn reverse_geocode_answers_each_point() {
         "streetDirectional",
     ];
     expected["explanation"]["addressMatch"]["description"] = json!(
-        [
-            "placeName", "addressNumber", "admin1", "admin2", "city", "neighborhood", "suburb",
-            "street", "postalCode", "streetType", "postalCodeExt", "streetDirectional", "unitMatch",
-        ]
-        .iter()
-        .map(|label| json!({"label": label, "matchType": if exact.contains(label) { "EXACT" } else { "NONE" }}))
-        .collect::<Vec<_>>()
+        ADDRESS_LABELS
+            .iter()
+            .map(|label| json!({"label": label, "matchType": if exact.contains(label) { "EXACT" } else { "NONE" }}))
+            .collect::<Vec<_>>()
     );
     let fields = expected["customFields"].as_object_mut().expect("an object");
     fields.remove("MATCH_TYPE");
@@ -1150,6 +1138,16 @@ async fn upload(router: &Router, csv: &str) -> String {
     .await;
     assert_eq!(put.status, StatusCode::OK, "{}", put.text());
     file_id
+}
+
+async fn submit(router: &Router, path: &str, body: &Value) -> String {
+    let reply = post(router, path, body).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
+    reply.json()["statusUrl"]
+        .as_str()
+        .and_then(|url| url.rsplit('/').next())
+        .expect("job id")
+        .to_string()
 }
 
 async fn wait_until_the_og_job_ends(router: &Router, og_id: &str) {
@@ -1377,23 +1375,12 @@ async fn a_pipe_file_with_more_candidates_writes_a_row_each() {
         "addressid|address|country\nB1|King Street West|CA\n",
     )
     .await;
-    let submitted = post(
+    let job_id = submit(
         &router,
         "/v2/bulk-geocode",
         &json!({"fileId": file_id, "preferences": {"maxResults": 2}}),
     )
     .await;
-    assert_eq!(
-        submitted.status,
-        StatusCode::ACCEPTED,
-        "{}",
-        submitted.text()
-    );
-    let job_id = submitted.json()["statusUrl"]
-        .as_str()
-        .and_then(|url| url.rsplit('/').next())
-        .expect("job id")
-        .to_string();
     assert_eq!(finished(&router, &job_id).await["status"], "COMPLETED");
     let output = get(
         &router,
@@ -1642,16 +1629,8 @@ async fn uploads_and_jobs_expire_with_og_jobs() {
     let expired = upload(&router, "addressid|address|country\n2|7 Stale Lane|CA\n").await;
     age_the_upload_record_past_retention_on_disk(&fixture.jobs, &expired);
 
-    let submit = async |file_id: &str| {
-        let reply = post(&router, "/v2/bulk-geocode", &json!({"fileId": file_id})).await;
-        assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.text());
-        reply.json()["statusUrl"]
-            .as_str()
-            .and_then(|url| url.rsplit('/').next())
-            .expect("job id")
-            .to_string()
-    };
-    let dropped = submit(&kept).await;
+    let kept_file = json!({"fileId": kept});
+    let dropped = submit(&router, "/v2/bulk-geocode", &kept_file).await;
     assert_eq!(finished(&router, &dropped).await["status"], "COMPLETED");
     let og_id = uuid::Uuid::try_parse(&dropped)
         .expect("a UUID")
@@ -1665,7 +1644,7 @@ async fn uploads_and_jobs_expire_with_og_jobs() {
     )
     .await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
-    let fresh = submit(&kept).await;
+    let fresh = submit(&router, "/v2/bulk-geocode", &kept_file).await;
     assert_eq!(finished(&router, &fresh).await["status"], "COMPLETED");
 
     super::sweep(&state);
@@ -2022,6 +2001,11 @@ async fn proximity_search_finds_the_nearest_address() {
             "Request Body is not valid (DIS-LI-1018)",
         ),
         (
+            json!({"preferences": {"dataset": "osm", "distance": {"value": -1}},
+                   "location": {"latitude": 1, "longitude": 1, "country": "CA"}}),
+            "Invalid value for distance (DIS-LI-1018)",
+        ),
+        (
             json!({"preferences": {"dataset": "osm", "maxResults": 0},
                    "location": {"latitude": 1, "longitude": 1, "country": "CA"}}),
             "Invalid value for maxResults (DIS-LI-1036)",
@@ -2110,23 +2094,12 @@ async fn a_bulk_verify_job_writes_verify_output() {
          V2,99 Nowhere Lane,,,,CA\n",
     )
     .await;
-    let submitted = post(
+    let job_id = submit(
         &router,
         "/v2/bulk-verify",
         &json!({"fileId": file_id, "delimiter": ","}),
     )
     .await;
-    assert_eq!(
-        submitted.status,
-        StatusCode::ACCEPTED,
-        "{}",
-        submitted.text()
-    );
-    let status_url = submitted.json()["statusUrl"]
-        .as_str()
-        .expect("statusUrl")
-        .to_string();
-    let job_id = status_url.rsplit('/').next().expect("job id").to_string();
     assert_eq!(finished(&router, &job_id).await["status"], "COMPLETED");
     let output = get(
         &router,
@@ -2200,6 +2173,16 @@ async fn express_autocomplete_v2_filters_and_biases_by_city_and_postcode() {
         ask(json!({"type": "filter", "fields": {"include": {"postalCode": {"value": "M5"}}}}))
             .await;
     assert_eq!(cities(&by_postcode.json()), found, "{}", by_postcode.json());
+    let folded = ask(json!({"type": "filter", "fields": {"include": {
+        "city": {"value": "Torontó"},
+        "postalCode": {"value": "zz"},
+    }}}))
+    .await;
+    assert_eq!(cities(&folded.json()), found, "{}", folded.json());
+    let lowercase =
+        ask(json!({"type": "filter", "fields": {"include": {"postalCode": {"value": "m5"}}}}))
+            .await;
+    assert_eq!(cities(&lowercase.json()), found, "{}", lowercase.json());
     let dropped =
         ask(json!({"type": "filter", "fields": {"exclude": {"city": {"value": "Toronto"}}}})).await;
     assert_eq!(

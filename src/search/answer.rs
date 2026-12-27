@@ -87,15 +87,15 @@ fn on_road(hit: &TextSearchHit) -> Option<(&str, [f64; 2])> {
         .map(|(street, point)| (street, [point.lon, point.lat]))
 }
 
-fn guesses_a_held_house(hit: &TextSearchHit, held: &[TextSearchHit]) -> bool {
+fn guesses_a_held_house(hit: &TextSearchHit, held: &[(String, [f64; 2])]) -> bool {
     let guess = hit.record.layer == Layer::Address.as_str()
         && hit.record.source.derived_from.as_deref()
             == Some(crate::record::DERIVED_FROM_ADDRESS_RECORDS);
     let Some((street, at)) = on_road(hit).filter(|_| guess) else {
         return false;
     };
-    held.iter().filter_map(on_road).any(|(house, house_at)| {
-        road::same_road_near(street, at, house, house_at, road::ROAD_LINK_M)
+    held.iter().any(|(house, house_at)| {
+        road::same_road_near(street, at, house, *house_at, road::ROAD_LINK_M)
     })
 }
 
@@ -310,8 +310,8 @@ impl TextSearcher {
                         && Precision::of(&candidate.hit, true) == Precision::Exact
                         && carries_asked_house(plan, &candidate.hit.record)
                 })
-                .map(|candidate| &candidate.hit)
-                .cloned()
+                .filter_map(|candidate| on_road(&candidate.hit))
+                .map(|(street, at)| (street.to_string(), at))
                 .collect::<Vec<_>>();
             pool.candidates
                 .retain(|candidate| !guesses_a_held_house(&candidate.hit, &held));
@@ -438,16 +438,20 @@ impl TextSearcher {
         request: &Request,
     ) -> Result<Vec<TextSearchHit>> {
         let first = named.len();
+        let named_key = |hit: &TextSearchHit| {
+            let mut key = AnswerKey::of(hit, false, StreetFit::Exact, options.focus);
+            key.precision = Precision::of(hit, any_numbered);
+            if any_numbered {
+                key.grade = Grade::Guess;
+            }
+            key.house = HouseFit::of(hit.placement, key.precision, true);
+            key
+        };
         let mut ranked = named
             .into_iter()
             .enumerate()
             .map(|(at, hit)| {
-                let mut key = AnswerKey::of(&hit, false, StreetFit::Exact, options.focus);
-                key.precision = Precision::of(&hit, any_numbered);
-                if any_numbered {
-                    key.grade = Grade::Guess;
-                }
-                key.house = HouseFit::of(hit.placement, key.precision, true);
+                let mut key = named_key(&hit);
                 key.retrieved = u32::try_from(at).unwrap_or(u32::MAX);
                 Ranked {
                     key,
@@ -483,15 +487,9 @@ impl TextSearcher {
                     .zip(unnamed)
                     .enumerate()
                     .map(|(at, (hit, unnamed))| {
-                        let mut key = keys.remove(&hit.record_id).unwrap_or_else(|| {
-                            let mut key =
-                                AnswerKey::of(&hit, false, StreetFit::Exact, options.focus);
-                            key.precision = Precision::of(&hit, any_numbered);
-                            if any_numbered {
-                                key.grade = Grade::Guess;
-                            }
-                            key
-                        });
+                        let mut key = keys
+                            .remove(&hit.record_id)
+                            .unwrap_or_else(|| named_key(&hit));
                         key.names = u32::try_from(at).unwrap_or(u32::MAX);
                         if unnamed {
                             key.sought = Sought::StandIn;
@@ -766,7 +764,7 @@ impl TextSearcher {
                 continue;
             }
             let precision = Precision::of(hit, asks_number);
-            let mut label = label_words(&hit.record);
+            let mut label = search_words(&hit.record.label);
             label.extend(own_codes(&self.pack, hit.record_id));
             let own = table.by_row(hit.record_id)?;
             let beyond = stand_ins.beyond(
@@ -879,7 +877,7 @@ fn mark_place(hit: &mut TextSearchHit) {
 }
 
 fn carried_words(pack: &pack::Reader, hit: &TextSearchHit) -> Result<Vec<String>> {
-    let mut words = label_words(&hit.record);
+    let mut words = search_words(&hit.record.label);
     words.extend(name_words(pack, hit.record_id)?);
     Ok(words)
 }
@@ -887,11 +885,7 @@ fn carried_words(pack: &pack::Reader, hit: &TextSearchHit) -> Result<Vec<String>
 fn name_words(pack: &pack::Reader, record: RowIndex) -> Result<Vec<String>> {
     let mut words = Vec::new();
     for name in pack.records().names(record)? {
-        words.extend(
-            search_key(&name)
-                .iter()
-                .flat_map(|name| name.split_whitespace().map(str::to_string)),
-        );
+        words.extend(search_words(&name));
     }
     Ok(words)
 }
@@ -900,7 +894,7 @@ fn place_as_written(plan: &QueryPlan) -> QueryPlan {
     let mut plan = plan.clone();
     if let Some(label) = plan
         .subject_part
-        .0
+        .label
         .filter(|label| *label == Label::Locality)
     {
         let words = std::mem::take(&mut plan.subject)
@@ -914,7 +908,7 @@ fn place_as_written(plan: &QueryPlan) -> QueryPlan {
                 words,
                 corrected: None,
                 respelt: false,
-                split: plan.subject_part.1.0,
+                split: plan.subject_part.split,
             },
         );
     }
@@ -927,7 +921,7 @@ fn asks_beyond(
     named: impl Fn(&String) -> bool,
 ) -> Vec<String> {
     let street_or_poi = matches!(
-        plan.subject_part.0,
+        plan.subject_part.label,
         Some(Label::Street | Label::Other) | None
     );
     let asked = plan

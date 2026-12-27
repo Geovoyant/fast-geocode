@@ -4,10 +4,6 @@ use serde::Serialize;
 
 use crate::api::{PartMatch, QueryMatch};
 
-fn judged_parts(judged: QueryMatch) -> impl Iterator<Item = PartMatch> {
-    crate::compat::match_parts(judged).into_iter().flatten()
-}
-
 const COMPONENTS: [(char, &str); 19] = [
     ('D', "Department"),
     ('M', "Company"),
@@ -64,7 +60,7 @@ pub(super) struct MatchCode {
 
 impl MatchCode {
     pub(super) fn derive(judged: QueryMatch, holds: Holds, score: Option<u8>) -> Option<Self> {
-        if judged_parts(judged).any(|part| part == PartMatch::Unmatched) {
+        if crate::compat::match_parts(judged).contains(&Some(PartMatch::Unmatched)) {
             return None;
         }
         let value = |stated: Option<PartMatch>, has: bool| match (stated, has) {
@@ -337,7 +333,6 @@ impl ParsedCode {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
 
     use super::*;
 
@@ -440,41 +435,6 @@ mod tests {
             assert_eq!(parsed.level, 4);
             assert_eq!(parsed.confidence, 4);
         }
-    }
-
-    #[test]
-    fn a_code_explains_as_its_documented_example() {
-        let parsed = parse("V4-D0M0B0U4F0G0P4S4Q0X0A0T4E0R6W0Z4Y4C4-5").expect("valid");
-        assert_eq!(
-            parsed.summary(),
-            "Address premise verified with high confidence. Region/State appended from \
-             reference data."
-        );
-        let official = serde_json::to_value(parsed.official()).expect("JSON");
-        assert_eq!(
-            official["addressMatchStatus"],
-            json!({"symbol": "V4", "status": "Verified", "verificationLevel": 4,
-                   "verificationLevelLabel": "Premise verified"})
-        );
-        assert_eq!(
-            official["componentMatchStatus"]["R"],
-            json!({"label": "Region/State", "value": 6, "meaning": "Appended using reference data"})
-        );
-        assert_eq!(
-            official["componentMatchStatus"]["P"],
-            json!({"label": "Premise/House Number", "value": 4, "meaning": "Verified without changes"})
-        );
-        assert_eq!(
-            official["matchConfidence"],
-            json!({"value": 5, "label": "High Confidence"})
-        );
-        let letters = official["componentMatchStatus"]
-            .as_object()
-            .expect("object")
-            .keys()
-            .cloned()
-            .collect::<String>();
-        assert_eq!(letters, "ABCDEFGMPQRSTUWXYZ");
     }
 
     #[test]

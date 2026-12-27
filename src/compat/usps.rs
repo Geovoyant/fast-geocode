@@ -1,13 +1,5 @@
 use crate::{search::road::direction_of, util::text::collapse_whitespace};
 
-pub(crate) fn zip_plus_four(postcode: &str) -> Option<(&str, &str)> {
-    let (zip, plus_four) = postcode.split_once('-')?;
-    let digits = |part: &str, length: usize| {
-        part.len() == length && part.bytes().all(|byte| byte.is_ascii_digit())
-    };
-    (digits(zip, 5) && digits(plus_four, 4)).then_some((zip, plus_four))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Style {
     Postal,
@@ -58,6 +50,12 @@ impl UsAddress {
             } else {
                 (parts.prefix, text(parts.name), parts.kind, parts.suffix)
             };
+        let (name, suffix_word) = match suffix_word {
+            Some(letter) if letter.len() == 1 && kind.is_none() && is_suffix(&name) => {
+                (format!("{name} {letter}"), None)
+            }
+            _ => (name, suffix_word),
+        };
         Self {
             number: text(parts.number),
             prefix: prefix.and_then(direction),
@@ -159,7 +157,13 @@ impl Style {
     fn name(self, text: &str) -> String {
         match self {
             Self::Postal => text.to_string(),
-            Self::Display => text.split(' ').map(word_case).collect::<Vec<_>>().join(" "),
+            Self::Display => {
+                let shouted = text.split(' ').any(is_shouted);
+                text.split(' ')
+                    .map(|word| word_case(word, shouted))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }
         }
     }
 
@@ -171,27 +175,45 @@ impl Style {
     }
 }
 
-fn word_case(word: &str) -> String {
+const SHORT_WORDS: [&str; 15] = [
+    "AL", "DA", "DE", "DI", "DR", "DU", "EL", "JR", "LA", "LE", "LO", "MT", "OF", "SR", "ST",
+];
+
+fn is_shouted(word: &str) -> bool {
+    word.chars().filter(|c| c.is_alphabetic()).count() > 2 && !word.chars().any(char::is_lowercase)
+}
+
+fn word_case(word: &str, among_shouted: bool) -> String {
     let digits = word.chars().take_while(char::is_ascii_digit).count();
     if digits > 0 && ["ST", "ND", "RD", "TH"].contains(&&word[digits..]) {
         return word.to_lowercase();
     }
-    let letters = word.chars().filter(|c| c.is_alphabetic()).count();
-    let shouting = letters > 2 && !word.chars().any(char::is_lowercase);
-    if !shouting {
-        return word.to_string();
+    let short = among_shouted && SHORT_WORDS.contains(&word.trim_end_matches('.'));
+    if short || is_shouted(word) {
+        capitalized(word)
+    } else {
+        word.to_string()
     }
-    capitalized(word)
 }
 
 fn capitalized(word: &str) -> String {
-    let mut chars = word.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first
-            .to_uppercase()
-            .chain(chars.flat_map(char::to_lowercase))
-            .collect()
-    })
+    let mut written = String::with_capacity(word.len());
+    let mut begins = true;
+    let mut letters = 0;
+    for letter in word.chars() {
+        if begins {
+            written.extend(letter.to_uppercase());
+        } else {
+            written.extend(letter.to_lowercase());
+        }
+        begins = letter == '-' || (letters == 1 && matches!(letter, '\'' | '’'));
+        letters = if letter.is_alphabetic() {
+            letters + 1
+        } else {
+            0
+        };
+    }
+    written
 }
 
 fn join(words: impl IntoIterator<Item = Option<String>>) -> String {
@@ -566,6 +588,18 @@ mod tests {
             "SW 58th Mnr"
         );
         assert_eq!(display_street("1ST", None, Some("ST"), None), "1st St");
+        for (shouted, written) in [
+            ("LA CIENEGA", "La Cienega"),
+            ("US HIGHWAY", "US Highway"),
+            ("O'FARRELL", "O'Farrell"),
+            ("ST MARY'S", "St Mary's"),
+            ("WINSTON-SALEM", "Winston-Salem"),
+        ] {
+            assert_eq!(
+                display_street(shouted, None, Some("ST"), None),
+                format!("{written} St")
+            );
+        }
         assert_eq!(
             display_street("Main", None, Some("Street"), None),
             "Main St"
@@ -620,6 +654,12 @@ mod tests {
         assert_eq!(street("North Park Row West"), "1 N PARK ROW W");
         assert_eq!(street("Broadway"), "1 BROADWAY");
         assert_eq!(street("Park"), "1 PARK");
+        let lettered = UsAddress::of(&Parts {
+            name: "Avenue",
+            suffix: Some("N"),
+            ..Parts::default()
+        });
+        assert_eq!(lettered.street(Style::Postal), "AVENUE N");
     }
 
     #[test]

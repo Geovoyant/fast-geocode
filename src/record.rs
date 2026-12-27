@@ -87,12 +87,6 @@ impl SortedWayIds {
     }
 }
 
-impl From<Vec<i64>> for SortedWayIds {
-    fn from(ways: Vec<i64>) -> Self {
-        Self::new(ways)
-    }
-}
-
 impl std::ops::Deref for SortedWayIds {
     type Target = [i64];
 
@@ -240,16 +234,14 @@ pub struct PoiRecord {
 }
 
 /// A chain's name and the number of its `brand:wikidata` item.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct Brand {
     #[schema(example = "Esso")]
     pub name: String,
     /// Its Wikidata item, such as `Q867662`, a stable id of the chain.
     #[serde(
         skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_item",
-        deserialize_with = "deserialize_item",
-        default
+        serialize_with = "serialize_item"
     )]
     #[schema(value_type = Option<String>, example = "Q867662")]
     pub wikidata: Option<u32>,
@@ -371,13 +363,6 @@ fn serialize_item<S: Serializer>(item: &Option<u32>, serializer: S) -> Result<S:
         Some(item) => serializer.serialize_str(&format!("Q{item}")),
         None => serializer.serialize_none(),
     }
-}
-
-fn deserialize_item<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<u32>, D::Error> {
-    let text = Option::<String>::deserialize(deserializer)?;
-    Ok(text.and_then(|text| text.strip_prefix('Q').and_then(|item| item.parse().ok())))
 }
 
 #[derive(
@@ -543,17 +528,9 @@ impl PlaceLayer {
         PlaceLayer::Place,
     ];
 
-    pub const ADMIN: [PlaceLayer; 9] = [
-        PlaceLayer::Country,
-        PlaceLayer::Region,
-        PlaceLayer::SubRegion,
-        PlaceLayer::District,
-        PlaceLayer::SubDistrict,
-        PlaceLayer::Locality,
-        PlaceLayer::SubLocality,
-        PlaceLayer::Neighbourhood,
-        PlaceLayer::SubNeighbourhood,
-    ];
+    pub const ADMIN: [PlaceLayer; 9] = *Self::ALL
+        .first_chunk()
+        .expect("nine tiers come before a place");
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -831,10 +808,6 @@ impl Serialize for Record {
 }
 
 impl AddressRecord {
-    pub const fn location_precision(&self) -> LocationPrecision {
-        self.location_precision
-    }
-
     pub fn id(&self) -> String {
         self.source.record_id()
     }
@@ -944,10 +917,6 @@ impl PostcodeRecord {
         labels::derived_postcode_id(self.country, &self.postcode)
     }
 
-    pub fn name(&self) -> String {
-        self.postcode.clone()
-    }
-
     pub fn label(&self) -> String {
         self.postcode.clone()
     }
@@ -958,7 +927,7 @@ impl Serialize for PostcodeRecord {
         let mut state = serializer.serialize_struct("PostcodeRecord", 7)?;
         state.serialize_field("id", &self.id())?;
         state.serialize_field("label", &self.label())?;
-        state.serialize_field("name", &self.name())?;
+        state.serialize_field("name", &self.postcode)?;
         state.serialize_field("postcode", &self.postcode)?;
         state.serialize_field("country", &self.country.as_ref().map(CountryCode::as_str))?;
         state.serialize_field("geometry", &self.geometry)?;

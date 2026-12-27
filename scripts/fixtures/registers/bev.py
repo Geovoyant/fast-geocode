@@ -1,7 +1,6 @@
 import re
-import zipfile
 
-from . import fetch
+from . import fetch, unzip
 
 SOURCE = {
     "register": "Adressregister, Adresse Relationale Tabellen - Stichtagsdaten",
@@ -17,12 +16,7 @@ TABLES = ("ADRESSE.csv", "STRASSE.csv", "Aktualitaetsstand.txt")
 
 def download(cache):
     archive, _ = fetch(SOURCE["url"], cache / SOURCE["url"].rsplit("/", 1)[1])
-    tables = cache / "tables"
-    if not tables.is_dir():
-        with zipfile.ZipFile(archive) as zipped:
-            tables.mkdir()
-            for name in TABLES:
-                (tables / name).write_bytes(zipped.read(name))
+    tables = unzip(archive, cache / "tables", keep=lambda name: name in TABLES)
     # The archive at this URL is replaced each half year; its own stamp names the Stichtag.
     day, month, year = re.search(r"(\d\d)\.(\d\d)\.(\d{4})", (tables / "Aktualitaetsstand.txt").read_text("latin-1")).groups()
     SOURCE["attribution"] = SOURCE["attribution"].format(stichtag=f"{day}.{month}.{year}")

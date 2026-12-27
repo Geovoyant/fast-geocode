@@ -1,7 +1,8 @@
 use std::{
+    cmp::Reverse,
     collections::BTreeMap,
     fs::{self, File},
-    io::{BufWriter, Write},
+    io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -327,17 +328,15 @@ pub fn name_keys(pack: &pack::Reader, row: RowIndex, layer: Layer) -> Result<Vec
         }
         add(key, &mut keys);
     }
-    let codes = [pack.subdivision_code(row), pack.plate_code(row)];
-    for code in codes.into_iter().flatten() {
-        add_code(code, &mut keys);
-        if let Some((_, local)) = code.split_once('-') {
-            add_code(local, &mut keys);
-        }
-    }
-    if layer == Layer::Country
-        && let Some(code) = pack.country_code(row)
-    {
-        add_code(code.as_str(), &mut keys);
+    let country = pack.country_code(row).filter(|_| layer == Layer::Country);
+    let codes = [pack.subdivision_code(row), pack.plate_code(row)]
+        .into_iter()
+        .flatten()
+        .flat_map(|code| [Some(code), code.split_once('-').map(|(_, local)| local)])
+        .flatten()
+        .chain(country.as_ref().map(CountryCode::as_str));
+    for key in codes.filter_map(dictionary_key) {
+        add(key, &mut keys);
     }
     Ok(keys)
 }
@@ -376,14 +375,6 @@ fn unqualified(name: &str) -> Vec<String> {
         }
     }
     forms
-}
-
-fn add_code(code: &str, keys: &mut Vec<String>) {
-    if let Some(key) = dictionary_key(code)
-        && !keys.contains(&key)
-    {
-        keys.push(key);
-    }
 }
 
 struct Made {
@@ -516,7 +507,7 @@ fn written_towns(pack: &pack::Reader) -> Result<Written> {
 
 fn named_entries(written: Written) -> Vec<(String, Entry, Vec<u32>)> {
     let Written { names, totals } = written;
-    let mut kept = BTreeMap::<String, (Vec<u32>, (u32, [i32; 2]))>::new();
+    let mut kept = BTreeMap::<String, (Vec<u32>, (u32, Reverse<u32>, [i32; 2]))>::new();
     for ((key, tuple), (count, point)) in names {
         let total = totals.get(&tuple).copied().unwrap_or(count);
         if f64::from(count) < f64::from(total) * NAMED_SHARE {
@@ -524,12 +515,10 @@ fn named_entries(written: Written) -> Vec<(String, Entry, Vec<u32>)> {
         }
         let (extent, best) = kept.entry(key).or_default();
         extent.push(tuple);
-        if count > best.0 {
-            *best = (count, point);
-        }
+        *best = (*best).max((count, Reverse(tuple), point));
     }
     kept.into_iter()
-        .map(|(key, (extent, (_, point)))| {
+        .map(|(key, (extent, (_, _, point)))| {
             let entry = Entry {
                 row: None,
                 point,
@@ -608,14 +597,13 @@ pub fn load(pack: &pack::Reader) -> Result<Reader> {
 }
 
 pub fn sidecar_path(pack: &Path) -> PathBuf {
-    let mut name = pack.as_os_str().to_owned();
-    name.push(".places");
-    PathBuf::from(name)
+    pack.with_added_extension("places")
 }
 
 #[derive(Clone)]
 pub struct Reader {
     bytes: Arc<Mmap>,
+    built_for: u64,
     entries: usize,
     arena: usize,
     lists: usize,
@@ -633,14 +621,36 @@ impl std::fmt::Debug for Reader {
 
 impl Reader {
     pub fn open(path: &Path, fingerprint: u64) -> Result<Self> {
+        let table = Self::read(path)?;
+        if table.built_for != fingerprint {
+            return Err(corrupt(&format!(
+                "was built for Pack {:016x}, not this Pack {fingerprint:016x}",
+                table.built_for
+            )));
+        }
+        Ok(table)
+    }
+
+    pub(crate) fn open_if_current(path: &Path, fingerprint: u64) -> Result<Option<Self>> {
+        match Self::read(path) {
+            Ok(table) => Ok((table.built_for == fingerprint).then_some(table)),
+            Err(Error::IoPath { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(Error::UnsupportedFormat { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read(path: &Path) -> Result<Self> {
         let file = File::open(path).at("failed to open the place table", path)?;
         // SAFETY: the place table is written whole to a temporary name and
         // renamed into place, and nothing writes it while it is mapped.
         let bytes = unsafe { Mmap::map(&file) }.at("failed to map the place table", path)?;
-        Self::of(Arc::new(bytes), fingerprint)
+        Self::of(Arc::new(bytes))
     }
 
-    fn of(bytes: Arc<Mmap>, fingerprint: u64) -> Result<Self> {
+    fn of(bytes: Arc<Mmap>) -> Result<Self> {
         let header = bytes
             .get(..HEADER_BYTES)
             .ok_or_else(|| corrupt("is shorter than its header"))?;
@@ -657,11 +667,6 @@ impl Reader {
             });
         }
         let built_for = u64_at(16);
-        if built_for != fingerprint {
-            return Err(corrupt(&format!(
-                "was built for Pack {built_for:016x}, not this Pack {fingerprint:016x}"
-            )));
-        }
         let sizes = [u64_at(24), u64_at(32), u64_at(40), u64_at(48)];
         let [entries, arena, lists, fst] =
             sizes.map(|size| usize::try_from(size).unwrap_or(usize::MAX));
@@ -678,6 +683,7 @@ impl Reader {
         let names = Map::new(bytes[bytes.len() - fst..].to_vec())?;
         let reader = Self {
             bytes,
+            built_for,
             entries,
             arena,
             lists,
@@ -788,22 +794,11 @@ impl Reader {
         dictionary_key(name).map_or_else(Vec::new, |key| self.named(&key))
     }
 
-    pub fn within(&self, name: &str, container: u32) -> Result<Vec<u32>> {
-        let container = self.extent(container)?;
-        let mut found = Vec::new();
-        for entry in self.exact(name) {
-            if self.extent(entry)?.intersects(&container) {
-                found.push(entry);
-            }
-        }
-        Ok(found)
-    }
-
     pub fn holds(&self, entry: u32, tuple: u32) -> Result<bool> {
         Ok(self.extent(entry)?.contains(tuple))
     }
 
-    pub fn prefix(&self, prefix: &str, near: Option<[i32; 2]>, limit: usize) -> Result<Vec<u32>> {
+    pub fn prefix(&self, prefix: &str, limit: usize) -> Result<Vec<u32>> {
         let Some(key) = dictionary_key(prefix) else {
             return Ok(Vec::new());
         };
@@ -818,16 +813,7 @@ impl Reader {
                 if !seen.insert(id) {
                     continue;
                 }
-                let entry = self.entry(id)?;
-                let away = near.map_or(0, |[lon, lat]| {
-                    crate::util::geo::haversine_m(
-                        f64::from(lon) / 1e7,
-                        f64::from(lat) / 1e7,
-                        f64::from(entry.point[0]) / 1e7,
-                        f64::from(entry.point[1]) / 1e7,
-                    ) as u64
-                });
-                heap.push((std::cmp::Reverse(entry.importance), away, id));
+                heap.push((Reverse(self.entry(id)?.importance), id));
                 if heap.len() > limit {
                     heap.pop();
                 }
@@ -836,7 +822,7 @@ impl Reader {
         Ok(heap
             .into_sorted_vec()
             .into_iter()
-            .map(|(_, _, id)| id)
+            .map(|(_, id)| id)
             .collect())
     }
 
@@ -1068,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn lookups_answer_by_name_container_prefix_and_tuple() {
+    fn lookups_answer_by_name_prefix_and_tuple() {
         let dir = TempDir::new("places-lookups");
         let mut builder = Builder::default();
         let indiana = builder.add(town(10, PlaceLayer::Region, None), vec![1, 3, 5, 9]);
@@ -1081,18 +1067,12 @@ mod tests {
             },
             vec![21],
         );
-        let near = builder.add(
-            Entry {
-                point: [-850_000_000, 400_000_000],
-                ..town(44, PlaceLayer::Locality, Some(ohio))
-            },
-            vec![20],
-        );
+        let columbia = builder.add(town(44, PlaceLayer::Locality, Some(ohio)), vec![20]);
         for (key, entry) in [
             ("indiana", indiana),
             ("columbus", in_indiana),
             ("columbus", in_ohio),
-            ("columbia", near),
+            ("columbia", columbia),
         ] {
             builder.name(key.into(), entry);
         }
@@ -1101,19 +1081,11 @@ mod tests {
         let table = Reader::open(&path, 5).expect("open");
 
         assert_eq!(table.exact("Columbus"), [in_indiana, in_ohio]);
-        assert_eq!(table.within("COLUMBUS", indiana).unwrap(), [in_indiana]);
-        assert_eq!(table.within("columbus", ohio).unwrap(), [in_ohio]);
-        assert!(table.within("ohio", indiana).unwrap().is_empty());
         assert_eq!(
-            table.prefix("colum", None, 3).unwrap(),
-            [in_ohio, in_indiana, near]
+            table.prefix("colum", 3).unwrap(),
+            [in_ohio, in_indiana, columbia]
         );
-        assert_eq!(
-            table
-                .prefix("colum", Some([-850_000_000, 400_000_000]), 2)
-                .unwrap(),
-            [in_ohio, near],
-        );
+        assert_eq!(table.prefix("colum", 2).unwrap(), [in_ohio, in_indiana]);
         assert!(table.holds(in_indiana, 9).unwrap() && !table.holds(in_indiana, 5).unwrap());
     }
 
@@ -1310,11 +1282,24 @@ mod tests {
             assert_eq!(nesting(), PlaceNesting::Unchecked);
             assert!(!path.exists(), "no table is written beside the Pack");
 
-            build(&pack)
-                .expect("build")
-                .write(&path, pack.container().fingerprint())
-                .expect("write");
+            let fingerprint = pack.container().fingerprint();
+            let write = |fingerprint| {
+                build(&pack)
+                    .expect("build")
+                    .write(&path, fingerprint)
+                    .expect("write");
+            };
+            write(fingerprint ^ 1);
+            assert_eq!(nesting(), PlaceNesting::Unchecked, "another Pack's table");
+            write(fingerprint);
             assert_eq!(nesting(), PlaceNesting::Nested);
+
+            fs::write(&path, [0; HEADER_BYTES]).expect("damage");
+            let error = LatticeTagger::open(&dir).expect_err("refused");
+            assert_eq!(
+                error.to_string(),
+                corrupt("does not start with its magic bytes").to_string()
+            );
         }
 
         #[test]

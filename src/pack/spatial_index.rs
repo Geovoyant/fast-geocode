@@ -22,7 +22,7 @@ use crate::{
     util::{
         bits::{self, BitWriter},
         codec::{get_u8, get_u64, put_u64, read_u32_le, read_u64_le},
-        geo::{EARTH_RADIUS_M, haversine_m, line_parts},
+        geo::{EARTH_RADIUS_M, haversine_m, line_parts, longitude_delta},
     },
 };
 
@@ -35,6 +35,7 @@ const NODE_SIZE: usize = 16;
 const BOX_BYTES: usize = 16;
 const HEADER_BYTES: usize = 10;
 const LOWER_BOUND_SLACK: f64 = 0.99;
+const TOUCH_M: f64 = 0.001;
 
 type BoundingBox = [i32; 4];
 const LABEL: &str = "pack-spatial";
@@ -877,7 +878,6 @@ impl Closest {
 
     fn settled(&self, bound: f64) -> bool {
         self.distances.len() >= self.limit
-            && self.limit > 0
             && self
                 .distances
                 .peek()
@@ -904,10 +904,6 @@ impl std::fmt::Debug for Reader {
     }
 }
 
-struct LineCache {
-    segments: Vec<LineSegment>,
-}
-
 struct LineSegment {
     start: [f64; 2],
     end: [f64; 2],
@@ -915,12 +911,8 @@ struct LineSegment {
     end_length: f64,
 }
 
-impl LineCache {
-    fn total(&self) -> f64 {
-        self.segments
-            .last()
-            .map_or(0.0, |segment| segment.end_length)
-    }
+fn length_of(line: &[LineSegment]) -> f64 {
+    line.last().map_or(0.0, |segment| segment.end_length)
 }
 
 impl Reader {
@@ -989,34 +981,15 @@ impl Reader {
             quantize(east)?,
             quantize(north)?,
         ];
-        let Some(root) = self.blocks.levels.len().checked_sub(1) else {
-            return Ok(());
-        };
-        let mut pending = vec![(root, 0)];
-        while let Some((level, node)) = pending.pop() {
-            let (start, _) = self.blocks.levels[level];
-            if !overlaps(self.blocks.bbox(start + node)?, bbox) {
-                continue;
-            }
-            if level == 1 {
-                for (_, (block_box, block)) in self.blocks.leaves(node)?.iter() {
-                    if !overlaps(*block_box, bbox) {
-                        continue;
-                    }
-                    self.records
-                        .block_points(*block, |id, layer, lon, lat, _| {
-                            if layer == Layer::Address && overlaps([lon, lat, lon, lat], bbox) {
-                                visit(id, [dequantize(lon), dequantize(lat)])?;
-                            }
-                            Ok(())
-                        })?;
+        self.blocks.intersects_where(bbox, |block| {
+            self.records.block_points(block, |id, layer, lon, lat, _| {
+                if layer == Layer::Address && overlaps([lon, lat, lon, lat], bbox) {
+                    visit(id, [dequantize(lon), dequantize(lat)])?;
                 }
-            } else {
-                let (_, count) = self.blocks.levels[level - 1];
-                let children = node * NODE_SIZE..((node + 1) * NODE_SIZE).min(count);
-                pending.extend(children.rev().map(|child| (level - 1, child)));
-            }
-        }
+                Ok(())
+            })?;
+            Ok(false)
+        })?;
         Ok(())
     }
 
@@ -1034,16 +1007,6 @@ impl Reader {
         Ok(closest_candidates(candidates, limit))
     }
 
-    pub fn address_candidates(
-        &self,
-        lon: f64,
-        lat: f64,
-        radius_m: f64,
-        limit: usize,
-    ) -> Result<Vec<PointCandidate>> {
-        self.address_candidates_where(lon, lat, radius_m, limit, |_| Ok(true))
-    }
-
     pub(crate) fn address_candidates_where(
         &self,
         lon: f64,
@@ -1059,24 +1022,6 @@ impl Reader {
                 Ok(false)
             }
         })?;
-        Ok(closest_candidates(candidates, limit))
-    }
-
-    pub fn poi_candidates(
-        &self,
-        lon: f64,
-        lat: f64,
-        radius_m: f64,
-        limit: usize,
-    ) -> Result<Vec<PointCandidate>> {
-        let candidates =
-            self.block_points(
-                lon,
-                lat,
-                radius_m,
-                limit,
-                |_, layer| Ok(layer == Layer::Poi),
-            )?;
         Ok(closest_candidates(candidates, limit))
     }
 
@@ -1173,29 +1118,6 @@ impl Reader {
         Ok(closest_candidates(candidates, limit))
     }
 
-    pub fn any_context_point(
-        &self,
-        lon: f64,
-        lat: f64,
-        layer: Layer,
-        radius_m: f64,
-        mut matches: impl FnMut(RowIndex) -> Result<bool>,
-    ) -> Result<Option<bool>> {
-        let mut seen = false;
-        for found in self.context.nearest(lon, lat, radius_m)? {
-            let (record_id, _) = found?;
-            let (point_layer, point_lon, point_lat) = self.records.point(record_id)?;
-            if point_layer != layer || haversine_m(lon, lat, point_lon, point_lat) > radius_m {
-                continue;
-            }
-            seen = true;
-            if matches(record_id)? {
-                return Ok(Some(true));
-            }
-        }
-        Ok(seen.then_some(false))
-    }
-
     pub fn segment_candidates(
         &self,
         lon: f64,
@@ -1214,12 +1136,12 @@ impl Reader {
             if self.records.header(record_id)?.layer != layer {
                 continue;
             }
-            let Some(line) = self.records.line(record_id)?.map(line_cache) else {
+            let Some(line) = self.records.line(record_id)?.map(line_segments) else {
                 continue;
             };
-            let total = line.total();
+            let total = length_of(&line);
             let mut nearest: Option<SegmentCandidate> = None;
-            for segment in &line.segments {
+            for segment in &line {
                 if segment.end_length - segment.start_length <= f64::EPSILON {
                     continue;
                 }
@@ -1244,17 +1166,8 @@ impl Reader {
             let Some(nearest) = nearest else {
                 continue;
             };
-            match candidates
-                .iter_mut()
-                .find(|held| held.record_id == record_id)
-            {
-                Some(held) if nearest.distance_m < held.distance_m => *held = nearest,
-                Some(_) => {}
-                None => {
-                    closest.add(nearest.distance_m);
-                    candidates.push(nearest);
-                }
-            }
+            closest.add(nearest.distance_m);
+            candidates.push(nearest);
         }
         Ok(closest_candidates(candidates, limit))
     }
@@ -1264,10 +1177,10 @@ impl Reader {
         record_id: RowIndex,
         points: &[[f64; 2]],
     ) -> Result<Option<Vec<(f64, f64)>>> {
-        let Some(line) = self.records.line(record_id)?.map(line_cache) else {
+        let Some(line) = self.records.line(record_id)?.map(line_segments) else {
             return Ok(None);
         };
-        let total = line.total();
+        let total = length_of(&line);
         if total <= f64::EPSILON {
             return Ok(None);
         }
@@ -1275,8 +1188,7 @@ impl Reader {
             points
                 .iter()
                 .map(|&[lon, lat]| {
-                    line.segments
-                        .iter()
+                    line.iter()
                         .map(|segment| {
                             let projected =
                                 project_to_segment_m(lon, lat, segment.start, segment.end);
@@ -1297,63 +1209,48 @@ impl Reader {
         lon: f64,
         lat: f64,
     ) -> Result<Option<bool>> {
-        let Some(line) = self.records.line(candidate.record_id)?.map(line_cache) else {
+        let Some(line) = self.records.line(candidate.record_id)?.map(line_segments) else {
             return Ok(None);
         };
-        let at = candidate.fraction * line.total();
-        let Some(segment) = line.segments.iter().find(|segment| {
-            segment.start_length <= at
-                && at <= segment.end_length
-                && segment.end_length > segment.start_length
-        }) else {
-            return Ok(None);
-        };
-        let [sx, sy] = segment.start;
-        let [ex, ey] = segment.end;
-        let cross = (ex - sx) * (lat - sy) - (ey - sy) * (lon - sx);
-        Ok((candidate.distance_m >= 0.5 && cross != 0.0).then_some(cross > 0.0))
+        let at = candidate.fraction * length_of(&line);
+        let metres_left = line
+            .iter()
+            .filter(|segment| {
+                segment.end_length > segment.start_length
+                    && segment.start_length <= at + TOUCH_M
+                    && at <= segment.end_length + TOUCH_M
+                    && project_to_segment_m(lon, lat, segment.start, segment.end).distance_m
+                        <= candidate.distance_m + TOUCH_M
+            })
+            .map(|segment| {
+                let (sx, sy) = local_xy_m(segment.start[0], segment.start[1], lon, lat);
+                let (ex, ey) = local_xy_m(segment.end[0], segment.end[1], lon, lat);
+                let (vx, vy) = (ex - sx, ey - sy);
+                (vy * sx - vx * sy) / vx.hypot(vy)
+            })
+            .sum::<f64>();
+        Ok((candidate.distance_m >= 0.5 && metres_left != 0.0).then_some(metres_left > 0.0))
     }
 
     pub fn point_along_line(&self, record_id: RowIndex, fraction: f64) -> Result<Option<[f64; 2]>> {
-        let Some(parts) = self.records.line(record_id)? else {
+        let Some(line) = self.records.line(record_id)?.map(line_segments) else {
             return Ok(None);
         };
-        let segments = || {
-            parts.iter().flat_map(|part| {
-                part.windows(2).map(|pair| {
-                    let point = |[lon, lat]: [i32; 2]| [dequantize(lon), dequantize(lat)];
-                    (point(pair[0]), point(pair[1]))
-                })
-            })
-        };
-        let mut total = 0.0;
-        for (start, end) in segments() {
-            total += haversine_m(start[0], start[1], end[0], end[1]);
-        }
-        let target = fraction.clamp(0.0, 1.0) * total;
-        let mut found = None;
-        let mut start_length = 0.0;
-        for (start, end) in segments() {
-            let end_length = start_length + haversine_m(start[0], start[1], end[0], end[1]);
-            found = Some((start, end, start_length, end_length));
-            if target <= end_length {
-                break;
-            }
-            start_length = end_length;
-        }
-        let Some((start, end, start_length, end_length)) = found else {
+        let target = fraction.clamp(0.0, 1.0) * length_of(&line);
+        let Some(segment) = line
+            .iter()
+            .find(|segment| target <= segment.end_length)
+            .or_else(|| line.last())
+        else {
             return Ok(None);
         };
-        let length = end_length - start_length;
+        let length = segment.end_length - segment.start_length;
         let t = if length <= f64::EPSILON {
             0.0
         } else {
-            (target - start_length) / length
+            (target - segment.start_length) / length
         };
-        Ok(Some([
-            start[0] + t * (end[0] - start[0]),
-            start[1] + t * (end[1] - start[1]),
-        ]))
+        Ok(Some(point_between(segment.start, segment.end, t)))
     }
 
     fn block_points(
@@ -1424,7 +1321,7 @@ impl DegreeWindow {
     }
 }
 
-fn line_cache(parts: Vec<Vec<[i32; 2]>>) -> LineCache {
+fn line_segments(parts: Vec<Vec<[i32; 2]>>) -> Vec<LineSegment> {
     let mut segments = Vec::new();
     let mut total = 0.0;
     for part in parts {
@@ -1443,7 +1340,7 @@ fn line_cache(parts: Vec<Vec<[i32; 2]>>) -> LineCache {
             });
         }
     }
-    LineCache { segments }
+    segments
 }
 
 pub(crate) struct SegmentProjection {
@@ -1471,16 +1368,27 @@ pub(crate) fn project_to_segment_m(
     };
     let x = sx + t * vx;
     let y = sy + t * vy;
+    let [closest_lon, closest_lat] = point_between(start, end, t);
     SegmentProjection {
-        lon: start[0] + t * (end[0] - start[0]),
-        lat: start[1] + t * (end[1] - start[1]),
+        lon: closest_lon,
+        lat: closest_lat,
         distance_m: (x * x + y * y).sqrt(),
         t,
     }
 }
 
+fn point_between(start: [f64; 2], end: [f64; 2], t: f64) -> [f64; 2] {
+    let lon = start[0] + t * longitude_delta(start[0], end[0]);
+    [
+        longitude_delta(0.0, lon),
+        start[1] + t * (end[1] - start[1]),
+    ]
+}
+
 fn local_xy_m(lon: f64, lat: f64, origin_lon: f64, origin_lat: f64) -> (f64, f64) {
-    let x = (lon - origin_lon).to_radians() * EARTH_RADIUS_M * origin_lat.to_radians().cos();
+    let x = longitude_delta(origin_lon, lon).to_radians()
+        * EARTH_RADIUS_M
+        * origin_lat.to_radians().cos();
     let y = (lat - origin_lat).to_radians() * EARTH_RADIUS_M;
     (x, y)
 }
@@ -1537,12 +1445,13 @@ mod tests {
     use super::*;
     use crate::geo::point_geometry;
     use crate::{
+        http::test_records,
         record::{
-            AddressComponents, AddressRecord, DerivedSourceProvenance, LocationPrecision,
-            ObjectType, PostcodeRecord, SourceProvenance, StreetRecord,
+            DerivedSourceProvenance, ObjectType, PostcodeRecord, SourceProvenance, StreetRecord,
         },
         records,
         test_support::TempDir,
+        util::random::SplitMix64,
     };
     use geojson::GeometryValue;
 
@@ -1575,45 +1484,20 @@ mod tests {
     }
 
     fn address(lon: f64, lat: f64, object_id: i64) -> Record {
-        Record::Address(AddressRecord {
-            building: None,
-            access: Vec::new(),
-            disputed: false,
-            street_postcodes: Vec::new(),
-            address: AddressComponents {
-                block_number_len: None,
-                areas: Vec::new(),
-                number: "10".to_string(),
-                street: Some("King Street".to_string()),
-                place: None,
-                unit: None,
-                locality: None,
-                region: None,
-                postcode: None,
-                country: None,
-            },
-            geometry: point_geometry(lon, lat),
-            location_precision: LocationPrecision::Point,
-            source: SourceProvenance::osm(ObjectType::Node, object_id),
-        })
+        Record::Address(test_records::house(
+            object_id,
+            [lon, lat],
+            test_records::address("10", "King Street"),
+        ))
     }
 
     fn poi(lon: f64, lat: f64, object_id: i64, category: &str) -> Record {
-        Record::from(crate::record::PoiRecord {
-            alt_names: Vec::new(),
-            name: "Somewhere".to_string(),
-            category: category.to_string(),
-            address: None,
-            geometry: point_geometry(lon, lat),
-            location_precision: LocationPrecision::Point,
-            source: SourceProvenance::osm(ObjectType::Node, object_id),
-            prominence: Default::default(),
-            wikidata: None,
-            brand: None,
-            details: None,
-            gers_aliases: Vec::new(),
-            aliases: Vec::new(),
-        })
+        Record::Poi(test_records::poi(
+            object_id,
+            "Somewhere",
+            category,
+            [lon, lat],
+        ))
     }
 
     #[test]
@@ -1726,13 +1610,8 @@ mod tests {
     }
 
     fn scattered(count: usize) -> Vec<[f64; 2]> {
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state % 1_000_000) as f64 / 1_000_000.0 - 0.5
-        };
+        let mut random = SplitMix64(1);
+        let mut next = || random.below(1_000_000) as f64 / 1_000_000.0 - 0.5;
         (0..count)
             .map(|index| {
                 let spread = if index % 3 == 0 { 0.6 } else { 0.05 };
@@ -1804,6 +1683,87 @@ mod tests {
             hits.iter().map(|hit| hit.record_id).collect::<Vec<_>>(),
             vec![1, 0]
         );
+    }
+
+    fn street(object_id: i64, parts: &[&[[f64; 2]]]) -> Record {
+        Record::Street(StreetRecord {
+            other_ways: Default::default(),
+            road_class: crate::record::RoadClass::Residential,
+            alt_names: Vec::new(),
+            locality: None,
+            name: "King Street".to_string(),
+            geometry: crate::util::geo::line_geometry(
+                parts
+                    .iter()
+                    .map(|part| part.iter().map(|point| point.to_vec().into()).collect())
+                    .collect(),
+            ),
+            representative_point: parts[0][0],
+            source: SourceProvenance::osm(ObjectType::Way, object_id),
+        })
+    }
+
+    #[test]
+    fn finds_streets_across_the_antimeridian() {
+        let (_root, reader, _) = build(&[
+            street(1, &[&[[179.99995, -44.0], [179.99995, -43.999]]]),
+            street(2, &[&[[179.9999, -17.0], [-179.9999, -17.0]]]),
+        ]);
+        let nearest = |lon, lat| {
+            let hits = reader
+                .segment_candidates(lon, lat, Layer::Street, 50.0, 0)
+                .expect("hits");
+            let [hit] = &hits[..] else {
+                panic!("one street, not {hits:?}");
+            };
+            hit.clone()
+        };
+
+        let beside = nearest(-179.99999, -43.9995);
+        assert_eq!(beside.record_id, 0);
+        assert!((beside.closest_lon - 179.99995).abs() < 1e-9, "{beside:?}");
+        assert!((beside.distance_m - 4.8).abs() < 0.1, "{beside:?}");
+        assert_eq!(
+            reader
+                .left_of_line(&beside, -179.99999, -43.9995)
+                .expect("side"),
+            Some(false),
+            "east of a street running north"
+        );
+
+        let crossing = nearest(-179.99995, -17.00001);
+        assert_eq!(crossing.record_id, 1);
+        assert!(
+            (crossing.closest_lon + 179.99995).abs() < 1e-9,
+            "{crossing:?}"
+        );
+        let [lon, _] = reader
+            .point_along_line(1, 0.75)
+            .expect("read")
+            .expect("a line");
+        assert!((lon + 179.99995).abs() < 1e-9, "{lon}");
+    }
+
+    #[test]
+    fn the_side_of_a_street_holds_beyond_a_sharp_bend_and_at_the_start_of_a_later_way() {
+        let (_root, reader, _) = build(&[
+            street(1, &[&[[-79.0, 43.0], [-78.999, 43.0], [-79.0, 43.0001]]]),
+            street(
+                2,
+                &[
+                    &[[-80.0, 43.0], [-80.0, 43.001]],
+                    &[[-79.99, 43.001], [-79.99, 43.0]],
+                ],
+            ),
+        ]);
+        let left = |lon, lat| {
+            let hits = reader
+                .segment_candidates(lon, lat, Layer::Street, 40.0, 1)
+                .expect("hits");
+            reader.left_of_line(&hits[0], lon, lat).expect("side")
+        };
+        assert_eq!(left(-78.9989, 43.00002), Some(false), "outside a left turn");
+        assert_eq!(left(-79.9899, 43.0011), Some(true), "east of a way south");
     }
 
     #[test]

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     record::Prominence,
+    response::is_language_code,
     util::{text::collapse_whitespace, transliterate::to_latin},
 };
 
@@ -74,15 +75,11 @@ const ALT_NAME_KEYS: [&str; 10] = [
 ];
 
 pub(crate) fn is_name_key(key: &str) -> bool {
-    if key == "name" {
-        return true;
-    }
     let (base, language) = match key.split_once(':') {
         Some((base, language)) => (base, Some(language)),
         None => (key, None),
     };
-    let base_ok = (base == "name" && language.is_some()) || ALT_NAME_KEYS.contains(&base);
-    base_ok && language.is_none_or(is_language_tag)
+    (base == "name" || ALT_NAME_KEYS.contains(&base)) && language.is_none_or(is_language_tag)
 }
 
 pub(crate) fn item(tags: &BTreeMap<String, String>, key: &str) -> Option<u32> {
@@ -96,7 +93,7 @@ pub(crate) fn item(tags: &BTreeMap<String, String>, key: &str) -> Option<u32> {
 pub(crate) fn prominence(tags: &BTreeMap<String, String>) -> Prominence {
     let mut languages = tags
         .iter()
-        .filter(|(_, value)| collapse_whitespace(value).is_some())
+        .filter(|(key, _)| tags.has(key))
         .filter_map(|(key, _)| key.strip_prefix("name:"))
         .filter(|language| is_language_tag(language))
         .map(|language| language.split(['-', '_']).next().unwrap_or_default())
@@ -111,15 +108,14 @@ pub(crate) fn prominence(tags: &BTreeMap<String, String>) -> Prominence {
 }
 
 fn is_language_tag(value: &str) -> bool {
-    let mut parts = value.split(['-', '_']);
-    let language = parts.next().unwrap_or_default();
-    (2..=3).contains(&language.len())
-        && language.bytes().all(|byte| byte.is_ascii_lowercase())
-        && parts.all(|part| {
-            !part.is_empty()
-                && part.len() <= 8
-                && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
+    let language = value.split(['-', '_']).next().unwrap_or_default();
+    is_language_code(value) && language.bytes().all(|byte| byte.is_ascii_lowercase())
+}
+
+fn listed_names(value: &str) -> impl Iterator<Item = String> {
+    without_pasted_tags(value)
+        .split(';')
+        .filter_map(collapse_whitespace)
 }
 
 pub(crate) fn alternate_names(tags: &BTreeMap<String, String>, primary: &str) -> Vec<String> {
@@ -136,7 +132,7 @@ pub(crate) fn alternate_names(tags: &BTreeMap<String, String>, primary: &str) ->
         if key == "name" || !is_name_key(key) {
             continue;
         }
-        for name in value.split(';').filter_map(collapse_whitespace) {
+        for name in listed_names(value) {
             add(name, &mut names);
         }
     }
@@ -158,7 +154,7 @@ pub(crate) fn language_names(tags: &BTreeMap<String, String>) -> Vec<(String, St
             if !is_language_tag(language) {
                 return None;
             }
-            let name = value.split(';').find_map(collapse_whitespace)?;
+            let name = listed_names(value).next()?;
             Some((language.to_string(), name))
         })
         .collect()
@@ -202,17 +198,22 @@ mod tests {
         assert_eq!(without_pasted_tags("Evansville"), "Evansville");
         assert_eq!(without_pasted_tags("E=mc2 Cafe"), "E=mc2 Cafe");
         assert_eq!(without_pasted_tags("Route A=B"), "Route A=B");
-        let tags = [(
-            "addr:city".to_string(),
-            "Evansvilleaddr:state=IN".to_string(),
-        )]
-        .into_iter()
-        .collect::<BTreeMap<_, _>>();
+        let tags = tag_map(&[("addr:city", "Evansvilleaddr:state=IN")]);
         assert_eq!(tags.cleaned("addr:city").as_deref(), Some("Evansville"));
-        let pasted = [("name".to_string(), "addr:city=Evansville".to_string())]
-            .into_iter()
-            .collect::<BTreeMap<_, _>>();
+        let pasted = tag_map(&[("name", "addr:city=Evansville")]);
         assert_eq!(pasted.cleaned("name"), None);
+        let named = tag_map(&[
+            ("name:en", "Evansvilleaddr:state=IN"),
+            ("old_name", "Main Street; addr:postcode=47708"),
+        ]);
+        assert_eq!(
+            alternate_names(&named, "Lamasco"),
+            ["Evansville", "Main Street"]
+        );
+        assert_eq!(
+            language_names(&named),
+            [("en".to_string(), "Evansville".to_string())]
+        );
     }
 
     #[test]
@@ -241,20 +242,6 @@ mod tests {
             "ja and its scripts are one language; an etymology, a blank and an alt name none"
         );
         assert!(prominence(&tag_map(&[("wikipedia", "en:Tokyo Tower")])).linked);
-        let byte = Prominence {
-            linked: true,
-            languages: 5,
-            importance: 0,
-        }
-        .to_byte();
-        assert_eq!(
-            Prominence::from_byte(byte, 9),
-            Prominence {
-                linked: true,
-                languages: 5,
-                importance: 9,
-            }
-        );
     }
 
     #[test]

@@ -25,12 +25,6 @@ impl Budget {
     };
 }
 
-impl Default for Budget {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
 pub(super) struct Request {
     #[cfg(test)]
     pub(super) judge_delay: Cell<Option<std::time::Duration>>,
@@ -114,7 +108,8 @@ mod tests {
     use crate::search::bounded::Scope;
     use crate::search::placement::{Area, Tier};
     use crate::search::test_corpus::{
-        address_options, address_record, chain, corpus, located, place, street_at, write_located,
+        address_options, address_record, chain, corpus, hit_ids, located, place, street_at,
+        write_located,
     };
     use crate::test_support::TempDir;
 
@@ -155,10 +150,6 @@ mod tests {
         TextSearcher::open(&*WORK)
             .expect("searcher")
             .without_structured()
-    }
-
-    fn ids(hits: &[TextSearchHit]) -> Vec<&str> {
-        hits.iter().map(|hit| hit.record.id.as_str()).collect()
     }
 
     #[test]
@@ -334,7 +325,12 @@ mod tests {
         };
         let idle = run(None);
         let loaded = run(Some(Duration::from_millis(400)));
-        assert_eq!(ids(&idle).first(), Some(&"osm:node:12"), "{:?}", ids(&idle));
-        assert_eq!(ids(&loaded), ids(&idle));
+        assert_eq!(
+            hit_ids(&idle).first(),
+            Some(&"osm:node:12"),
+            "{:?}",
+            hit_ids(&idle)
+        );
+        assert_eq!(hit_ids(&loaded), hit_ids(&idle));
     }
 }

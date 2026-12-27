@@ -42,11 +42,6 @@ impl Listing<'_> {
                 self.queries.fields.address_number,
             )
         };
-        let streets = reading
-            .streets
-            .iter()
-            .map(|street| (Occur::Should, exact_term(street_field, street)))
-            .collect::<Vec<_>>();
         let searcher = self.queries.reader.searcher();
         let japan_only = !filters.countries.is_empty();
         let in_bounds = |record_id| -> Result<bool> {
@@ -61,9 +56,10 @@ impl Listing<'_> {
                 (
                     Occur::Must,
                     Box::new(BooleanQuery::new(
-                        streets
+                        reading
+                            .streets
                             .iter()
-                            .map(|(occur, query)| (*occur, query.box_clone()))
+                            .map(|street| (Occur::Should, exact_term(street_field, street)))
                             .collect(),
                     )) as Box<dyn Query>,
                 ),
@@ -127,7 +123,6 @@ impl Listing<'_> {
         let mut nearest = None::<((u64, u64), RowIndex, Option<CountryCode>)>;
         let mut points = Vec::new();
         let mut range = None::<(u64, u64)>;
-        let mut found = !exact.is_empty();
         for (_, doc) in list(BooleanQuery::new(on_street()))? {
             let (first, count) = document_records(self.columns, &searcher, doc)?;
             let country = document_country(self.columns, &searcher, doc)?;
@@ -142,7 +137,6 @@ impl Listing<'_> {
                     if !in_bounds(record_id)? {
                         return Ok(());
                     }
-                    found = true;
                     let far = reading.number_distance(stated);
                     if let Some(lead) = number_reading::lead(stated) {
                         range =
@@ -188,7 +182,7 @@ impl Listing<'_> {
                 })
                 .map(|at| (at.2, at.3))
         };
-        if !found {
+        if exact.is_empty() && chosen.is_none() {
             return Ok(None);
         }
         let exact = exact

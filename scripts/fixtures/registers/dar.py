@@ -1,6 +1,7 @@
 import io
 import json
 import re
+import shutil
 import urllib.request
 import zipfile
 
@@ -38,6 +39,7 @@ def extract(archive, out):
     """Split the 10 GB single-object JSON into one NDJSON per needed list. The
     extract prints one field per line and objects open on a line of their own,
     so lines are enough to stream it."""
+    shutil.rmtree(out, ignore_errors=True)
     out.mkdir()
     handles = {name: open(out / f"{name}.ndjson", "w", encoding="utf-8") for name in KEEP}
     with zipfile.ZipFile(archive) as zipped:

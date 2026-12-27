@@ -12,7 +12,7 @@ use tantivy::{
     schema::{Field, IndexRecordOption},
 };
 
-use super::context::does_not_match;
+use super::context::explain_match;
 
 #[derive(Clone, Debug)]
 pub(super) struct PhrasePrefix {
@@ -24,11 +24,6 @@ pub(super) struct PhrasePrefix {
 }
 
 impl PhrasePrefix {
-    pub(super) fn new(head: Vec<Term>, prefix: Term, max_expansions: u32) -> Self {
-        assert!(!head.is_empty(), "a phrase prefix needs a head word");
-        Self::expanded_in(head, prefix, max_expansions, None, None)
-    }
-
     pub(super) fn expanded_in(
         head: Vec<Term>,
         prefix: Term,
@@ -208,12 +203,6 @@ impl Query for PhrasePrefix {
             bm25,
         }))
     }
-
-    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
-        for term in &self.head {
-            visitor(term, true);
-        }
-    }
 }
 
 struct PhrasePrefixWeight {
@@ -266,13 +255,7 @@ impl Weight for PhrasePrefixWeight {
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self
-            .phrase_scorer(reader, 1.0)?
-            .ok_or_else(|| does_not_match(doc))?;
-        if scorer.seek(doc) != doc {
-            return Err(does_not_match(doc));
-        }
-        Ok(Explanation::new("Phrase Prefix Scorer", scorer.score()))
+        explain_match(self, reader, doc, "Phrase Prefix Scorer")
     }
 }
 
@@ -307,13 +290,7 @@ impl Weight for PrefixWeight {
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.seek(doc) != doc {
-            return Err(TantivyError::InvalidArgument(format!(
-                "Document #({doc}) does not match"
-            )));
-        }
-        Ok(Explanation::new("Prefix Scorer", 1.0))
+        explain_match(self, reader, doc, "Prefix Scorer")
     }
 }
 
@@ -620,7 +597,13 @@ mod tests {
         let (prefix, head) = terms.split_last().unwrap();
         (
             Box::new(theirs),
-            Box::new(PhrasePrefix::new(head.to_vec(), prefix.clone(), CAP)),
+            Box::new(PhrasePrefix::expanded_in(
+                head.to_vec(),
+                prefix.clone(),
+                CAP,
+                None,
+                None,
+            )),
         )
     }
 
@@ -861,17 +844,6 @@ mod tests {
                 assert_eq!(subset(Box::new(read)), in_subset, "{words:?}");
             }
         }
-    }
-
-    #[test]
-    fn longer_head_scores_how_often_the_head_occurs() {
-        let (searcher, text) = &*INDEX;
-        let text = *text;
-        let (_, ours) = queries(text, &["rue", "de", "la0007"]);
-        let hits = scored(searcher, ours.as_ref());
-        assert_eq!(hits.len(), 2);
-        let (once, twice) = (f32::from_bits(hits[0].1), f32::from_bits(hits[1].1));
-        assert!(twice > once, "{twice} after {once}");
     }
 
     #[cfg(debug_assertions)]

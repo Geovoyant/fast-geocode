@@ -25,7 +25,7 @@ use super::super::{
         AssetGeometry, AssetIssues, AssetOutline, AssetPolygon, BoundaryBuilder, BoundaryCandidate,
         Vertex, area_census,
     },
-    containment::{Shapes, fixed},
+    containment::Shapes,
     locations::degrees,
     pbf::for_each_block,
 };
@@ -411,9 +411,7 @@ fn census(input: &Path, progress: &Progress) -> Result<Census> {
                             }
                             RelMemberType::Node
                                 if label.is_none()
-                                    && member
-                                        .role()
-                                        .is_ok_and(super::super::boundary::is_label_role) =>
+                                    && super::super::boundary::is_label_role(role) =>
                             {
                                 label = Some(member.member_id);
                             }
@@ -618,11 +616,7 @@ impl<'de> Deserialize<'de> for Grid {
             .checked_mul(10_000_000)
             .and_then(|base| base.checked_add(fraction))
             .ok_or_else(error)?;
-        let grid = if negative { -grid } else { grid };
-        if fixed(degrees(grid)) != grid {
-            return Err(error());
-        }
-        Ok(Self(grid))
+        Ok(Self(if negative { -grid } else { grid }))
     }
 }
 
@@ -824,7 +818,7 @@ pub(super) fn gather(
 
     for id in roots {
         let key = (ObjectType::Relation, id);
-        let Some(row) = expected.get_mut(&key) else {
+        let Some(mut row) = expected.remove(&key) else {
             continue;
         };
         let mut leaves = BTreeSet::new();
@@ -847,11 +841,9 @@ pub(super) fn gather(
         }
         if leaves.is_empty() {
             row.unavailable = Some("no member relation descendant has an assembled outline".into());
+            expected.insert(key, row);
             continue;
         }
-        let row = expected
-            .remove(&key)
-            .ok_or(Error::Decode("collection left the source census"))?;
         let tags = row
             .collection_tags
             .ok_or(Error::Decode("grouping tags were not retained"))?;

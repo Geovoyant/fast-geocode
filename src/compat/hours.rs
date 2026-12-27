@@ -25,10 +25,7 @@ impl Weekday {
     }
 
     pub(crate) fn sunday_number(self) -> u8 {
-        match self {
-            Self::Sunday => 0,
-            day => u8::try_from(day.monday_index() + 1).unwrap_or_default(),
-        }
+        (self as u8 + 1) % 7
     }
 
     pub(crate) fn next(self) -> Self {
@@ -147,7 +144,7 @@ impl Week {
             for (at, (named, spans)) in rules.into_iter().enumerate() {
                 for day in named {
                     let held = &mut days[day.monday_index()];
-                    if at == 0 {
+                    if at == 0 || spans.is_empty() {
                         held.clear();
                     }
                     held.extend_from_slice(&spans);
@@ -315,6 +312,9 @@ mod tests {
         let added = week("Mo-Fr 06:00-20:00, Sa,Su 07:00-12:00,13:00-18:00").expect("added rules");
         assert_eq!(added[0], [(6 * H, 20 * H)]);
         assert_eq!(added[6], [(7 * H, 12 * H), (13 * H, 18 * H)]);
+        let closed = week("Mo-Fr 10:00-19:00, We off").expect("a closed day");
+        assert_eq!(closed[1], [(10 * H, 19 * H)]);
+        assert!(closed[2].is_empty());
         assert_eq!(
             week("Mo-Su 08:00-12:00,13:00-17:00; We off").map(|days| days[2].len()),
             Some(0)

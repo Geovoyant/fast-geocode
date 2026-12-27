@@ -4,8 +4,9 @@ use rayon::{ThreadPoolBuildError, ThreadPoolBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    builder::osm::{
-        NODE_SET_CHUNK_BYTES, NODE_SET_CHUNK_IDS, NODE_SET_TABLE_BYTES, NODE_SLOT_BYTES,
+    builder::{
+        osm::{NODE_SET_CHUNK_BYTES, NODE_SET_CHUNK_IDS, NODE_SET_TABLE_BYTES, NODE_SLOT_BYTES},
+        resume::Found,
     },
     error::{Error, Result},
     memory::{MAX_DERIVED_BUDGET_BYTES, MIN_BUDGET_BYTES},
@@ -121,6 +122,8 @@ pub struct BuildPlan {
     pub forced: bool,
     #[serde(default)]
     pub held_scratch_bytes: u64,
+    #[serde(default)]
+    pub held_output_bytes: u64,
 }
 
 #[derive(Debug)]
@@ -199,6 +202,18 @@ impl BuildPlan {
         self.memory_budget_bytes + untracked_build_bytes(self.threads)
     }
 
+    fn shares_a_volume(&self) -> bool {
+        resources::same_volume(&self.scratch_dir, &self.output_dir)
+    }
+
+    pub(crate) fn held_on_scratch_volume(&self) -> u64 {
+        if self.shares_a_volume() {
+            self.held_scratch_bytes + self.held_output_bytes
+        } else {
+            self.held_scratch_bytes
+        }
+    }
+
     fn size(&mut self) {
         let items = &self.items;
         let least_budget = if self.memory_budget_derived {
@@ -236,16 +251,16 @@ impl BuildPlan {
 
     fn check(&mut self) -> Result<()> {
         self.warnings.clear();
-        let held = self.held_scratch_bytes;
+        let held_on_scratch_volume = self.held_on_scratch_volume();
+        let held_on_output_volume = if self.shares_a_volume() {
+            held_on_scratch_volume
+        } else {
+            self.held_output_bytes
+        };
         self.scratch_disk_free_bytes =
-            resources::free_disk(&self.scratch_dir).map(|free| free + held);
-        self.output_disk_free_bytes = resources::free_disk(&self.output_dir).map(|free| {
-            if resources::same_volume(&self.scratch_dir, &self.output_dir) {
-                free + held
-            } else {
-                free
-            }
-        });
+            resources::free_disk(&self.scratch_dir).map(|free| free + held_on_scratch_volume);
+        self.output_disk_free_bytes =
+            resources::free_disk(&self.output_dir).map(|free| free + held_on_output_volume);
         let counted = if self.counted {
             "counted"
         } else {
@@ -266,7 +281,7 @@ impl BuildPlan {
             Some(self.memory_free_bytes),
             "close other programs, pass a smaller --memory-budget-mb, or build a smaller extract",
         )];
-        if resources::same_volume(&self.scratch_dir, &self.output_dir) {
+        if self.shares_a_volume() {
             needs.push((
                 format!(
                     "disk for scratch and Pack at {} ({counted})",
@@ -388,6 +403,10 @@ fn preflight(
     plan
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate input to the plan"
+)]
 pub fn plan_build(
     input_bytes: u64,
     imported_rows: u64,
@@ -396,32 +415,7 @@ pub fn plan_build(
     budget_override: Option<usize>,
     scratch_budget: Option<u64>,
     force: bool,
-) -> Result<BuildPlan> {
-    plan_build_holding(
-        input_bytes,
-        imported_rows,
-        scratch,
-        output,
-        budget_override,
-        scratch_budget,
-        force,
-        0,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is a separate input to the plan"
-)]
-pub(crate) fn plan_build_holding(
-    input_bytes: u64,
-    imported_rows: u64,
-    scratch: &Path,
-    output: &Path,
-    budget_override: Option<usize>,
-    scratch_budget: Option<u64>,
-    force: bool,
-    held: u64,
+    held: Option<&Found>,
 ) -> Result<BuildPlan> {
     let resources = Resources::probe();
     let threads = worker_threads(&resources);
@@ -430,7 +424,8 @@ pub(crate) fn plan_build_holding(
         scratch_dir: scratch.to_path_buf(),
         output_dir: output.to_path_buf(),
         forced: force,
-        held_scratch_bytes: held,
+        held_scratch_bytes: held.map_or(0, |found| found.scratch_bytes),
+        held_output_bytes: held.map_or(0, |found| found.bytes.saturating_sub(found.scratch_bytes)),
         ..preflight(
             resources,
             threads,
@@ -460,13 +455,22 @@ mod tests {
     fn a_build_that_cannot_fit_stops_unless_forced() {
         let scratch = std::env::temp_dir();
         let budget = Some(MIN_BUDGET_BYTES);
-        let error =
-            plan_build(u64::MAX / 8, 0, &scratch, &scratch, budget, None, false).unwrap_err();
-        let message = format!("{error:#}");
+        let plan = |force| {
+            plan_build(
+                u64::MAX / 8,
+                0,
+                &scratch,
+                &scratch,
+                budget,
+                None,
+                force,
+                None,
+            )
+        };
+        let message = format!("{:#}", plan(false).unwrap_err());
         assert!(message.contains("--force"), "{message}");
         assert!(message.contains("disk"), "{message}");
-        let plan =
-            plan_build(u64::MAX / 8, 0, &scratch, &scratch, budget, None, true).expect("forced");
+        let plan = plan(true).expect("forced");
         assert!(plan.forced);
         assert_eq!(plan.shortfalls.len(), 1, "{:?}", plan.shortfalls);
         assert!(
@@ -481,8 +485,8 @@ mod tests {
     #[test]
     fn a_scratch_budget_caps_the_disk_a_build_may_use() {
         let scratch = std::env::temp_dir();
-        let error =
-            plan_build(1 << 30, 0, &scratch, &scratch, None, Some(1 << 20), false).unwrap_err();
+        let cap = Some(1 << 20);
+        let error = plan_build(1 << 30, 0, &scratch, &scratch, None, cap, false, None).unwrap_err();
         assert!(
             format!("{error:#}").contains("--scratch-budget-mb"),
             "{error:#}"
@@ -492,13 +496,15 @@ mod tests {
     #[test]
     fn a_small_build_gets_a_derived_budget_and_every_cpu() {
         let scratch = std::env::temp_dir();
-        let plan = plan_build(1 << 20, 0, &scratch, &scratch, None, None, false).expect("plan");
+        let plan_with = |budget| {
+            plan_build(1 << 20, 0, &scratch, &scratch, budget, None, false, None).expect("plan")
+        };
+        let plan = plan_with(None);
         assert!(plan.memory_budget_derived);
         assert!(plan.memory_budget_bytes >= MIN_BUDGET_BYTES as u64);
         assert_eq!(plan.threads, worker_threads(&plan.resources));
         assert!(plan.sorter_bytes <= MAX_DERIVED_BUDGET_BYTES as u64);
-        let set =
-            plan_build(1 << 20, 0, &scratch, &scratch, Some(64 << 20), None, false).expect("plan");
+        let set = plan_with(Some(64 << 20));
         assert_eq!(set.memory_budget_bytes, 64 << 20);
         assert_eq!(set.sorter_bytes, 64 << 20);
         assert!(!set.memory_budget_derived);
@@ -558,34 +564,6 @@ mod tests {
     }
 
     #[test]
-    fn the_planet_is_estimated_at_its_own_counts_not_germanys_density() {
-        let planet = preflight(machine(28), 24, 95_631_115_419, 0, None);
-        let items = &planet.items;
-        assert_eq!(
-            (
-                items.needed_nodes,
-                items.kept_ways,
-                items.records,
-                items.addresses,
-                items.streets
-            ),
-            (
-                1_646_327_702,
-                156_619_174,
-                269_486_139,
-                173_821_696,
-                56_214_445
-            )
-        );
-        assert!(
-            planet.shared_disk_needed_bytes < 80_000_000_000,
-            "{} MiB",
-            planet.shared_disk_needed_bytes >> 20
-        );
-        assert_eq!(planet.output_disk_needed_bytes, 27_487_586_178);
-    }
-
-    #[test]
     fn a_small_input_is_estimated_at_germanys_density() {
         let items = preflight(machine(28), 24, 1_000_000_000, 0, None).items;
         assert_eq!(
@@ -602,7 +580,14 @@ mod tests {
 
     #[test]
     fn an_input_larger_than_the_planet_is_estimated_at_the_planets_density() {
-        let items = preflight(machine(28), 24, 2 * 95_631_115_419, 0, None).items;
+        let plan = preflight(machine(28), 24, 2 * 95_631_115_419, 0, None);
+        assert!(
+            plan.shared_disk_needed_bytes < 2 * 80_000_000_000,
+            "{} MiB",
+            plan.shared_disk_needed_bytes >> 20
+        );
+        assert_eq!(plan.output_disk_needed_bytes, 2 * 27_487_586_178);
+        let items = plan.items;
         assert_eq!(
             (
                 items.needed_nodes,

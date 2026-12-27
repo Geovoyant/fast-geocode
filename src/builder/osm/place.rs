@@ -12,10 +12,6 @@ use super::{
     tags::{OsmTags, alternate_names, item, prominence},
 };
 
-pub(crate) fn has_place_tag(tags: &BTreeMap<String, String>) -> bool {
-    tags.has("place")
-}
-
 pub(crate) fn emit_place_node(
     object_id: i64,
     lat: f64,

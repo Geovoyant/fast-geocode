@@ -26,6 +26,7 @@ use crate::{
     http::server::AppState,
     http::{
         bounds::MAX_BATCH_ID_CHARS,
+        openapi::BatchSummary,
         problem::{InvalidParam, Problem},
         request_id::RequestId,
     },
@@ -57,7 +58,7 @@ impl<P, Q, A, K> Copy for Lookup<P, Q, A, K> {}
 #[derive(Debug, Serialize)]
 struct Batch<A> {
     results: Vec<Item<A>>,
-    summary: Summary,
+    summary: BatchSummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,13 +81,6 @@ impl<A> Item<A> {
             error: Some(error),
         }
     }
-}
-
-#[derive(Debug, Default, Serialize)]
-struct Summary {
-    total: usize,
-    succeeded: usize,
-    failed: usize,
 }
 
 pub(crate) enum RawItem {
@@ -262,9 +256,9 @@ fn finish<A>(
     started: Instant,
     results: Vec<Item<A>>,
 ) -> Batch<A> {
-    let mut summary = Summary {
+    let mut summary = BatchSummary {
         total: results.len(),
-        ..Summary::default()
+        ..BatchSummary::default()
     };
     let results = results
         .into_iter()

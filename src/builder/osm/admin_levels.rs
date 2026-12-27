@@ -41,9 +41,7 @@ impl AdminLevels {
             let [country, kind, key, component] = line.split('\t').collect::<Vec<_>>()[..] else {
                 continue;
             };
-            let Some(verdict) = verdict(component) else {
-                continue;
-            };
+            let verdict = verdict(component).expect("an admin level row names a known component");
             let country = country.to_string();
             match kind {
                 "level" => {
@@ -141,16 +139,6 @@ impl AdminLevels {
             .map(|rule| rule.verdict)
     }
 
-    pub(super) fn within_objects<'a>(
-        &'a self,
-        countries: &'a BTreeSet<String>,
-    ) -> impl Iterator<Item = (ObjectType, i64)> + 'a {
-        self.within
-            .iter()
-            .filter(|(country, ..)| countries.contains(country))
-            .map(|(_, object, ..)| *object)
-    }
-
     pub(super) fn listed_areas<'a>(
         &'a self,
         countries: &'a BTreeSet<String>,
@@ -161,7 +149,12 @@ impl AdminLevels {
                 countries.contains(country) && object.0 != ObjectType::Node
             })
             .map(|(object, _)| *object)
-            .chain(self.within_objects(countries))
+            .chain(
+                self.within
+                    .iter()
+                    .filter(|(country, ..)| countries.contains(country))
+                    .map(|(_, object, ..)| *object),
+            )
     }
 }
 

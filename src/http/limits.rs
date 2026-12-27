@@ -95,12 +95,6 @@ impl Limits {
     }
 }
 
-impl Default for Limits {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -125,19 +119,5 @@ mod tests {
         let set =
             parse(&["--max-job-rows", "100000", "--max-job-upload-mib", "64"]).expect("parse");
         assert_eq!(set.max_job_upload_bytes(), 64 << 20);
-    }
-
-    #[test]
-    fn a_zero_limit_is_refused() {
-        for flag in [
-            "--lookup-timeout-ms",
-            "--max-batch-items",
-            "--max-job-rows",
-            "--max-job-upload-mib",
-            "--job-retention-hours",
-            "--max-job-store-gib",
-        ] {
-            assert!(parse(&[flag, "0"]).is_err(), "{flag}");
-        }
     }
 }

@@ -18,6 +18,7 @@ use crate::{
     error::{Error, IoPathExt, Result},
     memory::{Budget, Reservation},
     pack,
+    pinned::fetch_error,
     record::Layer,
     search::road,
     spatial_index,
@@ -62,17 +63,7 @@ impl Gazetteer {
 
     fn read(bytes: &[u8]) -> Result<Self> {
         let bad = |detail| Error::BadInput(format!("TIGER county gazetteer: {detail}"));
-        if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
-            return Err(bad("archive exceeds maximum size".into()));
-        }
-        let mut archive =
-            zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| bad(error.to_string()))?;
-        let table = archive
-            .by_name(&format!("{NAME}.txt"))
-            .map_err(|error| bad(error.to_string()))?;
-        if table.size() > MAX_TABLE_BYTES {
-            return Err(bad("table exceeds maximum size".into()));
-        }
+        let table = zip_entry(&mut zip_archive(bytes, NAME)?, NAME, "txt", MAX_TABLE_BYTES)?;
         let mut csv = csv::ReaderBuilder::new()
             .delimiter(b'|')
             .trim(csv::Trim::All)
@@ -96,6 +87,13 @@ impl Gazetteer {
             return Err(bad("no counties".into()));
         }
         Ok(Self { counties, states })
+    }
+
+    fn codes(self) -> BTreeSet<String> {
+        self.counties
+            .into_iter()
+            .map(|county| county.code)
+            .collect()
     }
 }
 
@@ -195,11 +193,7 @@ fn fetch_to_cache(
     }
     Err(Error::Fetch {
         url: path.to_string(),
-        message: if failures.is_empty() {
-            "no source to fetch from".to_owned()
-        } else {
-            failures.join("; ")
-        },
+        message: failures.join("; "),
     })
 }
 
@@ -217,11 +211,7 @@ fn fetch_archives_from(
     extracts: Option<&[[f64; 4]]>,
     progress: &Progress,
 ) -> Result<()> {
-    let supported: BTreeSet<_> = Gazetteer::load(cache)?
-        .counties
-        .into_iter()
-        .map(|county| county.code)
-        .collect();
+    let supported = Gazetteer::load(cache)?.codes();
     let mut shapes = county_shapes(cache, COUNTIES_NAME, COUNTIES_PATH)?;
     let mut counties = BTreeSet::new();
     for row in shapes.iter_shapes_and_records_as::<shapefile::Polygon, dbase::Record>() {
@@ -279,10 +269,7 @@ fn fetch_archives_from(
 }
 
 fn download(url: &str, max_bytes: u64, out: &mut impl Write) -> Result<u64> {
-    let failed = |message: String| Error::Fetch {
-        url: url.to_string(),
-        message,
-    };
+    let failed = |message: String| fetch_error(url, message);
     let mut bytes = 0;
     if let Some(rest) = url.strip_prefix("ftp://") {
         let (host, path) = rest
@@ -444,11 +431,7 @@ pub(super) fn counties_for_pack(
     gate: &Gate<'_>,
 ) -> Result<BTreeSet<String>> {
     let (_, spatial) = open_spatial(path)?;
-    let supported: BTreeSet<_> = Gazetteer::load(cache)?
-        .counties
-        .into_iter()
-        .map(|county| county.code)
-        .collect();
+    let supported = Gazetteer::load(cache)?.codes();
     let mut source = county_shapes(cache, COUNTIES_NAME, COUNTIES_PATH)?;
     let mut counties = BTreeSet::new();
     gate.run(
@@ -507,7 +490,7 @@ pub(super) fn add_ranges(
     counties: &BTreeSet<String>,
     progress: &Progress,
     gate: &Gate<'_>,
-) -> Result<Vec<(&'static str, u64)>> {
+) -> Result<Vec<&'static str>> {
     let CountyRanges {
         ranges,
         block_sides,
@@ -550,7 +533,7 @@ pub(super) fn add_ranges(
     .filter(|(_, bytes)| !bytes.is_empty())
     .map(|(section, bytes)| {
         sealed.add_section(section, tiger::VERSION, &bytes)?;
-        Ok((section, bytes.len() as u64))
+        Ok(section)
     })
     .collect()
 }
@@ -684,10 +667,8 @@ fn match_ranges(
             || [*first_gap, *mid_gap, *last_gap]
                 .into_iter()
                 .any(|gap| gap > STREET_JOIN_M)
+            || first_gap + last_gap > length * 0.5
         {
-            continue;
-        }
-        if [*first_gap, *last_gap].into_iter().sum::<f64>() > length * 0.5 {
             continue;
         }
         matches.push((
@@ -998,7 +979,7 @@ pub(super) fn add_zcta(
     counties: &BTreeSet<String>,
     progress: &Progress,
     gate: &Gate<'_>,
-) -> Result<u64> {
+) -> Result<()> {
     let mut zip_codes = Vec::new();
     {
         let (pack, spatial) = open_spatial(&sealed.path())?;
@@ -1017,7 +998,7 @@ pub(super) fn add_zcta(
     if !bytes.is_empty() {
         sealed.add_section(tiger::ZCTA_SECTION, tiger::VERSION, &bytes)?;
     }
-    Ok(bytes.len() as u64)
+    Ok(())
 }
 
 fn county_zcta(
@@ -1064,11 +1045,8 @@ mod tests {
     use super::*;
     use crate::{
         builder::progress::TerminalObserver,
-        geo::point_geometry,
+        http::test_records::{address, house},
         pack::fixture::PackFixture,
-        record::{
-            AddressComponents, AddressRecord, LocationPrecision, ObjectType, SourceProvenance,
-        },
         test_support::TempDir,
     };
 
@@ -1139,39 +1117,50 @@ mod tests {
     }
 
     fn write_blocks(cache: &Path, archive: &BlockArchive, blocks: &[BlockFixture]) {
+        let areas = blocks
+            .iter()
+            .map(|block| (block.code, [block.west, 0.0, block.east, 1.0]));
+        write_areas(cache, &archive.name, archive.field, 15, areas);
+    }
+
+    fn write_areas<'a>(
+        cache: &Path,
+        name: &str,
+        field: &str,
+        width: u8,
+        areas: impl Iterator<Item = (&'a str, [f64; 4])>,
+    ) {
         let mut shapes = Cursor::new(Vec::new());
         let mut attributes = Cursor::new(Vec::new());
         {
             let geometry = shapefile::ShapeWriter::new(&mut shapes);
             let fields = dbase::TableWriterBuilder::new()
-                .add_character_field(archive.field.try_into().expect("GEOID field"), 15)
+                .add_character_field(field.try_into().expect("GEOID field"), width)
                 .build_with_dest(&mut attributes);
             let mut writer = shapefile::Writer::new(geometry, fields);
-            for block in blocks {
+            for (code, [west, south, east, north]) in areas {
                 let polygon = shapefile::Polygon::new(shapefile::PolygonRing::Outer(vec![
-                    shapefile::Point::new(block.west, 0.0),
-                    shapefile::Point::new(block.west, 1.0),
-                    shapefile::Point::new(block.east, 1.0),
-                    shapefile::Point::new(block.east, 0.0),
+                    shapefile::Point::new(west, south),
+                    shapefile::Point::new(west, north),
+                    shapefile::Point::new(east, north),
+                    shapefile::Point::new(east, south),
                 ]));
                 let mut row = dbase::Record::default();
                 row.insert(
-                    archive.field.to_string(),
-                    dbase::FieldValue::Character(Some(block.code.to_string())),
+                    field.to_string(),
+                    dbase::FieldValue::Character(Some(code.to_string())),
                 );
-                writer
-                    .write_shape_and_record(&polygon, &row)
-                    .expect("block");
+                writer.write_shape_and_record(&polygon, &row).expect("area");
             }
         }
-        let path = cache.join("tiger").join(format!("{}.zip", archive.name));
+        let path = cache.join("tiger").join(format!("{name}.zip"));
         let mut zip = zip::ZipWriter::new(fs::File::create(path).expect("cache archive"));
         for (extension, bytes) in [
             ("shp", shapes.into_inner()),
             ("dbf", attributes.into_inner()),
         ] {
             zip.start_file(
-                format!("{}.{extension}", archive.name),
+                format!("{name}.{extension}"),
                 zip::write::SimpleFileOptions::default(),
             )
             .expect("archive entry");
@@ -1186,28 +1175,8 @@ mod tests {
         fs::create_dir(dir.join("tiger")).expect("cache");
         let mut pack = PackFixture::create(dir.join("pack")).expect("pack");
         let rows = [(1_i64, 0.5), (3, 1.5), (7, 3.5), (9, 4.5)].map(|(id, lon)| {
-            let address = AddressRecord {
-                address: AddressComponents {
-                    number: id.to_string(),
-                    block_number_len: None,
-                    street: Some("King Street".to_string()),
-                    place: None,
-                    unit: None,
-                    locality: None,
-                    areas: Vec::new(),
-                    region: None,
-                    postcode: None,
-                    country: None,
-                },
-                building: None,
-                street_postcodes: Vec::new(),
-                geometry: point_geometry(lon, 0.5),
-                location_precision: LocationPrecision::Point,
-                source: SourceProvenance::osm(ObjectType::Node, id),
-                disputed: false,
-                access: Vec::new(),
-            };
-            pack.add(&address.into(), None).expect("address")
+            let record = house(id, [lon, 0.5], address(&id.to_string(), "King Street"));
+            pack.add(&record.into(), None).expect("address")
         });
         let (mut sealed, _) = pack.seal().expect("seal");
         let memory = Budget::new(256 << 20);
@@ -1460,44 +1429,8 @@ mod tests {
             .unwrap();
         gazetteer.write_all(table.as_bytes()).unwrap();
         gazetteer.finish().unwrap();
-        let mut shapes = Cursor::new(Vec::new());
-        let mut attributes = Cursor::new(Vec::new());
-        {
-            let geometry = shapefile::ShapeWriter::new(&mut shapes);
-            let fields = dbase::TableWriterBuilder::new()
-                .add_character_field("GEOID".try_into().unwrap(), 5)
-                .build_with_dest(&mut attributes);
-            let mut writer = shapefile::Writer::new(geometry, fields);
-            for (_, code, [west, south, east, north]) in counties {
-                let polygon = shapefile::Polygon::new(shapefile::PolygonRing::Outer(vec![
-                    shapefile::Point::new(*west, *south),
-                    shapefile::Point::new(*west, *north),
-                    shapefile::Point::new(*east, *north),
-                    shapefile::Point::new(*east, *south),
-                ]));
-                let mut row = dbase::Record::default();
-                row.insert(
-                    "GEOID".to_owned(),
-                    dbase::FieldValue::Character(Some((*code).to_owned())),
-                );
-                writer.write_shape_and_record(&polygon, &row).unwrap();
-            }
-        }
-        let mut zip = zip::ZipWriter::new(
-            fs::File::create(cache.join(format!("tiger/{COUNTIES_NAME}.zip"))).unwrap(),
-        );
-        for (extension, bytes) in [
-            ("shp", shapes.into_inner()),
-            ("dbf", attributes.into_inner()),
-        ] {
-            zip.start_file(
-                format!("{COUNTIES_NAME}.{extension}"),
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-            zip.write_all(&bytes).unwrap();
-        }
-        zip.finish().unwrap();
+        let areas = counties.iter().map(|&(_, code, bounds)| (code, bounds));
+        write_areas(cache, COUNTIES_NAME, "GEOID", 5, areas);
     }
 
     const DELAWARE: [f64; 4] = [-75.8, 38.4, -75.0, 39.9];
@@ -1561,12 +1494,7 @@ mod tests {
         let cache = root.join("tiger");
         fs::create_dir_all(&cache).unwrap();
         let path = cache.join("fixture.zip");
-        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        archive
-            .start_file("fixture.dbf", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        archive.write_all(b"test data").unwrap();
-        let bytes = archive.finish().unwrap().into_inner();
+        let bytes = fixture_zip();
         fs::write(&path, &bytes).unwrap();
 
         let load = |entry, limit| {

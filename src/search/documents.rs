@@ -35,7 +35,7 @@ impl<'a> Documents<'a> {
             }
             let ord = ord as u32;
             let segment = searcher.segment_reader(ord);
-            let columns = segment_columns(self.columns, searcher, ord)?;
+            let columns = segment_columns(self.columns, segment)?;
             let index = segment.inverted_index(self.queries.fields.address_number)?;
             let mut postings = Vec::new();
             for text in &terms {
@@ -91,23 +91,6 @@ impl<'a> Documents<'a> {
     pub(super) fn doc_cell(&self, doc: DocId) -> u32 {
         let [lon, lat] = self.doc_point(doc).unwrap_or([0, 0]);
         structured::cell(lon, lat)
-    }
-
-    pub(super) fn doc_postcodes(&self, doc: DocId) -> (String, String) {
-        let Some((columns, doc)) = self.doc_columns(doc) else {
-            return (String::new(), String::new());
-        };
-        let first = |column: &Option<StrColumn>| {
-            let mut text = String::new();
-            if let Some(column) = column
-                && let Some(ord) = column.term_ords(doc).next()
-                && column.ord_to_str(ord, &mut text).is_err()
-            {
-                text.clear();
-            }
-            text
-        };
-        (first(&columns.rank_postcode), first(&columns.area_postcode))
     }
 
     pub(super) fn structured_segments(&self) -> Vec<(String, u32)> {

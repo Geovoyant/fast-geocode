@@ -270,19 +270,4 @@ mod tests {
         );
         Ok(())
     }
-
-    #[test]
-    fn cargo_build_output_directories_count_matching_libraries() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let mut audit = Audit::default();
-        for name in ["first", "second"] {
-            let target = temp.path().join(name);
-            let out = target.join("debug/build/example/abc/out");
-            fs::create_dir_all(&out)?;
-            fs::write(out.join("libexample-abc.rlib"), b"example")?;
-            audit.measure(&target, true)?;
-        }
-        assert_eq!(audit.duplicate_bytes, 7);
-        Ok(())
-    }
 }

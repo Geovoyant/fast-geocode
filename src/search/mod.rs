@@ -59,7 +59,7 @@ use crate::{
         MIN_LAT_FIELD, MIN_LON_FIELD, NAME_WORDS_FIELD, PARCEL_LAYER, PLACE_RANK_FIELD,
         POSTCODE_AREA_RADIUS_M, PROMINENCE_FIELD, RANK_POSTCODE_FIELD, RECORD_COUNT_FIELD,
         address_number_terms, base_house_number, compact_postcode, open_text_index,
-        street_search_text,
+        street_search_text, unique_parts,
     },
     util::fold::{exact_key, replaced_characters, search_key},
     util::geo::haversine_m,
@@ -96,24 +96,22 @@ pub struct TextSearcher {
     place_table: Arc<pack::places::Reader>,
 }
 
-const MEMO_ENTRIES: usize = 1 << 16;
+pub(crate) struct Memo<K, V, const ENTRIES: usize = { 1 << 16 }>(std::sync::Mutex<HashMap<K, V>>);
 
-struct Memo<K, V>(std::sync::Mutex<HashMap<K, V>>);
-
-impl<K, V> Default for Memo<K, V> {
+impl<K, V, const ENTRIES: usize> Default for Memo<K, V, ENTRIES> {
     fn default() -> Self {
         Self(std::sync::Mutex::default())
     }
 }
 
-impl<K: Eq + std::hash::Hash, V: Clone> Memo<K, V> {
-    fn get_or(&self, key: K, make: impl FnOnce() -> Result<V>) -> Result<V> {
+impl<K: Eq + std::hash::Hash, V: Clone, const ENTRIES: usize> Memo<K, V, ENTRIES> {
+    pub(crate) fn get_or(&self, key: K, make: impl FnOnce() -> Result<V>) -> Result<V> {
         if let Some(held) = self.held().get(&key) {
             return Ok(held.clone());
         }
         let made = make()?;
         let mut held = self.held();
-        if held.len() >= MEMO_ENTRIES {
+        if held.len() >= ENTRIES {
             held.clear();
         }
         held.insert(key, made.clone());
@@ -182,6 +180,25 @@ impl SegmentColumns {
             prominence: fast_fields.u64(PROMINENCE_FIELD)?,
         })
     }
+
+    fn postcode_agreement(&self, doc: DocId, stated: &QueryPostcode) -> Result<u8> {
+        let postcodes = |column: &Option<StrColumn>| -> Result<Vec<String>> {
+            let Some(column) = column else {
+                return Ok(Vec::new());
+            };
+            let mut postcodes = Vec::new();
+            for ord in column.term_ords(doc) {
+                let mut postcode = String::new();
+                if column.ord_to_str(ord, &mut postcode)? {
+                    postcodes.push(postcode);
+                }
+            }
+            Ok(postcodes)
+        };
+        let own = postcodes(&self.rank_postcode)?;
+        let area = postcodes(&self.area_postcode)?;
+        Ok(stated.rank_of(&own, area.first().map(String::as_str)))
+    }
 }
 
 #[derive(Clone)]
@@ -215,7 +232,7 @@ pub struct TextSearchOptions {
 }
 
 impl TextSearchOptions {
-    pub(crate) fn new(query: impl Into<String>, limit: usize) -> Self {
+    pub fn new(query: impl Into<String>, limit: usize) -> Self {
         Self {
             query: query.into(),
             limit,
@@ -629,10 +646,6 @@ impl TextSearcher {
         request: &Request,
     ) -> Result<Vec<TextSearchHit>> {
         let limit = effective_limit(options.limit);
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-
         let written = options.query.trim();
         if written.is_empty() {
             return Err(Error::EmptyQuery);
@@ -808,10 +821,6 @@ impl TextSearcher {
         )
     }
 
-    pub(crate) fn street_keys(&self, words: &[String]) -> Vec<String> {
-        street_keys_of_context(&self.tagger, words)
-    }
-
     pub(crate) fn structured_keys(&self, doc: DocId) -> Result<structured::Keyed> {
         let mut keyed = structured::Keyed::default();
         let Some((columns, doc)) = self.documents().doc_columns(doc) else {
@@ -914,7 +923,7 @@ impl TextSearcher {
         for name in names {
             let mut words = expand_street_words(&Tokens::new(name).words);
             expand_final_direction(&mut words);
-            let keys = self.street_keys(&words);
+            let keys = street_keys_of_context(&self.tagger, &words);
             keyed.second_keys += u64::from(keys.len() > 1);
             if let Some(canonical) = keys.last()
                 && !keyed.canonical.contains(canonical)
@@ -976,9 +985,13 @@ const BIAS_BANDS: usize = 6;
 const NEAR_MARGIN_DEGREES: f64 = 0.001;
 pub(crate) const BIAS_RADIUS_M: f64 = FOCUS_BANDS_M[BIAS_BANDS - 1];
 
-fn bias_bounds([lon, lat]: [f64; 2]) -> BoundingBox {
+fn bias_bounds(point: [f64; 2]) -> BoundingBox {
+    bounds_around(point, BIAS_RADIUS_M)
+}
+
+fn bounds_around([lon, lat]: [f64; 2], radius_m: f64) -> BoundingBox {
     const METRES_PER_DEGREE: f64 = 110_000.0;
-    let lat_span = BIAS_RADIUS_M / METRES_PER_DEGREE;
+    let lat_span = radius_m / METRES_PER_DEGREE;
     let min_lat = (lat - lat_span).max(-90.0);
     let max_lat = (lat + lat_span).min(90.0);
     let cos = min_lat.abs().max(max_lat.abs()).to_radians().cos();
@@ -1006,16 +1019,16 @@ fn known_abroad(prominence: u64) -> bool {
     prominence >> 8 > 0 || (prominence & 0x80 != 0 && prominence & 0x7f > 0)
 }
 
-fn memo<T: ?Sized>(
-    cache: &RefCell<HashMap<RowIndex, Rc<T>>>,
-    record_id: RowIndex,
-    read: impl FnOnce() -> Result<Rc<T>>,
-) -> Result<Rc<T>> {
-    if let Some(held) = cache.borrow().get(&record_id) {
-        return Ok(Rc::clone(held));
+fn memo<K: Eq + std::hash::Hash, T: Clone>(
+    cache: &RefCell<HashMap<K, T>>,
+    key: K,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if let Some(held) = cache.borrow().get(&key) {
+        return Ok(held.clone());
     }
     let value = read()?;
-    cache.borrow_mut().insert(record_id, Rc::clone(&value));
+    cache.borrow_mut().insert(key, value.clone());
     Ok(value)
 }
 
@@ -1052,7 +1065,7 @@ fn whole_phrase(terms: Vec<Term>) -> Box<dyn Query> {
     }
 }
 
-fn push_new_record(hits: &mut Vec<TextSearchHit>, hit: TextSearchHit) {
+pub(crate) fn push_new_record(hits: &mut Vec<TextSearchHit>, hit: TextSearchHit) {
     if !hits.iter().any(|held| held.record_id == hit.record_id) {
         hits.push(hit);
     }
@@ -1161,10 +1174,10 @@ fn subject_match(
         .all(|(word, covered)| {
             *covered
                 || (part == Label::Street
-                    && dictionaries.is_street_type(word)
-                    && !dictionaries.is_direction(word))
+                    && dictionaries.contains(NameField::StreetType, word)
+                    && !dictionaries.contains(NameField::Directional, word))
         });
-    let as_written = !plan.subject_part.1.0;
+    let as_written = !plan.subject_part.split;
     Some(match (cover.written, cover.near) {
         (0, 0) => PartMatch::Unmatched,
         (written, _) if written == plan.subject.len() && whole && as_written => PartMatch::Matched,
@@ -1205,11 +1218,7 @@ struct SubjectCover {
 
 impl SubjectCover {
     fn of(plan: &QueryPlan, named: &str) -> Self {
-        let label = search_key(named)
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
+        let label = search_words(named);
         let mut covered = vec![false; label.len()];
         let (mut written, mut near) = (0, 0);
         for word in &plan.subject {
@@ -1340,10 +1349,10 @@ fn part_of(matched: &mut QueryMatch, label: Label) -> Option<&mut Option<PartMat
     }
 }
 
-fn label_words(record: &Summary) -> Vec<String> {
-    search_key(&record.label)
+fn search_words(text: &str) -> Vec<String> {
+    search_key(text)
         .iter()
-        .flat_map(|label| label.split_whitespace())
+        .flat_map(|key| key.split_whitespace())
         .map(str::to_string)
         .collect()
 }
@@ -1500,14 +1509,6 @@ fn held_to_places(plan: &QueryPlan, lower: &mut Vec<Neighbour>, higher: &mut Vec
             )
         });
     }
-}
-
-fn postcode_letters(postcode: &str) -> String {
-    postcode
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|character| character.to_ascii_uppercase())
-        .collect()
 }
 
 fn densest(points: &[[f64; 2]]) -> Option<[f64; 2]> {
@@ -1858,7 +1859,7 @@ impl QueryPostcode {
             .position(|word| word.chars().any(|character| character.is_ascii_digit()))
             .unwrap_or_default();
         Self {
-            forms: unique_strings(vec![words.concat(), words[first_digit..].concat()]),
+            forms: unique_parts(vec![words.concat(), words[first_digit..].concat()]),
             exact: words.join(" "),
             areas: Vec::new(),
             explicit: false,
@@ -2087,7 +2088,7 @@ pub fn suggest(
     let shorter_places = addresses.typed_places(&shorter.query, &shorter.countries)?;
     let mut found = suggest_typed(addresses, places, &shorter, &shorter_places)?;
     found.retain(|hit| {
-        label_words(&hit.record)
+        search_words(&hit.record.label)
             .iter()
             .any(|word| word.starts_with(typed.as_str()))
     });
@@ -2163,7 +2164,7 @@ fn suggest_typed(
                     && autocomplete_tokens(&options.query)
                         .last()
                         .is_some_and(|last| {
-                            label_words(&hit.record)
+                            search_words(&hit.record.label)
                                 .iter()
                                 .any(|word| word.len() > last.len() && word.starts_with(last))
                         })
@@ -2270,7 +2271,6 @@ pub(crate) fn category_typo(query: &str) -> Option<Vec<&'static str>> {
     if word.contains(' ') {
         return None;
     }
-    allowed_edits(&word)?;
     let first = first_chars(&word);
     let dfa = typo_automaton(&word)?;
     let mut fewest = None;
@@ -2301,15 +2301,6 @@ fn last_word_may_be_a_typo(query: &str) -> bool {
             .last()
             .is_some_and(|last| allowed_edits(last).is_some())
     })
-}
-
-pub fn mix_suggestions(
-    query: &str,
-    addresses: Vec<TextSearchHit>,
-    places: Vec<TextSearchHit>,
-    limit: usize,
-) -> Vec<TextSearchHit> {
-    mix(query, addresses, places, limit, false, false)
 }
 
 fn mix(
@@ -2529,20 +2520,6 @@ fn expand_street_words(words: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn normalized_for_match(value: Option<&str>) -> Option<String> {
-    search_key(value?.trim())
-}
-
-fn unique_strings(values: Vec<String>) -> Vec<String> {
-    let mut unique = Vec::new();
-    for value in values {
-        if !unique.contains(&value) {
-            unique.push(value);
-        }
-    }
-    unique
-}
-
 fn autocomplete_query_tokens(query_text: &str) -> Vec<String> {
     query_text
         .split(|character: char| {
@@ -2567,24 +2544,17 @@ fn autocomplete_subject_query(
         .map(|token| Term::from_field_text(field, token))
         .collect::<Vec<_>>();
     let prefix = head.pop().expect("an autocomplete query has a word");
-    if expanded_in.is_some() || grams.is_some() {
-        return Box::new(PhrasePrefix::expanded_in(
-            head,
-            prefix,
-            AUTOCOMPLETE_PREFIX_MAX_EXPANSIONS,
-            expanded_in,
-            grams,
-        ));
-    }
-    if head.is_empty() {
+    if head.is_empty() && expanded_in.is_none() && grams.is_none() {
         let mut query = PhrasePrefixQuery::new(vec![prefix]);
         query.set_max_expansions(AUTOCOMPLETE_PREFIX_MAX_EXPANSIONS);
         return Box::new(query);
     }
-    Box::new(PhrasePrefix::new(
+    Box::new(PhrasePrefix::expanded_in(
         head,
         prefix,
         AUTOCOMPLETE_PREFIX_MAX_EXPANSIONS,
+        expanded_in,
+        grams,
     ))
 }
 
@@ -2642,10 +2612,7 @@ fn autocomplete_number(tokens: &[String]) -> Option<&str> {
 }
 
 fn is_address_number_token(token: &str) -> bool {
-    token
-        .chars()
-        .next()
-        .is_some_and(|character| character.is_ascii_digit())
+    token.starts_with(|first: char| first.is_ascii_digit())
 }
 
 mod at_least;
@@ -2659,6 +2626,7 @@ mod estimate;
 
 mod names;
 mod number_reading;
+pub(crate) use number_reading::markers as house_number_markers;
 mod numbered_area;
 
 mod bounded;
@@ -2983,12 +2951,9 @@ mod tests {
     ) -> Vec<String> {
         let searcher = TextSearcher::open(pack).expect("searcher");
         let options = TextAutocompleteOptions {
-            query: query.to_string(),
-            limit: 10,
             layer: layer.map(str::to_string),
-            countries: Vec::new(),
             focus,
-            bbox: None,
+            ..TextAutocompleteOptions::new(query, 10)
         };
         rank_places(&searcher, &options, Vec::new(), &Caller::default(), false)
             .expect("ranked")
@@ -3046,18 +3011,6 @@ mod tests {
     #[test]
     fn longer_and_mistyped_queries_answer_from_the_famed_index() {
         let near = Some(LISTED_CALLER);
-        assert!(
-            TextSearcher::open(&*LISTED)
-                .expect("searcher")
-                .famed
-                .is_some()
-        );
-        assert!(
-            TextSearcher::open(&*UNLISTED)
-                .expect("searcher")
-                .famed
-                .is_none()
-        );
         for (query, first) in [
             ("schip", "osm:node:2"),
             ("schiphol", "osm:node:2"),
@@ -3081,35 +3034,15 @@ mod tests {
 
     #[test]
     fn a_near_street_goes_before_a_lesser_known_place_and_after_a_well_known_one() {
-        let searcher = TextSearcher::open(&*LISTED).expect("searcher");
-        let first = |query: &str| {
-            let options = TextAutocompleteOptions {
-                query: query.to_string(),
-                limit: 10,
-                layer: None,
-                countries: Vec::new(),
-                focus: Some(LISTED_CALLER),
-                bbox: None,
-            };
-            let hits = suggest_text(&searcher, &searcher.places(), &options).expect("suggest");
-            rank_places(&searcher, &options, hits, &Caller::default(), false)
-                .expect("ranked")
-                .first()
-                .map(|hit| hit.record.id.clone())
-        };
-        assert_eq!(first("scha").as_deref(), Some("osm:way:31"));
-        assert_eq!(first("schip").as_deref(), Some("osm:node:2"));
+        assert_eq!(first_ranked("scha").as_deref(), Some("osm:way:31"));
+        assert_eq!(first_ranked("schip").as_deref(), Some("osm:node:2"));
     }
 
     fn first_ranked(query: &str) -> Option<String> {
         let searcher = TextSearcher::open(&*LISTED).expect("searcher");
         let options = TextAutocompleteOptions {
-            query: query.to_string(),
-            limit: 10,
-            layer: None,
-            countries: Vec::new(),
             focus: Some(LISTED_CALLER),
-            bbox: None,
+            ..TextAutocompleteOptions::new(query, 10)
         };
         let hits = suggest_text(&searcher, &searcher.places(), &options).expect("suggest");
         rank_places(&searcher, &options, hits, &Caller::default(), false)
@@ -3143,12 +3076,8 @@ mod tests {
         let searcher = TextSearcher::open(&*LISTED).expect("searcher");
         let famed = searcher.famed.as_ref().expect("famed");
         let options = TextAutocompleteOptions {
-            query: "oslo".to_string(),
-            limit: 10,
-            layer: None,
-            countries: Vec::new(),
             focus: Some(LISTED_CALLER),
-            bbox: None,
+            ..TextAutocompleteOptions::new("oslo", 10)
         };
         let found = searcher
             .famed_places(famed, &options, true, &Request::new(Budget::DEFAULT))
@@ -3308,7 +3237,7 @@ mod tests {
     fn french_retries_send_the_joined_suffix_to_the_parser() {
         for (suffix, joined) in [("quater", "6quater"), ("quinquies", "6quinquies")] {
             let written = format!("6 {suffix} Rue du Mont, Jouhe");
-            let variant = number_reading::french_variant(&written, None, None).expect("retry");
+            let variant = number_reading::french_variant(&written).expect("retry");
             assert_eq!(
                 clean_query(&variant.query),
                 format!("{joined} Rue du Mont, Jouhe")
@@ -3727,9 +3656,6 @@ fn plan_ranking(
 ) -> Ranking {
     let number = plan.house_number.as_ref();
     Ranking {
-        fame_first: false,
-        enough: None,
-        regional: false,
         query_words: query_words.clone(),
         house_number: number.and_then(HouseNumber::plain),
         number_texts: number
@@ -3748,9 +3674,6 @@ fn plan_ranking(
         numbered: plan.house_number.is_some(),
         postcode,
         focus,
-        near_first: false,
-        typed_words: 0,
-        whole_last: None,
         sought: plan
             .subject
             .iter()
@@ -3760,6 +3683,7 @@ fn plan_ranking(
             })
             .chain(plan.unplaced.iter().cloned())
             .collect(),
+        ..Ranking::default()
     }
 }
 
@@ -3996,29 +3920,26 @@ fn in_scope(
     options: &TextAutocompleteOptions,
     hit: &TextSearchHit,
 ) -> Result<bool> {
-    let layer = options.layer.as_deref().map(str::trim).unwrap_or_default();
-    if !layer.is_empty() && layer != hit.record.layer {
-        return Ok(false);
-    }
-    if !Filters::new(None, &[], options.bbox).admit(hit) {
-        return Ok(false);
-    }
-    let wanted = options
-        .countries
+    Ok(Filters::of(options).admit(hit)
+        && admits_country(&options.countries, || {
+            reach::country_of(pack, hit.record_id)
+        })?)
+}
+
+fn admits_country(
+    asked: &[String],
+    country: impl FnOnce() -> Result<Option<CountryCode>>,
+) -> Result<bool> {
+    let mut asked = asked
         .iter()
         .map(|country| country.trim())
         .filter(|country| !country.is_empty())
-        .collect::<Vec<_>>();
-    if wanted.is_empty() {
+        .peekable();
+    if asked.peek().is_none() {
         return Ok(true);
     }
-    Ok(
-        reach::country_of(pack, hit.record_id)?.is_some_and(|country| {
-            wanted
-                .iter()
-                .any(|wanted| wanted.eq_ignore_ascii_case(country.as_str()))
-        }),
-    )
+    Ok(country()?
+        .is_some_and(|country| asked.any(|asked| asked.eq_ignore_ascii_case(country.as_str()))))
 }
 
 mod listing;

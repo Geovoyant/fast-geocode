@@ -16,11 +16,11 @@ use xxhash_rust::xxh3::xxh3_64;
 
 use crate::{
     error::{Error, IoPathExt, Result},
-    extsort::MANIFEST_FILE,
+    extsort::{MANIFEST_FILE, tree_bytes},
     pack::{self, SCRATCH_POINTER_FILE},
 };
 
-pub const FORMAT_VERSION: u32 = 21;
+pub const FORMAT_VERSION: u32 = 22;
 const STAMP_BYTES: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -87,27 +87,20 @@ impl FileStamp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fingerprint {
     pub og_version: String,
     pub formats: Vec<(String, u32)>,
     pub inputs: Vec<FileStamp>,
     pub input_sources: Vec<String>,
     pub addresses: Option<String>,
-    #[serde(default)]
     pub tiger: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overture: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overture_policy: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overture_verified: Option<FileStamp>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overture_boundaries: Vec<Option<FileStamp>>,
-    #[serde(default)]
     pub timezones: Option<FileStamp>,
     pub imported: Vec<FileStamp>,
-    #[serde(default)]
     pub admin_areas: String,
 }
 
@@ -126,14 +119,7 @@ impl Fingerprint {
                 .collect::<Result<_>>()?,
             input_sources: input_sources.to_vec(),
             addresses,
-            tiger: false,
-            overture: None,
-            overture_policy: None,
-            overture_verified: None,
-            overture_boundaries: Vec::new(),
-            timezones: None,
-            imported: Vec::new(),
-            admin_areas: String::new(),
+            ..Self::default()
         })
     }
 
@@ -336,6 +322,7 @@ pub struct Found {
     pub scratch: PathBuf,
     pub stage: Option<String>,
     pub bytes: u64,
+    pub scratch_bytes: u64,
 }
 
 impl Found {
@@ -379,10 +366,11 @@ pub fn find(destination: &Path) -> Result<Vec<Found>> {
         let modified = fs::metadata(scratch.join(MANIFEST_FILE))
             .and_then(|metadata| metadata.modified())
             .ok();
+        let scratch_bytes = tree_bytes(&scratch);
         let bytes = if scratch.starts_with(&generation) {
             tree_bytes(&generation)
         } else {
-            tree_bytes(&generation) + tree_bytes(&scratch)
+            tree_bytes(&generation) + scratch_bytes
         };
         found.push((
             modified,
@@ -391,6 +379,7 @@ pub fn find(destination: &Path) -> Result<Vec<Found>> {
                 scratch,
                 stage: summary.map(|summary| summary.stage),
                 bytes,
+                scratch_bytes,
             },
         ));
     }
@@ -434,18 +423,4 @@ pub fn refusal(destination: &Path, found: &[Found]) -> Error {
         )
         .into(),
     )
-}
-
-fn tree_bytes(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|entry| match entry.file_type() {
-            Ok(kind) if kind.is_dir() => tree_bytes(&entry.path()),
-            Ok(_) => entry.metadata().map_or(0, |metadata| metadata.len()),
-            Err(_) => 0,
-        })
-        .sum()
 }

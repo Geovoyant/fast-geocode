@@ -1,15 +1,16 @@
 use std::{collections::HashMap, fmt, sync::Arc};
 
 use tantivy::{
-    DocId, DocSet, Score, SegmentReader, TERMINATED, TantivyError,
+    DocId, DocSet, Score, SegmentReader, TERMINATED,
     columnar::Column,
     index::SegmentId,
     query::{EmptyScorer, EnableScoring, Explanation, Query, Scorer, Weight},
-    schema::Term,
 };
 
 use super::placement::{Area, Placer};
-use super::{SegmentColumns, near::Ranges, top};
+use super::{
+    SegmentColumns, context::explain_match, near::Ranges, rank_window::segment_columns, top,
+};
 use crate::pack::{self, RowIndex, places};
 
 type Columns = Arc<HashMap<SegmentId, SegmentColumns>>;
@@ -66,10 +67,6 @@ impl Query for Bounded {
             ranges: self.ranges.clone(),
         }))
     }
-
-    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
-        self.query.query_terms(visitor);
-    }
 }
 
 struct BoundedWeight {
@@ -97,13 +94,7 @@ impl Weight for BoundedWeight {
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.seek(doc) != doc {
-            return Err(TantivyError::InvalidArgument(format!(
-                "Document #({doc}) does not match"
-            )));
-        }
-        Ok(Explanation::new("Bounded", scorer.score()))
+        explain_match(self, reader, doc, "Bounded")
     }
 }
 
@@ -118,9 +109,7 @@ impl Extents {
         reader: &SegmentReader,
         bounds: Arc<[[i64; 4]]>,
     ) -> tantivy::Result<Self> {
-        let columns = columns.get(&reader.segment_id()).ok_or_else(|| {
-            TantivyError::InternalError("text index segment has no fast fields".into())
-        })?;
+        let columns = segment_columns(columns, reader)?;
         Ok(Self {
             columns: [
                 columns.extent.min_lon.clone(),
@@ -272,13 +261,7 @@ impl Weight for Extent {
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.seek(doc) != doc {
-            return Err(TantivyError::InvalidArgument(format!(
-                "Document #({doc}) does not match"
-            )));
-        }
-        Ok(Explanation::new("Extent", scorer.score()))
+        explain_match(self, reader, doc, "Extent")
     }
 }
 
@@ -409,21 +392,22 @@ impl Scope {
     }
 
     pub(super) fn holds_tuple(&self, tuple: u32) -> bool {
-        self.levels
-            .iter()
-            .all(|level| Placer::holds_tuple(&self.table, level, tuple).unwrap_or(true))
+        self.levels.iter().all(|level| {
+            let ids = level.iter().map(|area| area.id);
+            Placer::holds_tuple(&self.table, ids, tuple).unwrap_or(true)
+        })
+    }
+
+    fn tuple_of(&self, record: RowIndex) -> Option<u32> {
+        let header = self.pack.records().header(record).ok()?;
+        header.context.map(|context| context.tuple_id)
     }
 
     pub(super) fn holds_record(&self, record: RowIndex) -> bool {
-        if self.is_open() {
-            return true;
-        }
-        match self.pack.records().header(record) {
-            Ok(header) => header
-                .context
-                .is_none_or(|context| self.holds_tuple(context.tuple_id)),
-            Err(_) => true,
-        }
+        self.is_open()
+            || self
+                .tuple_of(record)
+                .is_none_or(|tuple| self.holds_tuple(tuple))
     }
 
     pub(super) fn wrap(&self, query: Box<dyn Query>, columns: Columns) -> Box<dyn Query> {
@@ -471,10 +455,6 @@ impl Query for InScope {
             columns: Arc::clone(&self.columns),
         }))
     }
-
-    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
-        self.query.query_terms(visitor);
-    }
 }
 
 struct InScopeWeight {
@@ -485,9 +465,7 @@ struct InScopeWeight {
 
 impl Weight for InScopeWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
-        let columns = self.columns.get(&reader.segment_id()).ok_or_else(|| {
-            TantivyError::InternalError("text index segment has no fast fields".into())
-        })?;
+        let columns = segment_columns(&self.columns, reader)?;
         let extents = self
             .scope
             .boxes
@@ -508,13 +486,7 @@ impl Weight for InScopeWeight {
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
-        let mut scorer = self.scorer(reader, 1.0)?;
-        if scorer.seek(doc) != doc {
-            return Err(TantivyError::InvalidArgument(format!(
-                "Document #({doc}) does not match"
-            )));
-        }
-        Ok(Explanation::new("InScope", scorer.score()))
+        explain_match(self, reader, doc, "InScope")
     }
 }
 
@@ -541,19 +513,13 @@ impl InScopeScorer {
     }
 
     fn holds_record(&mut self, record: RowIndex) -> bool {
-        let tuple = match self.scope.pack.records().header(record) {
-            Ok(header) => match header.context {
-                Some(context) => context.tuple_id,
-                None => return true,
-            },
-            Err(_) => return true,
+        let Some(tuple) = self.scope.tuple_of(record) else {
+            return true;
         };
-        if let Some(&held) = self.held.get(&tuple) {
-            return held;
-        }
-        let held = self.scope.holds_tuple(tuple);
-        self.held.insert(tuple, held);
-        held
+        *self
+            .held
+            .entry(tuple)
+            .or_insert_with(|| self.scope.holds_tuple(tuple))
     }
 
     fn settle(&mut self) -> DocId {

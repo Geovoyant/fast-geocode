@@ -136,17 +136,19 @@ fn nearest_m(
     accept: impl Fn(usize) -> bool,
 ) -> Option<f64> {
     let mut best = None::<f64>;
-    for (peer, distance_2) in tree.nearest_neighbor_iter_with_distance_2([lon, lat]) {
-        if best.is_some_and(|best| distance_2 > degrees_within(lat, best).powi(2)) {
-            break;
-        }
-        if !accept(peer.data) {
-            continue;
-        }
-        let [peer_lon, peer_lat] = *peer.geom();
-        let metres = haversine_m(lon, lat, peer_lon, peer_lat);
-        if best.is_none_or(|best| metres < best) {
-            best = Some(metres);
+    for turned in whole_turns(lon) {
+        for (peer, distance_2) in tree.nearest_neighbor_iter_with_distance_2([turned, lat]) {
+            if best.is_some_and(|best| distance_2 > degrees_within(lat, best).powi(2)) {
+                break;
+            }
+            if !accept(peer.data) {
+                continue;
+            }
+            let [peer_lon, peer_lat] = *peer.geom();
+            let metres = haversine_m(lon, lat, peer_lon, peer_lat);
+            if best.is_none_or(|best| metres < best) {
+                best = Some(metres);
+            }
         }
     }
     best
@@ -159,12 +161,18 @@ fn nearer_than(
     accept: impl Fn(usize) -> bool,
 ) -> bool {
     let bound = degrees_within(lat, metres).powi(2);
-    tree.nearest_neighbor_iter_with_distance_2([lon, lat])
-        .take_while(|(_, distance_2)| *distance_2 <= bound)
-        .any(|(peer, _)| {
-            let [peer_lon, peer_lat] = *peer.geom();
-            accept(peer.data) && haversine_m(lon, lat, peer_lon, peer_lat) < metres
-        })
+    whole_turns(lon).into_iter().any(|turned| {
+        tree.nearest_neighbor_iter_with_distance_2([turned, lat])
+            .take_while(|(_, distance_2)| *distance_2 <= bound)
+            .any(|(peer, _)| {
+                let [peer_lon, peer_lat] = *peer.geom();
+                accept(peer.data) && haversine_m(lon, lat, peer_lon, peer_lat) < metres
+            })
+    })
+}
+
+pub(super) fn whole_turns(lon: f64) -> [f64; 3] {
+    [lon, lon + 360.0, lon - 360.0]
 }
 
 fn degrees_within(lat: f64, metres: f64) -> f64 {
@@ -216,6 +224,21 @@ mod tests {
         measure_reach(&mut dots, &names, &[], std::iter::empty()).unwrap();
         for dot in &dots {
             assert!((dot.reach_m - TENTH).abs() < 50.0, "{}", dot.reach_m);
+        }
+    }
+
+    #[test]
+    fn a_town_across_the_antimeridian_is_the_next_town() {
+        let mut dots = vec![
+            dot(1, [179.95, 0.0], 18),
+            dot(2, [-179.95, 0.0], 18),
+            dot(3, [179.0, 0.0], 18),
+        ];
+        let names = keys(&dots);
+        let votes = [vote("Town 1", [-179.97, 0.0])];
+        measure_reach(&mut dots, &names, &[], votes.into_iter()).unwrap();
+        for dot in &dots[..2] {
+            assert!((dot.reach_m - TENTH / 2.0).abs() < 50.0, "{}", dot.reach_m);
         }
     }
 

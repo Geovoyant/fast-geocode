@@ -5,14 +5,13 @@ use std::{
 };
 
 use rayon::prelude::*;
-use ring::digest::{Context as Sha256, SHA256};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
     builder::{
         osm::containment::{self, BoxOverlap},
-        places::overture::{cutline_polygons, encode_cutline},
+        places::overture::{cutline_polygons, encode_cutline, intersects},
         progress::Progress,
     },
     error::{Error, IoPathExt, Result},
@@ -22,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    Pin,
+    Bounds, Pin,
     block::{AtomBlock, CoordinateUse},
     fetch,
     frame::{self, FRAME_COLUMNS, FRAME_ROWS},
@@ -94,26 +93,18 @@ fn outlines(path: &Path) -> Result<(String, Vec<String>, Vec<Outline>)> {
         }
         ids.push(id.clone());
     }
-    let mut sha = Sha256::new(&SHA256);
-    sha.update(&bytes);
-    Ok((pinned::hex(sha), ids, shapes))
+    Ok((pinned::sha256_hex(&bytes), ids, shapes))
 }
 
 fn frame_bounds([row, column]: [u32; 2]) -> [f64; 4] {
-    let mut bounds = [180.0_f64, 90.0_f64, -180.0_f64, -90.0_f64];
-    for cell_row in row * FRAME_ROWS..(row + 1) * FRAME_ROWS {
-        for cell_column in [column * FRAME_COLUMNS, (column + 1) * FRAME_COLUMNS - 1] {
-            let [west, south, east, north] =
-                cell_box((cell_row << 16) | cell_column).map(locations::degrees);
-            bounds = [
-                bounds[0].min(west),
-                bounds[1].min(south),
-                bounds[2].max(east),
-                bounds[3].max(north),
-            ];
-        }
-    }
-    bounds
+    (row * FRAME_ROWS..(row + 1) * FRAME_ROWS)
+        .flat_map(|row| {
+            [column * FRAME_COLUMNS, (column + 1) * FRAME_COLUMNS - 1]
+                .map(|column| Bounds::cell((row << 16) | column))
+        })
+        .reduce(Bounds::union)
+        .expect("a frame has cells")
+        .array()
 }
 
 fn relation(outlines: &[&Outline], bounds: [f64; 4]) -> BoxOverlap {
@@ -126,13 +117,6 @@ fn relation(outlines: &[&Outline], bounds: [f64; 4]) -> BoxOverlap {
         }
     }
     best
-}
-
-fn overlaps_bounds(outline: &Outline, bounds: [f64; 4]) -> bool {
-    outline.bounds[0] <= bounds[2]
-        && bounds[0] <= outline.bounds[2]
-        && outline.bounds[1] <= bounds[3]
-        && bounds[1] <= outline.bounds[3]
 }
 
 fn block_counts(
@@ -157,15 +141,14 @@ fn block_counts(
             .or_default()
             .push(point);
     }
-    for code in codes.iter().flatten().filter(|code| code.contains('-')) {
-        let country = code
-            .split_once('-')
-            .map_or(code.as_str(), |(country, _)| country);
-        counts
-            .subdivisions
-            .entry(country.to_owned())
-            .or_default()
-            .insert(code.clone());
+    for code in codes.iter().flatten() {
+        if let Some((country, _)) = code.split_once('-') {
+            counts
+                .subdivisions
+                .entry(country.to_owned())
+                .or_default()
+                .insert(code.clone());
+        }
     }
     for frame in frames {
         let geometry = AtomBlock::decode_geometry(
@@ -177,7 +160,7 @@ fn block_counts(
         let mut near = vec![Vec::new(); regions];
         for outline in outlines
             .iter()
-            .filter(|outline| overlaps_bounds(outline, bounds))
+            .filter(|outline| intersects(&outline.bounds, &bounds))
         {
             near[outline.region].push(outline);
         }
@@ -191,10 +174,7 @@ fn block_counts(
         for ([first, last], areas) in geometry.cell_areas() {
             let mut held = BTreeSet::new();
             for area in areas {
-                let Some(codes) = codes.get(area as usize) else {
-                    return Err(Error::Decode("atom chain names a missing area row"));
-                };
-                held.extend(codes.iter().map(String::as_str));
+                held.extend(codes[area as usize].iter().map(String::as_str));
             }
             if held.is_empty() {
                 continue;
@@ -247,7 +227,7 @@ pub(super) fn cover(
     for (code, points) in &total.points {
         for outline in &outlines {
             if points.iter().any(|&[lon, lat]| {
-                overlaps_bounds(outline, [lon, lat, lon, lat])
+                intersects(&outline.bounds, &[lon, lat, lon, lat])
                     && containment::covers(&outline.shape, lon, lat)
             }) {
                 held[outline.region].points.insert(code.clone());

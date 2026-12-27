@@ -5,7 +5,6 @@ use std::{
 
 use tantivy::{
     DocAddress, Searcher,
-    columnar::StrColumn,
     index::SegmentId,
     query::{BooleanQuery, EnableScoring, Query},
 };
@@ -29,6 +28,7 @@ use crate::{
     },
     spatial_index,
     text_index::{base_house_number, street_search_text},
+    util::geo::longitude_delta,
 };
 
 pub(super) struct Estimator<'a> {
@@ -298,9 +298,6 @@ impl Estimator<'_> {
         higher: &[Neighbour],
         setback_m: f64,
     ) -> Result<Option<TextSearchHit>> {
-        if lower.is_empty() {
-            return Ok(None);
-        }
         let parity = |neighbour: &Neighbour| neighbour.number % 2 == number % 2;
         let mut pairs = lower
             .iter()
@@ -341,8 +338,9 @@ impl Estimator<'_> {
                 continue;
             }
             let fraction = f64::from(number - low.number) / f64::from(high.number - low.number);
+            let lon = low.point[0] + fraction * longitude_delta(low.point[0], high.point[0]);
             let point = [
-                low.point[0] + fraction * (high.point[0] - low.point[0]),
+                longitude_delta(0.0, lon),
                 low.point[1] + fraction * (high.point[1] - low.point[1]),
             ];
             if self.on_road(point, &low.street, setback_m)? {
@@ -363,26 +361,8 @@ impl Estimator<'_> {
         let mut lower = Vec::new();
         let mut higher = Vec::new();
         for doc in docs {
-            let columns = segment_columns(self.columns, searcher, doc.segment_ord)?;
-            let postcodes = |column: &Option<StrColumn>| -> Result<Vec<String>> {
-                let Some(column) = column else {
-                    return Ok(Vec::new());
-                };
-                let mut postcodes = Vec::new();
-                for ord in column.term_ords(doc.doc_id) {
-                    let mut postcode = String::new();
-                    if column.ord_to_str(ord, &mut postcode)? {
-                        postcodes.push(postcode);
-                    }
-                }
-                Ok(postcodes)
-            };
-            let postcode_agreement = ranking.postcode.rank_of(
-                &postcodes(&columns.rank_postcode)?,
-                postcodes(&columns.area_postcode)?
-                    .first()
-                    .map(String::as_str),
-            );
+            let columns = segment_columns(self.columns, searcher.segment_reader(doc.segment_ord))?;
+            let postcode_agreement = columns.postcode_agreement(doc.doc_id, &ranking.postcode)?;
             let mut consider = |record_id: RowIndex, stated: &str| {
                 if !inside(record_id) {
                     return;

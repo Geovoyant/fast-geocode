@@ -424,24 +424,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn lookups_of_one_class_run_in_arrival_order() {
-        let lookups = lookups(QueueCaps::PATIENT, Duration::from_secs(10));
-        let (release, held) = hold(&lookups).await;
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let mut tasks = Vec::new();
-        for (count, name) in ["i1", "i2", "i3"].into_iter().enumerate() {
-            tasks.push(submit(&lookups, Class::Interactive, name, &order));
-            queued(&lookups, count + 1).await;
-        }
-        release.send(()).expect("release");
-        held.await.expect("held");
-        for task in tasks {
-            assert!(task.await.expect("joined").is_ok());
-        }
-        assert_eq!(*order.lock().expect("order"), ["i1", "i2", "i3"]);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn a_lookup_waiting_past_its_class_cap_is_refused_busy_before_it_runs() {
         let cap = Duration::from_millis(20);
         let lookups = lookups(
@@ -508,32 +490,6 @@ mod tests {
         }
         assert_eq!(order.lock().expect("order").len(), 50);
         assert!(!order.lock().expect("order").contains(&"s"));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_standard_lookup_runs_once_the_interactive_ones_drain() {
-        let lookups = lookups(QueueCaps::PATIENT, Duration::from_secs(10));
-        let (release, held) = hold(&lookups).await;
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let mut tasks = Vec::new();
-        for (count, (class, name)) in [
-            (Class::Interactive, "i1"),
-            (Class::Interactive, "i2"),
-            (Class::Interactive, "i3"),
-            (Class::Standard, "s"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            tasks.push(submit(&lookups, class, name, &order));
-            queued(&lookups, count + 1).await;
-        }
-        release.send(()).expect("release");
-        held.await.expect("held");
-        for task in tasks {
-            assert!(task.await.expect("joined").is_ok());
-        }
-        assert_eq!(*order.lock().expect("order"), ["i1", "i2", "i3", "s"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

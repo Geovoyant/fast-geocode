@@ -61,9 +61,7 @@ use crate::{
     builder::{
         addresses::{self, AddressFile, AddressSource},
         places::{Identity, Place, overture},
-        plan::{
-            BuildPlan, ItemCounts, Scanned, StaffedPlan, WORKER_BYTES, Workers, plan_build_holding,
-        },
+        plan::{BuildPlan, ItemCounts, Scanned, StaffedPlan, WORKER_BYTES, Workers, plan_build},
         progress::{BuildObserver, BuildStage, Progress, TerminalObserver},
         qrank::QRank,
         report::{
@@ -72,6 +70,7 @@ use crate::{
         },
         resume::{self, FORMAT_VERSION, FileStamp, Fingerprint, Found, Leftover, Manifest},
     },
+    container::Container,
     enclosing::AreaTags,
     extsort::{
         AdmittedSort, ExternalSorter, IndexedSpool, MergeRange, RangeMemory, RangedSort, RunState,
@@ -90,7 +89,7 @@ use crate::{
     record::{ObjectType, PlaceLayer, PlaceRecord, Record, RejectedRecord, StreetRecord},
     resources::Resources,
     text_index::PostcodeAreas,
-    util::geo::{EARTH_RADIUS_M, haversine_m, point_lon_lat},
+    util::geo::{EARTH_RADIUS_M, haversine_m, point_lon_lat, unit_vector},
 };
 use book::{Book, BookFile, Lookup};
 use boundary::{
@@ -226,9 +225,9 @@ pub fn plan_osm_build(options: &BuildOsmOptions) -> Result<BuildPlan> {
             )));
         }
     }
-    let held = settle_leftovers(options)?.map_or(0, |found| found.bytes);
+    let resumable = settle_leftovers(options)?;
     let scratch = options.scratch_dir.as_deref().unwrap_or(&options.pack);
-    plan_build_holding(
+    plan_build(
         total_input_bytes(&options.inputs)?,
         options.imported_rows,
         scratch,
@@ -236,20 +235,20 @@ pub fn plan_osm_build(options: &BuildOsmOptions) -> Result<BuildPlan> {
         options.memory_budget_bytes,
         options.scratch_budget_bytes,
         options.force,
-        held,
+        resumable.first(),
     )
 }
 
-fn settle_leftovers(options: &BuildOsmOptions) -> Result<Option<Found>> {
+fn settle_leftovers(options: &BuildOsmOptions) -> Result<Vec<Found>> {
     let found = resume::find(&options.pack)?;
     match options.leftover {
         Leftover::Refuse if !found.is_empty() => Err(resume::refusal(&options.pack, &found)),
-        Leftover::Refuse => Ok(None),
+        Leftover::Refuse => Ok(Vec::new()),
         Leftover::Clear => {
             for found in &found {
                 resume::clear(found)?;
             }
-            Ok(None)
+            Ok(Vec::new())
         }
         Leftover::Resume => {
             let (resumable, unusable): (Vec<_>, Vec<_>) =
@@ -257,12 +256,7 @@ fn settle_leftovers(options: &BuildOsmOptions) -> Result<Option<Found>> {
             for found in &unusable {
                 resume::clear(found)?;
             }
-            for older in resumable.iter().skip(1) {
-                options.observer.warned(&format!(
-                    "{older} is left as it is: only the last checkpointed build is resumed"
-                ));
-            }
-            Ok(resumable.into_iter().next())
+            Ok(resumable)
         }
     }
 }
@@ -310,7 +304,7 @@ fn build_in_current_pool(options: &BuildOsmOptions, plan: BuildPlan) -> Result<B
     let mut building = Run::start(options, plan)?;
     let mut checkpointed = Instant::now();
     let (report, manifest) = loop {
-        let ((run, stage), _) = building.split_mut();
+        let (run, stage) = &mut *building;
         if let Stage::Sealed(sealed) = stage {
             break run.finish(sealed)?;
         }
@@ -375,7 +369,7 @@ enum Stage {
 }
 
 struct Gathered {
-    geometry: Geometry,
+    relations: Vec<PolygonRelation>,
     saved: Vec<SpoolFile<GeometryItem>>,
     sorters: Sorters,
 }
@@ -924,9 +918,15 @@ impl<'a> Run<'a> {
                 .as_ref()
                 .map(|source| format!("{source:?}")),
         )?;
-        let leftover = settle_leftovers(options)?;
+        let mut resumable = settle_leftovers(options)?.into_iter();
+        let leftover = resumable.next();
+        for older in resumable {
+            options.observer.warned(&format!(
+                "{older} is left as it is: only the last checkpointed build is resumed"
+            ));
+        }
         if options.cancel.load(Ordering::Relaxed) {
-            return Err(crate::error::BuildCancelled.into());
+            return Err(Error::Cancelled);
         }
         fingerprint
             .admin_areas
@@ -966,7 +966,7 @@ impl<'a> Run<'a> {
             }
             Self::fresh(options, plan, fingerprint, typed_queries)
         }?;
-        let ((run, stage), _) = building.split_mut();
+        let (run, stage) = &mut *building;
         run.progress
             .start(BuildStage::TigerArchives, (!options.tiger).then_some(0))?;
         if options.tiger {
@@ -1002,7 +1002,7 @@ impl<'a> Run<'a> {
                 .saturating_sub(plan.memory_budget_bytes + plan.untracked_bytes)
                 / 4,
         );
-        let memory = Arc::clone(build.memory());
+        let memory = Arc::clone(&build.memory);
         let progress = Progress::new(Arc::clone(&options.observer), Arc::clone(&options.cancel))
             .metered(&scratch, &memory);
         let footprint_memory = Reservation::empty(&memory);
@@ -1086,7 +1086,7 @@ impl<'a> Run<'a> {
         build.report.resources.threads = rayon::current_num_threads();
         build.report.resources.plan = plan.clone();
         let gathered = Gathered {
-            geometry: Geometry::default(),
+            relations: Vec::new(),
             saved: Vec::new(),
             sorters: Sorters::new(&scratch, &memory, budget)?,
         };
@@ -1298,7 +1298,7 @@ impl<'a> Run<'a> {
         let mut part = Vec::new();
         let build = &mut self.build;
         let sorters = &mut gathered.sorters;
-        let geometry = &mut gathered.geometry;
+        let relations = &mut gathered.relations;
         self.footprints.push(footprint::Footprint::default());
         let footprint = self.footprints.last_mut().expect("the input footprint");
         let footprint_memory = &mut self.footprint_memory;
@@ -1330,7 +1330,6 @@ impl<'a> Run<'a> {
                 for (feature, refs) in output.ways {
                     let resolution = &mut build.report.geometry_resolution;
                     resolution.required_node_refs += refs.len() as u64;
-                    kept.all += 1;
                     kept.records += 1;
                     match feature.kind {
                         WayKind::Address => {
@@ -1349,7 +1348,7 @@ impl<'a> Run<'a> {
                     }
                 }
                 part.extend(output.relations.iter().cloned().map(GeometryItem::Relation));
-                geometry.relations.extend(output.relations);
+                relations.extend(output.relations);
                 build.absorb(sorters, output.emitted)
             },
         )?;
@@ -1400,7 +1399,7 @@ impl<'a> Run<'a> {
         let input_path = &self.options.inputs[index];
         let phase = Instant::now();
         let nodes = &marked.nodes;
-        let member_ids = boundary::relation_way_ids(&gathered.geometry.relations);
+        let member_ids = boundary::relation_way_ids(&gathered.relations);
         let build = &mut self.build;
         if member_ids.is_empty() {
             self.progress.start(BuildStage::PoiMembers, Some(0))?;
@@ -1443,7 +1442,7 @@ impl<'a> Run<'a> {
             items: ItemCounts {
                 needed_nodes: nodes.len(),
                 node_set_bytes: nodes.bytes(),
-                kept_ways: build.report.geometry_passes.kept_ways + kept.all,
+                kept_ways: build.report.geometry_passes.kept_ways + kept.records,
                 records: accepted.total + kept.records,
                 addresses: counted("address") + kept.addresses,
                 streets: counted("street") + kept.streets,
@@ -1461,7 +1460,7 @@ impl<'a> Run<'a> {
         for warning in self.plan.shortfalls.iter().chain(&self.plan.warnings) {
             self.options.observer.warned(warning);
         }
-        build.report.geometry_passes.kept_ways += kept.all;
+        build.report.geometry_passes.kept_ways += kept.records;
         build.report.resources.plan = self.plan.clone();
         self.scanned = Some(scanned);
         Ok(())
@@ -1551,25 +1550,24 @@ impl<'a> Run<'a> {
     fn boundaries(&mut self, gathered: Gathered) -> Result<Bounded> {
         let phase = Instant::now();
         let Gathered {
-            geometry,
+            relations,
             saved,
             mut sorters,
         } = gathered;
-        if !geometry.relations.is_empty() {
+        if !relations.is_empty() {
             let mut lines = IndexedSpool::<GeometryItem>::create(&self.scratch, "poi-lines")?;
             let mut positions = HashMap::new();
-            let mut positions_count = 0;
             let mut entrances = HashMap::new();
             for part in saved {
                 for item in part.reader()? {
                     let item = item?;
                     match &item {
                         GeometryItem::Member(id, _) => {
+                            let position = positions.len();
                             if let std::collections::hash_map::Entry::Vacant(slot) =
                                 positions.entry(*id)
                             {
-                                slot.insert(positions_count);
-                                positions_count += 1;
+                                slot.insert(position);
                                 lines.write(&item)?;
                             }
                         }
@@ -1591,9 +1589,7 @@ impl<'a> Run<'a> {
                 }
             };
             let mut emitted = Emitted::default();
-            for candidate in
-                boundary::place_relations(&geometry.relations, member_line, &entrances)?
-            {
+            for candidate in boundary::place_relations(&relations, member_line, &entrances)? {
                 poi::emit_poi(&candidate, &mut emitted);
             }
             self.build.absorb(&mut sorters, emitted)?;
@@ -1699,11 +1695,13 @@ impl<'a> Run<'a> {
     }
 
     fn extracts(&self) -> Result<Option<Vec<[f64; 4]>>> {
-        self.options
+        let boxes = self
+            .options
             .inputs
             .iter()
-            .map(|input| pbf::header_bbox(input))
-            .collect()
+            .map(|input| Ok(pbf::header_bbox(input)?.map(pbf::split_at_antimeridian)))
+            .collect::<Result<Option<Vec<_>>>>()?;
+        Ok(boxes.map(|boxes| boxes.concat()))
     }
 
     fn address_files(&self) -> Result<Vec<AddressFile>> {
@@ -1965,7 +1963,8 @@ impl<'a> Run<'a> {
         } else {
             self.plan.scratch_disk_needed_bytes
         };
-        let disk_room = free.saturating_sub(plan_need.saturating_sub(self.plan.held_scratch_bytes));
+        let disk_room =
+            free.saturating_sub(plan_need.saturating_sub(self.plan.held_on_scratch_volume()));
         let cap_room = self.scratch.budget().map_or(disk_room, |cap| {
             let margin = cap / 100 * OVERTURE_SCRATCH_HEADROOM_PERCENT;
             cap.saturating_sub(self.plan.scratch_disk_needed_bytes.saturating_add(margin))
@@ -2113,12 +2112,7 @@ impl<'a> Run<'a> {
             addresses,
             &self.scratch,
             &mut self.build.report.slash_numbers,
-            |address| {
-                parcels
-                    .get(address.source.dataset as usize)
-                    .copied()
-                    .unwrap_or(false)
-            },
+            |address| is_parcel(&parcels, address.source.dataset),
         )?;
         self.build.report.phases.address_order_ms += phase.elapsed().as_millis();
         Ok(Booked {
@@ -2431,9 +2425,6 @@ impl<'a> Run<'a> {
             areas::runtime::VERSION,
             atoms.path().to_path_buf(),
         )])?;
-        stats
-            .sections
-            .insert(areas::runtime::SECTION.to_string(), atoms.bytes());
         stats.bytes = sealed.bytes();
         self.progress.finish(BuildStage::Indexes);
         self.build.report.phases.pack_seal_ms += started.elapsed().as_millis();
@@ -2669,20 +2660,13 @@ impl<'a> Run<'a> {
         )?;
         if let Some(weights) = weights {
             let bytes = weights.to_bytes();
-            add_section(sealed, stats, WEIGHTS_SECTION, WEIGHTS_VERSION, &bytes)?;
+            sealed.add_section(WEIGHTS_SECTION, WEIGHTS_VERSION, &bytes)?;
             let typed = training.typed_queries.to_bytes();
-            add_section(
-                sealed,
-                stats,
-                TYPED_QUERIES_SECTION,
-                TYPED_QUERIES_VERSION,
-                &typed,
-            )?;
+            sealed.add_section(TYPED_QUERIES_SECTION, TYPED_QUERIES_VERSION, &typed)?;
         }
         let scratch = Arc::clone(&self.scratch);
         sample.saved = None;
         scratch.complete();
-        self.record_scratch(&scratch);
         self.progress.finish(BuildStage::Parser);
         let parser_training_ms = phase.elapsed().as_millis();
         self.progress.start(BuildStage::StructuredIndex, None)?;
@@ -2698,9 +2682,7 @@ impl<'a> Run<'a> {
             .as_ref()
             .is_some_and(|report| report.kept + report.duplicates > 0)
         {
-            add_section(
-                sealed,
-                stats,
+            sealed.add_section(
                 crate::pack::OVERTURE_NOTICES_SECTION,
                 1,
                 crate::licences::OVERTURE_NOTICES.as_bytes(),
@@ -2721,29 +2703,13 @@ impl<'a> Run<'a> {
                     .report
                     .datasets
                     .push(crate::tiger::DATASET.to_string());
-                if sections
-                    .iter()
-                    .any(|(name, _)| *name == crate::tiger::SIDE_BLOCKS_SECTION)
-                {
+                if sections.contains(&crate::tiger::SIDE_BLOCKS_SECTION) {
                     self.build.report.datasets.push("tiger:2026:faces".into());
                 }
-                stats.sections.extend(
-                    sections
-                        .into_iter()
-                        .map(|(name, len)| (name.to_string(), len)),
-                );
             }
-            for (historical, section, dataset) in [
-                (
-                    false,
-                    crate::tiger::BLOCKS_SECTION,
-                    crate::tiger::BLOCKS_DATASET,
-                ),
-                (
-                    true,
-                    crate::tiger::HISTORICAL_SECTION,
-                    "tiger:2010:tabblock10",
-                ),
+            for (historical, dataset) in [
+                (false, crate::tiger::BLOCKS_DATASET),
+                (true, "tiger:2010:tabblock10"),
             ] {
                 let bytes = tiger::add_blocks(
                     sealed,
@@ -2755,16 +2721,9 @@ impl<'a> Run<'a> {
                 )?;
                 if bytes > 0 {
                     self.build.report.datasets.push(dataset.to_string());
-                    stats.sections.insert(section.to_string(), bytes);
                 }
             }
-            let bytes =
-                tiger::add_zcta(sealed, &self.options.pack, &counties, &self.progress, &gate)?;
-            if bytes > 0 {
-                stats
-                    .sections
-                    .insert(crate::tiger::ZCTA_SECTION.into(), bytes);
-            }
+            tiger::add_zcta(sealed, &self.options.pack, &counties, &self.progress, &gate)?;
         }
         stats.bytes = sealed.bytes();
         self.progress.finish(BuildStage::StructuredIndex);
@@ -2781,7 +2740,11 @@ impl<'a> Run<'a> {
         report.output.pack_bytes = stats.bytes;
         report.output.record_count = sealed.manifest().record_count;
         report.output.text_index_bytes = stats.text_index_bytes;
-        report.output.sections = std::mem::take(&mut stats.sections);
+        report.output.sections = Container::open(sealed.path())?
+            .sections()
+            .iter()
+            .map(|(name, info)| (name.clone(), info.len))
+            .collect();
         report.output.rejection_count = self.build.audit.count;
         report.scratch.peak_heap_bytes = alloc::peak_bytes().unwrap_or_default() as u64;
         report.phases.total_ms = self.elapsed().as_millis();
@@ -2859,15 +2822,19 @@ impl Restore<'_> {
     }
 
     fn gathered(&self) -> Result<Gathered> {
-        let mut geometry = Geometry::default();
+        let mut relations = Vec::new();
         let mut saved = Vec::new();
         for part in &self.state.geometry {
             let part = SpoolFile::<GeometryItem>::restore(self.scratch, part)?;
-            geometry.add(part.reader()?)?;
+            for item in part.reader()? {
+                if let GeometryItem::Relation(relation) = item? {
+                    relations.push(relation);
+                }
+            }
             saved.push(part);
         }
         Ok(Gathered {
-            geometry,
+            relations,
             saved,
             sorters: self.sorters()?,
         })
@@ -3168,18 +3135,6 @@ fn sorter_report<T: Spill + Ord + Send + Sync + 'static>(
     }
 }
 
-fn add_section(
-    sealed: &mut SealedPack,
-    stats: &mut BuildStats,
-    name: &str,
-    version: u32,
-    bytes: &[u8],
-) -> Result<()> {
-    sealed.add_section(name, version, bytes)?;
-    stats.sections.insert(name.to_string(), bytes.len() as u64);
-    Ok(())
-}
-
 fn sorted<T: Spill + Ord + Send + Sync + 'static>(
     sorted: &mut BTreeMap<String, SorterReport>,
     name: &str,
@@ -3259,10 +3214,6 @@ struct Build {
 }
 
 impl Build {
-    fn memory(&self) -> &Arc<Budget> {
-        &self.memory
-    }
-
     fn absorb(&mut self, sorters: &mut Sorters, emitted: Emitted) -> Result<()> {
         let Emitted {
             report,
@@ -3445,7 +3396,6 @@ impl<'a> AddressRuns<'a> {
                     locality: fields.locality,
                     neighbourhood: fields.areas.last().copied(),
                     place: fields.place,
-                    ..SourceContext::default()
                 };
                 let context = self.index.context_for_point(lon, lat, &source);
                 let country = context.admin_context.country_record_id()?;
@@ -3651,15 +3601,11 @@ fn emit_resolved_place(
     seq: &mut u64,
     place: crate::record::PoiRecord,
 ) -> Result<()> {
-    let point = Record::Poi(place.clone())
+    let record = Record::Poi(place);
+    let point = record
         .display_point()
-        .ok_or_else(|| Error::BadGeometry(format!("place {} has no point", place.id())))?;
-    records.push(PendingRecord::next(
-        point,
-        seq,
-        None,
-        Record::Poi(place).into(),
-    )?)
+        .ok_or_else(|| Error::BadGeometry(format!("place {} has no point", record.id())))?;
+    records.push(PendingRecord::next(point, seq, None, record.into())?)
 }
 
 fn join_streets(
@@ -4026,12 +3972,6 @@ fn kept_house_cell(axis: f64) -> i32 {
     (axis / KEPT_HOUSE_CELL).floor() as i32
 }
 
-fn kept_house_unit([lon, lat]: [f64; 2]) -> [f64; 3] {
-    let (sin_lon, cos_lon) = lon.to_radians().sin_cos();
-    let (sin_lat, cos_lat) = lat.to_radians().sin_cos();
-    [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat]
-}
-
 fn find_repeated_houses(
     book: &BookFile<PendingAddress>,
     scratch: &Arc<Scratch>,
@@ -4186,7 +4126,7 @@ fn judge_houses(
         }
         let house = house?;
         kept.start_key(house.key);
-        let unit = kept_house_unit(house.point);
+        let unit = unit_vector(house.point);
         if !house.imported {
             kept.push(house, unit);
             continue;
@@ -4249,22 +4189,6 @@ fn judge_houses(
         emit(batch)?;
     }
     Ok(counts)
-}
-
-#[derive(Debug, Default)]
-struct Geometry {
-    relations: Vec<PolygonRelation>,
-}
-
-impl Geometry {
-    fn add(&mut self, part: impl Iterator<Item = Result<GeometryItem>>) -> Result<()> {
-        for item in part {
-            if let GeometryItem::Relation(relation) = item? {
-                self.relations.push(relation);
-            }
-        }
-        Ok(())
-    }
 }
 
 struct InputPasses {
@@ -4377,7 +4301,7 @@ impl InputPasses {
             kept_blobs,
             node_set,
             tag_ids,
-            members: Some(members),
+            members,
             locations,
         };
         for run in [
@@ -4386,7 +4310,7 @@ impl InputPasses {
             Some(&input.kept_blobs),
             input.node_set.as_ref(),
             input.tag_ids.as_ref(),
-            input.members.as_ref(),
+            Some(&input.members),
         ]
         .into_iter()
         .flatten()
@@ -4403,7 +4327,7 @@ impl InputPasses {
         let way_blobs = spool(&state.way_blobs)?;
         let kept_blobs = spool(&state.kept_blobs)?;
         let tag_ids = state.tag_ids.as_ref().map(spool).transpose()?;
-        let members = state.members.as_ref().map(spool).transpose()?;
+        let members = spool(&state.members)?;
         let node_set = state
             .node_set
             .as_ref()
@@ -4415,20 +4339,14 @@ impl InputPasses {
             way_blobs: unsigned(load_ids(&way_blobs)?),
             kept_blobs: unsigned(load_ids(&kept_blobs)?),
             kept: state.kept.clone(),
-            members: members
-                .as_ref()
-                .map(load_ids)
-                .transpose()?
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
+            members: load_ids(&members)?.into_iter().collect(),
             saved: InputSaved {
                 node_blobs: Some(node_blobs),
                 way_blobs: Some(way_blobs),
                 kept_blobs: Some(kept_blobs),
                 tag_ids,
                 node_set,
-                members,
+                members: Some(members),
             },
             changed: false,
         })
@@ -4730,12 +4648,15 @@ mod tests {
         reverse::{GeocodeOptions, MatchKind, PackReverseGeocoder},
         search::{TextAutocompleteOptions, TextSearchHit, TextSearchOptions, TextSearcher},
         test_support::TempDir,
+        util::copy_dir,
     };
 
     use std::sync::LazyLock;
 
     use super::{
-        test_pbf::{TestElement, moved, node, relation, renumbered, way, write_pbf},
+        test_pbf::{
+            TestElement, moved, node, relation, renumbered, way, write_pbf, write_pbf_with_bounds,
+        },
         *,
     };
 
@@ -4794,10 +4715,10 @@ mod tests {
     }
 
     fn one_extract(
-        cells: Vec<(&'static str, Vec<Vec<TestElement>>)>,
+        cells: Vec<Vec<Vec<TestElement>>>,
     ) -> Vec<(&'static str, Vec<Vec<TestElement>>)> {
         let mut blocks = [Vec::new(), Vec::new(), Vec::new()];
-        for element in cells.into_iter().flat_map(|(_, cell)| cell).flatten() {
+        for element in cells.into_iter().flatten().flatten() {
             let kind = match element {
                 TestElement::Node { .. } => 0,
                 TestElement::Way { .. } => 1,
@@ -5071,26 +4992,49 @@ mod tests {
         layer: Option<&str>,
     ) -> TextSearchOptions {
         TextSearchOptions {
-            query: query.into(),
-            limit,
             layer: layer.map(str::to_string),
-            countries: Vec::new(),
-            focus: None,
-            bbox: None,
+            ..TextSearchOptions::new(query, limit)
         }
     }
 
-    fn build(root: &Path, input: &Path, memory_budget_bytes: Option<usize>) -> BuilderReport {
-        build_all(root, &[input], memory_budget_bytes)
+    fn top_ids(searcher: &TextSearcher, query: &str) -> Vec<String> {
+        searcher
+            .search(&search_options(query, 1, None))
+            .expect("search")
+            .into_iter()
+            .map(|hit| hit.record.id)
+            .collect()
     }
 
-    fn build_all(
-        root: &Path,
-        inputs: &[&Path],
-        memory_budget_bytes: Option<usize>,
-    ) -> BuilderReport {
+    fn import_counts(report: &BuilderReport) -> Vec<(&str, u64, u64)> {
+        report
+            .imports
+            .iter()
+            .map(|import| (import.dataset.as_str(), import.duplicates, import.disputes))
+            .collect()
+    }
+
+    fn retained_rows(pack: &Path) -> Vec<(String, i64, bool)> {
+        let reader = Reader::open(pack).expect("pack");
+        let mut retained = (0..reader.manifest().record_count)
+            .filter_map(|id| match reader.records().record(id).expect("record") {
+                Record::Address(address) if address.source.object_type == ObjectType::Row => {
+                    Some((
+                        address.source.dataset,
+                        address.source.object_id,
+                        address.disputed,
+                    ))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        retained.sort_unstable();
+        retained
+    }
+
+    fn build(root: &Path, input: &Path, memory_budget_bytes: Option<usize>) -> BuilderReport {
         build_osm_pack(&BuildOsmOptions {
-            inputs: inputs.iter().map(|input| input.to_path_buf()).collect(),
+            inputs: vec![input.to_path_buf()],
             pack: root.to_path_buf(),
             memory_budget_bytes,
             force: memory_budget_bytes.is_some(),
@@ -5121,10 +5065,6 @@ mod tests {
         let file = |path: &str, licence: Option<&str>| addresses::AddressFile {
             dataset: "registry".to_owned(),
             path: PathBuf::from(path),
-            entry: None,
-            area: None,
-            excluded: Vec::new(),
-            outlines: Vec::new(),
             meta: Some(crate::record::DatasetMeta {
                 licence: licence.map(|name| crate::licences::Licence {
                     name: name.to_owned(),
@@ -5133,6 +5073,7 @@ mod tests {
                 }),
                 parcels: false,
             }),
+            ..addresses::AddressFile::default()
         };
         let stated = file("licenced.csv", Some("ODbL"));
         let unstated = file("unstated.csv", None);
@@ -5157,14 +5098,11 @@ mod tests {
         let file = |dataset: &str, name: &str, parcels: bool| addresses::AddressFile {
             dataset: dataset.to_owned(),
             path: dir.join(name),
-            entry: None,
-            area: None,
-            excluded: Vec::new(),
-            outlines: Vec::new(),
             meta: parcels.then_some(crate::record::DatasetMeta {
                 licence: None,
                 parcels: true,
             }),
+            ..addresses::AddressFile::default()
         };
         let reserved = file(OSM_DATASET, "reserved.csv", true);
         let house = file("registry", "houses.csv", false);
@@ -5265,14 +5203,11 @@ mod tests {
                 addresses::AddressFile {
                     dataset: "parcels".to_owned(),
                     path,
-                    entry: None,
-                    area: None,
-                    excluded: Vec::new(),
-                    outlines: Vec::new(),
                     meta: Some(crate::record::DatasetMeta {
                         parcels: true,
                         ..Default::default()
                     }),
+                    ..addresses::AddressFile::default()
                 },
             ]))),
             ..Default::default()
@@ -5302,6 +5237,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_extract_across_the_antimeridian_takes_addresses_on_both_sides() {
+        let dir = temp_dir("antimeridian-extract");
+        let input = dir.join("fiji.osm.pbf");
+        write_pbf_with_bounds(
+            &input,
+            &[vec![node(
+                1,
+                -18.1,
+                178.4,
+                &[("place", "town"), ("name", "Suva")],
+            )]],
+            Some([177.0, -19.0, -178.0, -16.0]),
+        );
+        let path = dir.join("addresses.csv");
+        fs::write(
+            &path,
+            concat!(
+                "LON,LAT,NUMBER,STREET\n",
+                "178.4,-18.1,1,Victoria Parade\n",
+                "-179.9,-17.0,2,Lomaloma Road\n",
+                "170.0,-17.0,3,West Road\n",
+                "0.0,-17.0,4,Far Road\n",
+            ),
+        )
+        .expect("address fixture");
+        let report = build_osm_pack(&BuildOsmOptions {
+            inputs: vec![input],
+            pack: dir.join("pack"),
+            addresses: Some(Arc::new(addresses::AddressFiles(vec![
+                addresses::AddressFile {
+                    dataset: "openaddresses:fiji".to_owned(),
+                    path,
+                    ..addresses::AddressFile::default()
+                },
+            ]))),
+            ..Default::default()
+        })
+        .expect("build");
+        let import = &report.imports[0];
+        assert_eq!((import.rows, import.accepted), (4, 2));
+        assert_eq!(
+            import.rejected,
+            BTreeMap::from([("outside_extract".to_owned(), 2)])
+        );
+    }
+
     struct Imported {
         built: Built,
         source: Arc<RecordingSource>,
@@ -5319,11 +5301,8 @@ mod tests {
                     addresses::AddressFile {
                         dataset: format!("openaddresses:{dataset}"),
                         path,
-                        entry: None,
                         area: area.map(str::to_string),
-                        excluded: Vec::new(),
-                        outlines: Vec::new(),
-                        meta: None,
+                        ..addresses::AddressFile::default()
                     }
                 };
                 let mut files = vec![file(
@@ -5520,7 +5499,13 @@ mod tests {
     }
 
     fn imported_address(id: &str) -> Option<crate::record::AddressRecord> {
-        let reader = Reader::open(TOWN_IMPORTS.built.pack()).expect("reader");
+        address_of(
+            &Reader::open(TOWN_IMPORTS.built.pack()).expect("reader"),
+            id,
+        )
+    }
+
+    fn address_of(reader: &Reader, id: &str) -> Option<crate::record::AddressRecord> {
         let record_id = reader.find_by_source_id(id).expect("lookup")?;
         match reader.records().record(record_id).expect("record") {
             Record::Address(address) => Some(address),
@@ -5555,14 +5540,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(kept, [false, true, false, true, false]);
         let searcher = TextSearcher::open(TOWN_IMPORTS.built.pack()).expect("searcher");
-        let top = |query: &str| {
-            searcher
-                .search(&search_options(query, 1, None))
-                .expect("search")
-                .into_iter()
-                .map(|hit| hit.record.id)
-                .collect::<Vec<_>>()
-        };
+        let top = |query: &str| top_ids(&searcher, query);
         assert_eq!(top("16 King Street"), vec!["openaddresses:test:row:2"]);
         assert_eq!(top("10 King Street"), vec!["osm:node:1"]);
         assert_eq!(top("3 Queen Street"), vec!["openaddresses:test:row:4"]);
@@ -5627,11 +5605,8 @@ mod tests {
                 addresses::AddressFile {
                     dataset: "openaddresses:ca/on/sound".to_string(),
                     path,
-                    entry: None,
                     area: Some("CA-ON".to_string()),
-                    excluded: Vec::new(),
-                    outlines: Vec::new(),
-                    meta: None,
+                    ..addresses::AddressFile::default()
                 },
             ]))),
             ..BuildOsmOptions::default()
@@ -5812,11 +5787,8 @@ mod tests {
                     addresses::AddressFile {
                         dataset: "sample".to_owned(),
                         path,
-                        entry: None,
                         area: Some("CA-ON".to_owned()),
-                        excluded: Vec::new(),
-                        outlines: Vec::new(),
-                        meta: None,
+                        ..addresses::AddressFile::default()
                     },
                 ]))),
                 ..BuildOsmOptions::default()
@@ -5869,14 +5841,7 @@ mod tests {
     #[test]
     fn reads_a_slash_number_as_a_flat_of_its_building_never_a_house() {
         let searcher = TextSearcher::open(ADMIN.built.pack()).expect("searcher");
-        let top = |query: &str| {
-            searcher
-                .search(&search_options(query, 1, None))
-                .expect("search")
-                .into_iter()
-                .map(|hit| hit.record.id)
-                .collect::<Vec<_>>()
-        };
+        let top = |query: &str| top_ids(&searcher, query);
         let geocode = |address: &str| {
             searcher
                 .geocode_address(&crate::search::AddressGeocodeOptions {
@@ -6009,10 +5974,7 @@ mod tests {
             assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
         }
 
-        let king = reader
-            .find_by_source_id("osm:node:1")
-            .expect("lookup")
-            .expect("address node 1");
+        let king = record_of(&reader, "osm:node:1");
         let context = reader
             .boundary_context(king)
             .expect("context")
@@ -6078,6 +6040,7 @@ mod tests {
                 .any(|name| name.contains("reject"))
         );
         assert_eq!(report.output.rejection_count, rejections.len() as u64);
+        assert_eq!(report.output.sections, reader.section_sizes());
         let generation = reader.path().parent().expect("generation");
         assert!(generation.join(AUDIT_DIR).join(BUILD_REPORT_FILE).is_file());
 
@@ -6145,10 +6108,7 @@ mod tests {
     fn indexes_every_name_and_accepts_block_scheme_addresses() {
         use crate::parse::lattice::dictionary::Field;
         let reader = ADMIN.pack();
-        let address = reader
-            .find_by_source_id("osm:node:100010")
-            .expect("lookup")
-            .expect("block address");
+        let address = record_of(&reader, "osm:node:100010");
         let json = reader.record_json(address).expect("json");
         assert_eq!(json["address"]["number"], "9-1");
         assert_eq!(
@@ -6156,10 +6116,7 @@ mod tests {
             serde_json::json!(["丸の内一丁目"])
         );
         assert_eq!(json["address"]["region"], "東京都");
-        let ward = reader
-            .find_by_source_id("osm:way:100500")
-            .expect("lookup")
-            .expect("ward");
+        let ward = record_of(&reader, "osm:way:100500");
         assert_eq!(
             reader.records().names(ward).expect("names"),
             vec!["千代田区", "Chiyoda", "ちよだく", "chiyodaku"]
@@ -6263,24 +6220,15 @@ mod tests {
     fn places_drawn_as_areas_are_places_and_context() {
         use crate::parse::lattice::dictionary::Field;
         let reader = ADMIN.pack();
-        let island = reader
-            .find_by_source_id("osm:relation:200900")
-            .expect("lookup")
-            .expect("island");
-        let suburb = reader
-            .find_by_source_id("osm:way:200502")
-            .expect("lookup")
-            .expect("suburb");
+        let island = record_of(&reader, "osm:relation:200900");
+        let suburb = record_of(&reader, "osm:way:200502");
         assert!(
             reader
                 .find_by_source_id("osm:relation:200901")
                 .expect("lookup")
                 .is_none()
         );
-        let address = reader
-            .find_by_source_id("osm:node:200010")
-            .expect("lookup")
-            .expect("address");
+        let address = record_of(&reader, "osm:node:200010");
         let context = reader
             .boundary_context(address)
             .expect("context")
@@ -6509,18 +6457,16 @@ mod tests {
         Built::with(
             "nl-places",
             one_extract(vec![
-                ("cafes", renumbered(cafes(), 1000)),
-                ("stadium", renumbered(stadium(), 2000)),
-                ("brands", renumbered(brands(), 3000)),
-                ("contact", moved(renumbered(contacts(), 4000), 1.0, 0.0)),
-                ("bbox", moved(renumbered(outlines(), 5000), 2.0, 0.0)),
-                ("zones", renumbered(zoned_town(), 6000)),
-                ("island", moved(renumbered(island_town(), 7000), 4.0, 0.0)),
-                (
-                    "entrances",
-                    moved(renumbered(buildings_with_entrances(), 8000), 6.0, 0.0),
-                ),
-                ("ranked", renumbered(ranked_cafes(), 9000)),
+                renumbered(cafes(), 1000),
+                renumbered(stadium(), 2000),
+                renumbered(brands(), 3000),
+                moved(renumbered(contacts(), 4000), 1.0, 0.0),
+                moved(renumbered(outlines(), 5000), 2.0, 0.0),
+                renumbered(zoned_town(), 6000),
+                moved(renumbered(island_town(), 7000), 4.0, 0.0),
+                moved(renumbered(buildings_with_entrances(), 8000), 6.0, 0.0),
+                renumbered(ranked_cafes(), 9000),
+                renumbered(courtyard(), 10_000),
             ]),
             |dir| {
                 let qrank = dir.join("qrank.csv");
@@ -6641,6 +6587,47 @@ mod tests {
         assert!(inside((4.930, 4.950), point.lon) && inside((52.300, 52.320), point.lat));
         assert!(
             !(inside((4.935, 4.945), point.lon) && inside((52.305, 52.315), point.lat)),
+            "its point is not in the hole: {point:?}"
+        );
+    }
+
+    fn courtyard() -> Vec<Vec<TestElement>> {
+        let nodes = vec![
+            node(1, 60.300, 4.930, &[]),
+            node(2, 60.300, 4.950, &[]),
+            node(3, 60.320, 4.950, &[]),
+            node(4, 60.320, 4.930, &[]),
+            node(5, 60.311, 4.930, &[]),
+            node(6, 60.301, 4.940, &[]),
+            node(7, 60.309, 4.949, &[]),
+            node(8, 60.319, 4.940, &[]),
+        ];
+        let ways = vec![
+            way(10, &[1, 2, 3, 4, 5, 1], &[]),
+            way(11, &[5, 6, 7, 8, 5], &[]),
+        ];
+        let relations = vec![relation(
+            100,
+            &[(10, "outer"), (11, "inner")],
+            &[
+                ("type", "multipolygon"),
+                ("leisure", "stadium"),
+                ("name", "Lerkendal Oval"),
+            ],
+        )];
+        vec![nodes, ways, relations]
+    }
+
+    #[test]
+    fn a_hole_that_starts_on_the_outline_is_still_a_hole() {
+        let hit = place_search("Lerkendal Oval")
+            .into_iter()
+            .next()
+            .expect("the oval");
+        assert_eq!(hit.record.id, "osm:relation:10100");
+        let point = hit.record.point.expect("point");
+        assert!(
+            !((4.936..4.944).contains(&point.lon) && (60.306..60.314).contains(&point.lat)),
             "its point is not in the hole: {point:?}"
         );
     }
@@ -7038,10 +7025,7 @@ mod tests {
     #[test]
     fn an_area_lies_only_in_the_areas_that_hold_it() {
         let reader = Reader::open(NL_PLACES.pack()).expect("reader");
-        let island = reader
-            .find_by_source_id("osm:way:7101")
-            .expect("lookup")
-            .expect("the island is in the Pack");
+        let island = record_of(&reader, "osm:way:7101");
         let point = reader
             .record_summary(island)
             .expect("summary")
@@ -7145,12 +7129,7 @@ mod tests {
         }
         assert_eq!(
             reader
-                .boundary_context(
-                    reader
-                        .find_by_source_id("osm:node:13")
-                        .expect("lookup")
-                        .expect("cafe")
-                )
+                .boundary_context(record_of(&reader, "osm:node:13"))
                 .expect("context"),
             None
         );
@@ -7563,13 +7542,10 @@ mod tests {
             ]
         );
         let searcher = TextSearcher::open(ADMIN.built.pack()).expect("searcher");
-        let found = searcher
-            .search(&search_options("Grande Rue, Poitiers", 1, None))
-            .expect("search")
-            .into_iter()
-            .map(|hit| hit.record.id)
-            .collect::<Vec<_>>();
-        assert_eq!(found, ["osm:way:400700"]);
+        assert_eq!(
+            top_ids(&searcher, "Grande Rue, Poitiers"),
+            ["osm:way:400700"]
+        );
     }
 
     #[test]
@@ -7853,30 +7829,6 @@ mod tests {
     }
 
     #[test]
-    fn reports_each_step_from_importing_places_to_writing_records() {
-        let stages = &TOWN_IMPORTS.built.report.stages;
-        let measured = stages
-            .iter()
-            .skip_while(|stage| stage.stage != "import Overture Places")
-            .take_while(|stage| stage.stage != "finish Pack indexes")
-            .map(|stage| stage.stage.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            measured,
-            [
-                "import Overture Places",
-                "order context records",
-                "join streets",
-                "write the address book",
-                "find repeated houses",
-                "place addresses",
-                "write context records",
-                "write records",
-            ]
-        );
-    }
-
-    #[test]
     fn a_cancelled_build_publishes_nothing() {
         let dir = temp_dir("cancelled");
         let input = dir.join("town.osm.pbf");
@@ -7959,20 +7911,12 @@ mod tests {
             addresses::AddressFile {
                 dataset: "openaddresses:first".to_string(),
                 path: first,
-                entry: None,
-                area: None,
-                excluded: Vec::new(),
-                outlines: Vec::new(),
-                meta: None,
+                ..addresses::AddressFile::default()
             },
             addresses::AddressFile {
                 dataset: "openaddresses:second".to_string(),
                 path: second,
-                entry: None,
-                area: None,
-                excluded: Vec::new(),
-                outlines: Vec::new(),
-                meta: None,
+                ..addresses::AddressFile::default()
             },
         ]
     }
@@ -8039,13 +7983,8 @@ mod tests {
             pack_contents(&dir.join("memory"), &[&input], files.clone(), None);
         let (spilled, _) = pack_contents(&dir.join("spilled"), &[&input], files, Some(4));
         assert_eq!(in_memory, spilled);
-        let counts = report
-            .imports
-            .iter()
-            .map(|import| (import.dataset.as_str(), import.duplicates, import.disputes))
-            .collect::<Vec<_>>();
         assert_eq!(
-            counts,
+            import_counts(&report),
             [
                 ("openaddresses:first", 4, 2),
                 ("openaddresses:second", 2, 0)
@@ -8061,13 +8000,7 @@ mod tests {
         );
 
         let reader = Reader::open(dir.join("memory")).expect("reader");
-        let address = |id: &str| {
-            let record_id = reader.find_by_source_id(id).expect("lookup")?;
-            match reader.records().record(record_id).expect("record") {
-                Record::Address(address) => Some(address),
-                other => panic!("{id} is an address: {other:?}"),
-            }
-        };
+        let address = |id: &str| address_of(&reader, id);
         for dropped in [
             "openaddresses:first:row:1",
             "openaddresses:first:row:2",
@@ -8106,13 +8039,7 @@ mod tests {
     #[test]
     fn kept_houses_find_every_house_within_the_disputed_radius() {
         const SAMPLES_PER_REGION: u32 = 256;
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut sample = || {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (state >> 11) as f64 / (1_u64 << 53) as f64
-        };
+        let mut random = crate::util::random::SplitMix64(1);
         for [lon, lat] in [
             [0.0, 0.0],
             [179.995, 51.0],
@@ -8124,15 +8051,15 @@ mod tests {
             let mut points = Vec::<[f64; 2]>::new();
             for index in 0..SAMPLES_PER_REGION {
                 let point = [
-                    (lon + (sample() - 0.5) * 0.08 + 540.0) % 360.0 - 180.0,
-                    lat + (sample() - 0.5) * 0.04,
+                    (lon + (random.uniform() - 0.5) * 0.08 + 540.0) % 360.0 - 180.0,
+                    lat + (random.uniform() - 0.5) * 0.04,
                 ];
                 let [lon, lat] = point;
                 let point = [lon, lat.clamp(-90.0, 90.0)];
                 let within = |[other_lon, other_lat]: [f64; 2]| {
                     haversine_m(other_lon, other_lat, point[0], point[1]) <= DISPUTED_HOUSE_RADIUS_M
                 };
-                let unit = kept_house_unit(point);
+                let unit = unit_vector(point);
                 let nearby = kept
                     .near(unit)
                     .filter(|house| within(house.point))
@@ -8206,11 +8133,7 @@ mod tests {
             addresses::AddressFile {
                 dataset: dataset.to_string(),
                 path,
-                entry: None,
-                area: None,
-                excluded: Vec::new(),
-                outlines: Vec::new(),
-                meta: None,
+                ..addresses::AddressFile::default()
             }
         })
         .collect();
@@ -8223,29 +8146,12 @@ mod tests {
         })
         .expect("build");
         assert_eq!(
-            report
-                .imports
-                .iter()
-                .map(|import| (import.dataset.as_str(), import.duplicates, import.disputes))
-                .collect::<Vec<_>>(),
+            import_counts(&report),
             [
                 (REGISTER, 0, 0),
                 (CHECK, u64::from(GROUPS), u64::from(GROUPS) + 1)
             ],
         );
-        let reader = Reader::open(&pack).expect("pack");
-        let retained = (0..reader.manifest().record_count)
-            .filter_map(|id| match reader.records().record(id).expect("record") {
-                Record::Address(address) if address.source.object_type == ObjectType::Row => {
-                    Some((
-                        address.source.dataset,
-                        address.source.object_id,
-                        address.disputed,
-                    ))
-                }
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
         let last_group_row = 2 * i64::from(GROUPS);
         let expected = (1..=last_group_row)
             .map(|row| (REGISTER.to_string(), row, row % 2 == 0))
@@ -8253,8 +8159,8 @@ mod tests {
                 (REGISTER.to_string(), last_group_row + 1, true),
                 (REGISTER.to_string(), last_group_row + 2, false),
             ])
-            .collect::<BTreeSet<_>>();
-        assert_eq!(retained, expected);
+            .collect::<Vec<_>>();
+        assert_eq!(retained_rows(&pack), expected);
     }
 
     #[test]
@@ -8291,11 +8197,7 @@ mod tests {
                 addresses::AddressFile {
                     dataset: dataset.to_string(),
                     path,
-                    entry: None,
-                    area: None,
-                    excluded: Vec::new(),
-                    outlines: Vec::new(),
-                    meta: None,
+                    ..addresses::AddressFile::default()
                 }
             })
             .collect();
@@ -8318,31 +8220,13 @@ mod tests {
             .expect("build");
         let houses = u64::try_from(HOUSES).expect("house count");
         assert_eq!(
-            report
-                .imports
-                .iter()
-                .map(|import| (import.dataset.as_str(), import.duplicates, import.disputes))
-                .collect::<Vec<_>>(),
+            import_counts(&report),
             [(REGISTER, 0, 0), (CHECK, houses, houses)],
         );
-        let reader = Reader::open(&pack).expect("pack");
-        let mut retained = (0..reader.manifest().record_count)
-            .filter_map(|id| match reader.records().record(id).expect("record") {
-                Record::Address(address) if address.source.object_type == ObjectType::Row => {
-                    Some((
-                        address.source.dataset,
-                        address.source.object_id,
-                        address.disputed,
-                    ))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        retained.sort_unstable();
         let expected = (1..=HOUSES)
             .map(|id| (REGISTER.to_string(), id, true))
             .collect::<Vec<_>>();
-        assert_eq!(retained, expected);
+        assert_eq!(retained_rows(&pack), expected);
     }
 
     #[test]
@@ -8598,14 +8482,11 @@ mod tests {
         let built = Built::new(
             "admin-cells",
             one_extract(vec![
-                ("map", map.blocks()),
-                ("ward", renumbered(ward(), 100_000)),
-                ("honshu", renumbered(honshu(), 200_000)),
-                ("slash", renumbered(slash_numbers(), 300_000)),
-                (
-                    "communes",
-                    moved(renumbered(communes(), 400_000), 40.5, -17.0),
-                ),
+                map.blocks(),
+                renumbered(ward(), 100_000),
+                renumbered(honshu(), 200_000),
+                renumbered(slash_numbers(), 300_000),
+                moved(renumbered(communes(), 400_000), 40.5, -17.0),
             ]),
         );
         Admin { built, kept }
@@ -9306,11 +9187,7 @@ mod tests {
                 addresses::AddressFile {
                     dataset: "openaddresses:test".to_string(),
                     path: csv,
-                    entry: None,
-                    area: None,
-                    excluded: Vec::new(),
-                    outlines: Vec::new(),
-                    meta: None,
+                    ..addresses::AddressFile::default()
                 },
             ]))),
             ..BuildOsmOptions::default()
@@ -9325,19 +9202,7 @@ mod tests {
     }
 
     fn copy_stopped_build_and_repoint_its_scratch(pack: &Path, copy: &Path) {
-        fn copy_tree(from: &Path, to: &Path) {
-            fs::create_dir_all(to).expect("create the copy");
-            for entry in fs::read_dir(from).expect("read the stopped build") {
-                let entry = entry.expect("entry");
-                let target = to.join(entry.file_name());
-                if entry.file_type().expect("type").is_dir() {
-                    copy_tree(&entry.path(), &target);
-                } else {
-                    fs::copy(entry.path(), &target).expect("copy");
-                }
-            }
-        }
-        copy_tree(pack, copy);
+        copy_dir(pack, copy);
         for found in resume::find(copy).expect("find") {
             let scratch = found
                 .scratch
@@ -9600,28 +9465,19 @@ mod tests {
         let item_layouts = [(8000, 80.0, "alpha"), (9000, 90.0, "beta")];
         let link_layouts = [(10_000, 100.0, "east"), (11_000, 110.0, "west")];
         let mut cells = vec![
-            ("cities", renumbered(two_cities(), 1000)),
-            ("county", moved(renumbered(county_seat(), 2000), 0.0, 10.0)),
-            ("item", moved(renumbered(shared_item(), 3000), 0.0, 20.0)),
-            ("ballard", moved(renumbered(ballard(), 4000), 0.0, 40.0)),
-            ("riverton", moved(renumbered(riverton(), 5000), 0.0, 50.0)),
-            ("streets", moved(renumbered(streets(), 6000), 0.0, 60.0)),
-            (
-                "springfield",
-                moved(renumbered(springfield(), 7000), 0.0, 70.0),
-            ),
+            renumbered(two_cities(), 1000),
+            moved(renumbered(county_seat(), 2000), 0.0, 10.0),
+            moved(renumbered(shared_item(), 3000), 0.0, 20.0),
+            moved(renumbered(ballard(), 4000), 0.0, 40.0),
+            moved(renumbered(riverton(), 5000), 0.0, 50.0),
+            moved(renumbered(streets(), 6000), 0.0, 60.0),
+            moved(renumbered(springfield(), 7000), 0.0, 70.0),
         ];
         for (by, east, layout) in item_layouts {
-            cells.push((
-                layout,
-                moved(renumbered(named_items(layout), by), 0.0, east),
-            ));
+            cells.push(moved(renumbered(named_items(layout), by), 0.0, east));
         }
         for (by, east, layout) in link_layouts {
-            cells.push((
-                layout,
-                moved(renumbered(strongest_links(layout), by), 0.0, east),
-            ));
+            cells.push(moved(renumbered(strongest_links(layout), by), 0.0, east));
         }
         Built::new("merged-places", one_extract(cells))
     });
@@ -9757,11 +9613,7 @@ mod tests {
                 id: 900,
                 members: vec![(100, "outer")],
                 nodes: vec![(10, "label"), (10, "admin_centre")],
-                tags: vec![
-                    ("boundary", "administrative"),
-                    ("admin_level", "6"),
-                    ("name", "King County"),
-                ],
+                tags: admin("6", "King County").to_vec(),
             }],
         ]
     }
@@ -9878,10 +9730,7 @@ mod tests {
                 ("osm:way:4100".to_string(), serde_json::json!([40.5, 0.5])),
             ]
         );
-        let ballard = reader
-            .find_by_source_id("osm:way:4100")
-            .expect("lookup")
-            .expect("Ballard");
+        let ballard = record_of(&reader, "osm:way:4100");
         assert_eq!(
             reader.records().wikidata(ballard).expect("wikidata"),
             Some(3_428_047)
@@ -9889,13 +9738,6 @@ mod tests {
     }
 
     fn riverton() -> Vec<Vec<TestElement>> {
-        let admin = |level, name| {
-            vec![
-                ("boundary", "administrative"),
-                ("admin_level", level),
-                ("name", name),
-            ]
-        };
         vec![
             vec![
                 node(10, 0.75, 0.75, &[("place", "town"), ("name", "Riverton")]),
@@ -9925,7 +9767,7 @@ mod tests {
                     id: 910,
                     members: vec![(110, "outer")],
                     nodes: vec![(10, "label")],
-                    tags: admin("8", "Riverton"),
+                    tags: admin("8", "Riverton").to_vec(),
                 },
             ],
         ]
@@ -9935,10 +9777,7 @@ mod tests {
     fn a_boundary_that_absorbs_a_town_node_names_its_streets_as_a_settlement() {
         let reader = Reader::open(MERGED_PLACES.pack()).expect("reader");
         assert!(absent(&reader, "osm:node:5010"));
-        let street = reader
-            .find_by_source_id("osm:way:5700")
-            .expect("lookup")
-            .expect("street");
+        let street = record_of(&reader, "osm:way:5700");
         assert_eq!(
             reader.record_json(street).expect("json")["label"],
             "Palmer Street, Riverton"

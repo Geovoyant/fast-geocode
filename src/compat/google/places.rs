@@ -15,13 +15,13 @@ use super::{
 use crate::{
     api::{ForwardFeature, LonLat},
     compat::{
-        Args, VendorError, decode_id, encode_id,
+        Args, VendorError, circle_bbox, decode_id, encode_id,
         fieldmask::FieldMask,
         native,
         route::{self, Corridor},
     },
     http::server::AppState,
-    util::geo::{METRES_PER_DEGREE, haversine_m},
+    util::geo::haversine_m,
 };
 
 const MAX_PAGE_SIZE: i64 = 20;
@@ -65,9 +65,8 @@ struct SearchTextRequest {
 
 impl SearchTextRequest {
     fn refuse_unheld(&self) -> Result<(), VendorError> {
-        let unheld = |what: &str| invalid(format!("{what} is not supported by this server."));
         if self.open_now {
-            return Err(unheld("openNow"));
+            return Err(invalid("openNow is not supported by this server."));
         }
         if let Some(token) = self.page_token.as_deref().filter(|token| !token.is_empty()) {
             return Err(invalid(format!("Invalid pageToken \"{token}\".")));
@@ -191,7 +190,7 @@ pub(super) async fn search_text(
             if request.strict_type_filtering {
                 features.retain(is);
             } else {
-                features.sort_by_key(|feature| !is(feature));
+                features.sort_by_cached_key(|feature| !is(feature));
             }
         }
         if let Some(corridor) = &corridor {
@@ -299,7 +298,7 @@ pub(super) async fn search_nearby(
         let taken = found
             .features
             .iter()
-            .filter(|feature| rules.admit(Kind::of(&feature.properties.common)))
+            .filter(|feature| rules.admit(&Kind::of(&feature.properties.common)))
             .take(usize::try_from(limit).unwrap_or_default())
             .collect::<Vec<_>>();
         let answer = SearchTextResponse {
@@ -391,7 +390,7 @@ impl<'a> TypeRules<'a> {
         }
     }
 
-    fn admit(&self, kind: Kind) -> bool {
+    fn admit(&self, kind: &Kind) -> bool {
         let types = kind.types();
         let primary = kind.primary();
         let holds = |list: &[String], named: &str| list.iter().any(|listed| listed == named);
@@ -456,16 +455,8 @@ fn bias_and_restriction(
     Ok((focus, bbox))
 }
 
-fn place(feature: &ForwardFeature, language: &Language) -> Place {
-    Place::of(
-        &feature.properties.common,
-        feature.geometry.coordinates,
-        language,
-    )
-}
-
-const LANDMARK_RADIUS_M: f64 = 300.0;
-const MAX_LANDMARKS: usize = 5;
+pub(super) const LANDMARK_RADIUS_M: f64 = 300.0;
+pub(super) const MAX_LANDMARKS: usize = 5;
 
 async fn described(
     state: &AppState,
@@ -474,33 +465,28 @@ async fn described(
     mask: Option<&FieldMask>,
     path: &[&str],
 ) -> Result<Place, VendorError> {
-    let mut found = place(feature, language);
-    found.attributions =
-        crate::api::attribution(state.pack(), std::iter::once(&feature.properties.common))
-            .into_iter()
-            .map(|credit| super::model::Attribution {
-                provider: credit.text,
-                provider_uri: credit.url,
-            })
-            .collect();
+    let common = &feature.properties.common;
+    let point = feature.geometry.coordinates;
+    let mut found = Place::of(common, point, language);
+    found.attributions = crate::api::attribution(state.pack(), std::iter::once(common))
+        .into_iter()
+        .map(|credit| super::model::Attribution {
+            provider: credit.text,
+            provider_uri: credit.url,
+        })
+        .collect();
     if FieldMask::asks(mask, path) {
-        let point = feature.geometry.coordinates;
         let landmarks = native::landmarks(
             state,
             point,
             LANDMARK_RADIUS_M,
             MAX_LANDMARKS,
             language.code().map(str::to_string),
-            &feature.properties.common.id,
+            &common.id,
         )
         .await
         .map_err(from_problem)?;
-        found.address_descriptor = Some(AddressDescriptor::of(
-            point,
-            &feature.properties.common,
-            &landmarks,
-            language,
-        ));
+        found.address_descriptor = Some(AddressDescriptor::of(point, common, &landmarks, language));
     }
     Ok(found)
 }
@@ -856,17 +842,9 @@ fn restriction(area: &Area) -> Result<(Option<String>, Option<Circle>), VendorEr
                     circle.radius
                 )));
             }
-            let lat_delta = circle.radius / METRES_PER_DEGREE;
-            let lon_delta = circle.radius / (METRES_PER_DEGREE * lat.to_radians().cos().max(1e-6));
-            let bbox = format!(
-                "{},{},{},{}",
-                (lon - lon_delta).max(-180.0),
-                (lat - lat_delta).max(-90.0),
-                (lon + lon_delta).min(180.0),
-                (lat + lat_delta).min(90.0),
-            );
+            let [west, south, east, north] = circle_bbox([lon, lat], circle.radius);
             Ok((
-                Some(bbox),
+                Some(format!("{west},{south},{east},{north}")),
                 Some(Circle {
                     center: [lon, lat],
                     radius: circle.radius,

@@ -10,11 +10,14 @@ use serde_json::json;
 use super::{
     BODY_NOT_VALID, INVALID_REQUEST,
     bulk::{iso8601, now},
-    error, given, invalid_request,
+    error, invalid_request,
     match_code::{self, OfficialDescription},
     read_json,
 };
-use crate::{compat::VendorError, http::server::AppState};
+use crate::{
+    compat::{VendorError, given},
+    http::server::AppState,
+};
 
 const MAX_CODES: usize = 25;
 
@@ -33,7 +36,6 @@ const CODE_TYPES: [&str; 5] = [
 struct ExplainRequest {
     code_type: Option<String>,
     codes: Option<Vec<Item>>,
-    #[serde(default)]
     response_options: Option<ResponseOptions>,
 }
 

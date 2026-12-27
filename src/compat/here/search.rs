@@ -8,12 +8,11 @@ use serde::Serialize;
 
 use crate::{
     api::{ForwardCollection, Highlight, LonLat, PartMatch, ReverseCollection},
-    compat::{Args, decode_id, native},
+    compat::{Args, circle_bbox, decode_id, native},
     http::bounds::MAX_SEARCH_LIMIT,
     http::server::AppState,
     record::Layer,
-    util::geo::haversine_m,
-    util::{fold::search_key, geo::EARTH_RADIUS_M},
+    util::{fold::search_key, geo::haversine_m},
 };
 
 use super::{
@@ -301,9 +300,11 @@ async fn geocode_answer(state: &AppState, query: Option<&str>) -> Result<Items, 
         .await
         .map_err(Gs7Error::of)?;
     prefer_postcode_correction(&mut collection);
-    collection
-        .features
-        .retain(|feature| item(&Feature::from(feature)).is_any_of(types.as_deref()));
+    if types.is_some() {
+        collection
+            .features
+            .retain(|feature| item(&Feature::from(feature)).is_any_of(types.as_deref()));
+    }
     if collection.features.is_empty()
         && types.as_deref().is_some_and(|types| types == ["place"])
         && request.qualified.fields().next().is_none()
@@ -470,13 +471,6 @@ pub(super) fn shows(params: &Params, value: &str) -> bool {
     params
         .get("show")
         .is_some_and(|show| show.split(',').any(|shown| shown.trim() == value))
-}
-
-pub(super) fn first_language(list: &str) -> Option<String> {
-    list.split(',')
-        .map(str::trim)
-        .find(|code| !code.is_empty())
-        .map(str::to_string)
 }
 
 impl Reverse {
@@ -750,6 +744,7 @@ fn sub_request_id(params: &Params, line: &str) -> Result<String, Gs7Error> {
 struct Near {
     center: Option<LatLng>,
     area: Option<Area>,
+    bbox: Option<[f64; 4]>,
     fields: Vec<(&'static str, String)>,
 }
 
@@ -780,12 +775,9 @@ impl Near {
             }
             Some(Area::Circle { center, radius_m }) => {
                 near.center = Some(*center);
-                near.fields.push(("bbox", circle_bbox(*center, *radius_m)));
+                near.bbox = Some(circle_bbox([center.lng, center.lat], *radius_m));
             }
-            Some(Area::Bbox([west, south, east, north])) => {
-                near.fields
-                    .push(("bbox", format!("{west},{south},{east},{north}")));
-            }
+            Some(Area::Bbox(bbox)) => near.bbox = Some(*bbox),
             None if required && at.is_none() => return Err(missing_location()),
             None => {}
         }
@@ -794,6 +786,23 @@ impl Near {
         }
         near.area = area;
         Ok(near)
+    }
+
+    fn fetch(
+        &self,
+        corridor: Option<&Corridor>,
+        offset: Option<usize>,
+        limit: usize,
+        max: usize,
+    ) -> usize {
+        if corridor.is_some() || matches!(self.area, Some(Area::Circle { .. })) {
+            return max;
+        }
+        match offset {
+            Some(offset) => offset + limit + 1,
+            None => limit,
+        }
+        .min(max)
     }
 
     fn admits(&self, item: &Item) -> bool {
@@ -828,29 +837,6 @@ fn missing_location() -> Gs7Error {
     .action("Provide one of 'at', 'in=circle' or 'in=bbox'; 'in=countryCode' needs 'at' beside it")
 }
 
-fn circle_bbox(center: LatLng, radius_m: f64) -> String {
-    let angular = radius_m / EARTH_RADIUS_M;
-    let lat_span = angular.to_degrees();
-    let min_lat = (center.lat - lat_span).max(-90.0);
-    let max_lat = (center.lat + lat_span).min(90.0);
-    let (min_lon, max_lon) = if min_lat == -90.0 || max_lat == 90.0 {
-        (-180.0, 180.0)
-    } else {
-        let lon_span = (angular.sin() / center.lat.to_radians().cos())
-            .min(1.0)
-            .asin()
-            .to_degrees();
-        let west = center.lng - lon_span;
-        let east = center.lng + lon_span;
-        if west < -180.0 || east > 180.0 {
-            (-180.0, 180.0)
-        } else {
-            (west, east)
-        }
-    };
-    format!("{min_lon},{min_lat},{max_lon},{max_lat}")
-}
-
 fn page(items: Vec<Item>, offset: Option<usize>, limit: usize, query_terms: bool) -> Page {
     let start = offset.unwrap_or(0);
     let total = items.len();
@@ -870,14 +856,6 @@ fn page(items: Vec<Item>, offset: Option<usize>, limit: usize, query_terms: bool
         count: offset.map(|_| count),
         limit: offset.map(|_| limit),
     }
-}
-
-fn fetch(offset: Option<usize>, limit: usize, max: usize) -> usize {
-    match offset {
-        Some(offset) => offset + limit + 1,
-        None => limit,
-    }
-    .min(max)
 }
 
 const MAX_ROUTE_WIDTH_M: u32 = 50_000;
@@ -931,11 +909,25 @@ fn corridor(params: &Params, body: &Bytes) -> Result<Option<Corridor>, Gs7Error>
         .ok_or_else(|| illegal("A route must hold at least two points"))
 }
 
-fn route_fields(corridor: Option<&Corridor>) -> Option<(&'static str, String)> {
-    corridor.map(|corridor| {
-        let [west, south, east, north] = corridor.bbox();
-        ("bbox", format!("{west},{south},{east},{north}"))
-    })
+fn bbox_field(
+    area: Option<[f64; 4]>,
+    corridor: Option<&Corridor>,
+) -> Option<(&'static str, String)> {
+    let [west, south, east, north] = match (area, corridor.map(Corridor::bbox)) {
+        (Some(area), Some(route)) => overlap(area, route).unwrap_or(area),
+        (area, route) => area.or(route)?,
+    };
+    Some(("bbox", format!("{west},{south},{east},{north}")))
+}
+
+fn overlap(left: [f64; 4], right: [f64; 4]) -> Option<[f64; 4]> {
+    let [west, south, east, north] = [
+        left[0].max(right[0]),
+        left[1].max(right[1]),
+        left[2].min(right[2]),
+        left[3].min(right[3]),
+    ];
+    (west <= east && south <= north).then_some([west, south, east, north])
 }
 
 fn along(items: Vec<Item>, corridor: Option<&Corridor>) -> Vec<Item> {
@@ -978,15 +970,12 @@ pub(super) async fn autosuggest(
             ("q", q.to_string()),
             (
                 "limit",
-                match corridor {
-                    Some(_) => MAX_AUTOCOMPLETE_LIMIT,
-                    None => fetch(offset, limit, MAX_AUTOCOMPLETE_LIMIT),
-                }
-                .to_string(),
+                near.fetch(corridor.as_ref(), offset, limit, MAX_AUTOCOMPLETE_LIMIT)
+                    .to_string(),
             ),
         ];
         fields.extend(near.fields.iter().cloned());
-        fields.extend(route_fields(corridor.as_ref()));
+        fields.extend(bbox_field(near.bbox, corridor.as_ref()));
         let collection =
             native::autocomplete(&state, Args::from(fields).maybe("lang", params.lang()))
                 .await
@@ -1093,6 +1082,7 @@ pub(super) async fn autocomplete(
             ("limit", MAX_AUTOCOMPLETE_LIMIT.to_string()),
         ];
         fields.extend(near.fields.iter().cloned());
+        fields.extend(bbox_field(near.bbox, None));
         let collection =
             native::autocomplete(&state, Args::from(fields).maybe("lang", params.lang()))
                 .await
@@ -1157,13 +1147,10 @@ pub(super) async fn discover(
                 .collect();
             return Ok(page(along(items, corridor.as_ref()), offset, limit, false));
         }
-        let ask = match corridor {
-            Some(_) => MAX_SEARCH_LIMIT,
-            None => fetch(offset, limit, MAX_SEARCH_LIMIT),
-        };
+        let ask = near.fetch(corridor.as_ref(), offset, limit, MAX_SEARCH_LIMIT);
         let mut fields = vec![("q", q.to_string()), ("limit", ask.to_string())];
         fields.extend(near.fields.iter().cloned());
-        fields.extend(route_fields(corridor.as_ref()));
+        fields.extend(bbox_field(near.bbox, corridor.as_ref()));
         let collection = native::search(&state, Args::from(fields).maybe("lang", params.lang()))
             .await
             .map_err(Gs7Error::of)?;
@@ -1208,6 +1195,7 @@ pub(super) async fn browse(
             return Ok(page(Vec::new(), offset, limit, false));
         }
         let mut fields = vec![("limit", MAX_SEARCH_LIMIT.to_string())];
+        let mut bbox = None;
         match area {
             Some(Area::Countries(countries)) => {
                 fields.push(("country", countries.join(",")));
@@ -1217,15 +1205,10 @@ pub(super) async fn browse(
                 fields.push(("focus", center.og_point()));
                 fields.push(("radius", radius_m.to_string()));
             }
-            Some(Area::Bbox([west, south, east, north])) => {
-                fields.push(("bbox", format!("{west},{south},{east},{north}")));
-            }
+            Some(Area::Bbox(area)) => bbox = Some(area),
             None => fields.push(("focus", at.og_point())),
         }
-        if let Some(field) = route_fields(corridor.as_ref()) {
-            fields.retain(|(name, _)| *name != "radius");
-            fields.push(field);
-        }
+        fields.extend(bbox_field(bbox, corridor.as_ref()));
         let collection = native::of_categories(
             &state,
             categories,
@@ -1323,21 +1306,5 @@ mod tests {
                 .unwrap()
                 .contains(&("country", "US".to_string()))
         );
-    }
-
-    #[test]
-    fn circle_candidate_bounds_cover_the_dateline() {
-        let center = LatLng {
-            lat: 0.0,
-            lng: 179.99,
-        };
-        let bbox = circle_bbox(center, 5_000.0);
-        assert!(bbox.starts_with("-180,"));
-        assert!(bbox.split(',').nth(2).is_some_and(|east| east == "180"));
-        let center = LatLng {
-            lat: 0.0,
-            lng: 10.0,
-        };
-        assert!(!circle_bbox(center, 5_000.0).starts_with("-180,"));
     }
 }

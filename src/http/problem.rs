@@ -237,10 +237,6 @@ impl Problem {
         problem
     }
 
-    pub(crate) fn cancelled() -> Self {
-        Problem::internal(anyhow::anyhow!("blocking task was cancelled"))
-    }
-
     pub(crate) fn panicked(payload: &(dyn Any + Send)) -> Self {
         let message = payload
             .downcast_ref::<&str>()
@@ -297,7 +293,7 @@ impl From<crate::Error> for Problem {
 impl From<JoinError> for Problem {
     fn from(error: JoinError) -> Self {
         if !error.is_panic() {
-            return Problem::cancelled();
+            return Problem::internal(anyhow::anyhow!("blocking task was cancelled"));
         }
         Problem::panicked(error.into_panic().as_ref())
     }

@@ -5,7 +5,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from concurrent.futures import ProcessPoolExecutor
 
-from . import fetch
+from . import fetch, unzip
 
 SOURCE = {
     "register": "Basisregistratie Adressen en Gebouwen (BAG)",
@@ -40,17 +40,14 @@ LIVE = {
 
 def download(cache):
     archive, _ = fetch(SOURCE["url"], cache / "lvbag-extract-nl.zip")
-    inner = cache / "extract"
+    unzip(archive, cache / "extract", keep=lambda name: name[4:7] in KINDS and name.endswith(".zip"))
+    return [archive], extract_date(archive)
+
+
+def extract_date(archive):
     with zipfile.ZipFile(archive) as zipped:
-        stand = re.search(
-            r"<[^>]*StandTechnischeDatum>([0-9-]+)<", zipped.read("Leveringsdocument-BAG-Extract.xml").decode()
-        ).group(1)
-        if not inner.is_dir():
-            inner.mkdir()
-            for name in zipped.namelist():
-                if name[4:7] in KINDS and name.endswith(".zip"):
-                    zipped.extract(name, inner)
-    return [archive], stand
+        delivery = zipped.read("Leveringsdocument-BAG-Extract.xml").decode()
+    return re.search(r"<[^>]*StandTechnischeDatum>([0-9-]+)<", delivery).group(1)
 
 
 def current(element, stand):
@@ -155,11 +152,7 @@ def tables(archive, stand):
 
 
 def query(files):
-    with zipfile.ZipFile(files[0]) as zipped:
-        stand = re.search(
-            r"<[^>]*StandTechnischeDatum>([0-9-]+)<", zipped.read("Leveringsdocument-BAG-Extract.xml").decode()
-        ).group(1)
-    parsed = tables(files[0], stand)
+    parsed = tables(files[0], extract_date(files[0]))
 
     def table(kind, columns):
         found = sorted(path.as_posix() for path in parsed.glob(f"9999{kind}*.tsv"))

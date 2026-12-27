@@ -28,11 +28,10 @@ fn markers() -> &'static Markers {
     static MARKERS_BY_KIND: OnceLock<Markers> = OnceLock::new();
     MARKERS_BY_KIND.get_or_init(|| {
         let mut markers = Markers::default();
-        let lines = MARKERS.lines().map(|line| (line, true)).chain(
-            ADMIN_TYPES
-                .lines()
-                .map(|line| (line.split('\t').next().unwrap_or(line), false)),
-        );
+        let lines = MARKERS
+            .lines()
+            .map(|line| (line, true))
+            .chain(ADMIN_TYPES.lines().map(|line| (line, false)));
         for (line, bare) in lines {
             let line = line.trim();
             if line.starts_with('#') || !line.chars().any(is_unspaced) {

@@ -297,22 +297,10 @@ impl PlaceSearch<'_> {
             ));
         }
         let (label, text) = &runs[sought];
-        let countries = filters
-            .countries
-            .iter()
-            .map(|country| country.trim())
-            .filter(|country| !country.is_empty())
-            .collect::<Vec<_>>();
         let mut candidates = Vec::new();
         for &id in &readings[sought] {
             let entry = table.entry(id)?;
-            let admitted = countries.is_empty()
-                || entry.country.is_some_and(|country| {
-                    countries
-                        .iter()
-                        .any(|asked| asked.eq_ignore_ascii_case(country.as_str()))
-                });
-            if postal(*label, &entry) && admitted {
+            if postal(*label, &entry) && admits_country(filters.countries, || Ok(entry.country))? {
                 candidates.push(id);
             }
         }
@@ -722,9 +710,11 @@ impl PlaceSearch<'_> {
             .find_map(|connector| lowercase.find(connector).map(|at| (at, connector)))
         {
             splits.push((&query[..at], &query[at + connector.len()..]));
-        } else if let Some((name, suffix)) = query.split_once(',') {
+        }
+        if let Some((name, suffix)) = query.split_once(',') {
             splits.push((name, suffix));
-        } else {
+        }
+        if splits.is_empty() {
             for (at, _) in query.rmatch_indices(char::is_whitespace).take(3) {
                 let suffix = query[at..].trim();
                 let Some(key) = dictionary_key(suffix) else {
@@ -1106,8 +1096,6 @@ fn places_among(table: &places::Reader, ids: &[u32]) -> Result<Vec<u32>> {
 }
 
 fn only_wider_region_holds(table: &places::Reader, named: &[u32], held: &[u32]) -> Result<bool> {
-    use crate::record::PlaceLayer;
-
     let mut regions = Vec::new();
     for &id in held {
         match table.entry(id)?.tier {
@@ -1155,7 +1143,7 @@ fn stated_places(
     let exact = |text: &str| Ok(!table.exact(text).is_empty());
     let names = |text: &str| {
         if ends_typed(text) {
-            Ok(!table.prefix(text, None, 1)?.is_empty())
+            Ok(!table.prefix(text, 1)?.is_empty())
         } else {
             exact(text)
         }
@@ -1234,7 +1222,7 @@ fn stated_places(
         }
         if kept.is_empty() && own_field {
             let mut begun = Vec::new();
-            for id in table.prefix(text, None, TYPED_NAMES)? {
+            for id in table.prefix(text, TYPED_NAMES)? {
                 if let Some(tier) = holding_tier(id)? {
                     begun.push((tier, id));
                 }
@@ -1426,9 +1414,6 @@ mod tests {
 
     #[test]
     fn a_word_still_being_typed_reads_as_a_place_holding_the_others() {
-        use crate::country::CountryCode;
-        use crate::record::PlaceLayer;
-
         let dir = crate::test_support::TempDir::new("typed-containers");
         let mut builder = places::Builder::default();
         let mut add = |row, tier, importance, extent: &[u32], names: &[&str]| {
@@ -1628,6 +1613,29 @@ mod tests {
     }
 
     #[test]
+    fn a_poi_with_a_connector_in_its_name_is_found_in_the_place_after_the_comma() {
+        use crate::record::PlaceLayer;
+
+        let dir = corpus("poi-named-with-a-connector", |writer| {
+            let at = [-79.4, 43.6];
+            let town = boundary(writer, PlaceLayer::Locality, "Quarrydale", 1, at, None);
+            writer.set_context_names(HashMap::from([(town, vec!["Quarrydale".to_string()])]));
+            let clinic = poi(2, "Walk in Clinic", "amenity:clinic", at);
+            writer
+                .add(&clinic.into(), chain(&[(PlaceLayer::Locality, town)]))
+                .expect("poi");
+        });
+        let places = TextSearcher::open(&dir).expect("searcher").places();
+        let hits = places
+            .qualified_pois(&TextAutocompleteOptions::new(
+                "Walk in Clinic, Quarrydale",
+                5,
+            ))
+            .expect("qualified");
+        assert_eq!(hit_ids(&hits), ["osm:node:2"]);
+    }
+
+    #[test]
     fn a_poi_mapped_twice_answers_once() {
         let places = TextSearcher::open(&*PLACES).expect("searcher").places();
         assert_eq!(
@@ -1804,14 +1812,7 @@ mod tests {
         );
         let request = Request::new(Budget::DEFAULT);
         let reading = "quillmoor/locality larkfield/locality";
-        let read = Readings {
-            plans: vec![reading_plan(&searcher, reading)],
-            scores: vec![0.0],
-            pieces: vec![tagged(reading)],
-            nestings: vec![PlaceNesting::Nested],
-            explanation: None,
-            text_count: 1,
-        };
+        let read = single_reading(&searcher, reading);
         searcher
             .place_search(&request)
             .coarse_read(
@@ -1858,14 +1859,7 @@ mod tests {
             "ardela/locality spain/country",
             "ardela/region spain/country",
         ] {
-            let read = Readings {
-                plans: vec![reading_plan(&searcher, reading)],
-                scores: vec![0.0],
-                pieces: vec![tagged(reading)],
-                nestings: vec![PlaceNesting::Nested],
-                explanation: None,
-                text_count: 1,
-            };
+            let read = single_reading(&searcher, reading);
             let (hits, _, _) = searcher
                 .place_search(&Request::new(Budget::DEFAULT))
                 .coarse_read("ardela spain", read, &Filters::default(), None, 5, true)
@@ -2021,14 +2015,7 @@ mod tests {
         let searcher = TextSearcher::open(&dir).expect("searcher");
         let request = Request::new(Budget::DEFAULT);
         let coarse = |reading: &str| {
-            let read = Readings {
-                plans: vec![reading_plan(&searcher, reading)],
-                scores: vec![0.0],
-                pieces: vec![tagged(reading)],
-                nestings: vec![PlaceNesting::Nested],
-                explanation: None,
-                text_count: 1,
-            };
+            let read = single_reading(&searcher, reading);
             let text = tagged(reading)
                 .into_iter()
                 .map(|piece| piece.token)

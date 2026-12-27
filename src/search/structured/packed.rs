@@ -7,7 +7,7 @@ use crate::{
 };
 
 pub(super) const BLOCK: usize = 128;
-const SHORT: usize = 4;
+pub(super) const SHORT: usize = 4;
 const HEADER: usize = 9;
 
 pub(super) fn width_of(range: u32) -> u32 {

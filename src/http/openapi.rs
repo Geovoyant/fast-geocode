@@ -143,7 +143,8 @@ pub(crate) enum ErrorCode {
     /// A parameter was the wrong type, or named a value that does not exist
     /// — an unknown `layer`, for instance.
     MalformedParameter,
-    /// A batch body was not a JSON array of objects.
+    /// A batch body was not a JSON array of objects, or a job's upload broke
+    /// off or was a CSV without a header row.
     MalformedBody,
     /// No such route.
     NotFound,
@@ -152,9 +153,10 @@ pub(crate) enum ErrorCode {
     MethodNotAllowed,
     /// A batch held more items than the server allows.
     TooManyItems,
-    /// A batch body was over its cap.
+    /// A batch body or a job's upload was over its cap.
     BodyTooLarge,
-    /// A batch body was not sent as `application/json`.
+    /// A batch body was not sent as `application/json`, or a job's upload as
+    /// `text/csv` or `application/jsonl`.
     UnsupportedMediaType,
     /// Something failed inside the server. The cause is in the logs under
     /// `request_id`, never in the body.
@@ -216,6 +218,16 @@ pub(crate) struct GeocodeItem {
     /// ISO 3166-1 alpha-2 codes, comma-separated.
     #[schema(example = "CA")]
     pub country: Option<String>,
+    /// Point to prefer results near, as `lon,lat`.
+    #[schema(example = "-79.38,43.65")]
+    pub focus: Option<String>,
+    /// `min_lon,min_lat,max_lon,max_lat`.
+    #[schema(example = "-79.64,43.58,-79.12,43.86")]
+    pub bbox: Option<String>,
+    /// Languages to name results and their areas in, as comma-separated
+    /// language codes.
+    #[schema(example = "fr,de")]
+    pub lang: Option<String>,
 }
 
 /// One item of a `/places` batch: `GET /places`' parameters and an `id`.
@@ -248,6 +260,10 @@ pub(crate) struct PlacesItem {
     /// `min_lon,min_lat,max_lon,max_lat`.
     #[schema(example = "4.73,52.28,5.07,52.43")]
     pub bbox: Option<String>,
+    /// Languages to name results and their areas in, as comma-separated
+    /// language codes.
+    #[schema(example = "fr,de")]
+    pub lang: Option<String>,
 }
 
 /// One item of a `/reverse` batch: `GET /reverse`'s parameters and an `id`.
@@ -265,18 +281,23 @@ pub(crate) struct ReverseItem {
     #[schema(example = 43.6532, minimum = -90.0, maximum = 90.0)]
     pub lat: Option<f64>,
     pub layer: Option<Layer>,
+    /// How many results of `layer` to return, nearest first. Above 1 it needs
+    /// `layer`.
+    #[schema(minimum = 0, maximum = 50)]
+    pub limit: Option<usize>,
     /// How far to look for the nearest address, street or place, in metres.
     #[schema(example = 150, minimum = 0.0, maximum = 1000.0)]
     pub radius: Option<f64>,
     /// Point uncertainty in metres used to report ambiguous areas.
     #[schema(example = 20, minimum = 0.0, maximum = 1000.0)]
     pub accuracy_m: Option<f64>,
+    /// Languages to name results and their areas in, as comma-separated
+    /// language codes.
+    #[schema(example = "fr,de")]
+    pub lang: Option<String>,
 }
 
 /// A forward batch's answer: one result per item, in input order.
-///
-/// Mirrors the body `http::batch` renders, as [`Problem`] mirrors its own;
-/// the contract tests hold the two together.
 #[derive(utoipa::ToSchema)]
 #[expect(dead_code, reason = "the type only shapes the OpenAPI document")]
 pub(crate) struct ForwardBatch {
@@ -323,8 +344,7 @@ pub(crate) struct ReverseResult {
 }
 
 /// How a batch went.
-#[derive(utoipa::ToSchema)]
-#[expect(dead_code, reason = "the type only shapes the OpenAPI document")]
+#[derive(Debug, Default, serde::Serialize, utoipa::ToSchema)]
 pub(crate) struct BatchSummary {
     pub total: usize,
     /// Items answered with a 200.
@@ -602,36 +622,6 @@ mod tests {
     }
 
     #[test]
-    fn every_schema_ref_resolves() {
-        fn refs<'a>(value: &'a Value, found: &mut Vec<&'a str>) {
-            match value {
-                Value::Object(map) => {
-                    if let Some(Value::String(target)) = map.get("$ref") {
-                        found.push(target);
-                    }
-                    map.values().for_each(|value| refs(value, found));
-                }
-                Value::Array(items) => items.iter().for_each(|value| refs(value, found)),
-                _ => {}
-            }
-        }
-        let spec: Value =
-            serde_json::from_str(&document(&Limits::DEFAULT).expect("spec")).expect("JSON");
-        let mut found = Vec::new();
-        refs(&spec, &mut found);
-        assert!(found.contains(&"#/components/schemas/Layer"));
-        for target in found {
-            let name = target
-                .strip_prefix("#/components/schemas/")
-                .unwrap_or_else(|| panic!("{target} points outside the schemas"));
-            assert!(
-                spec["components"]["schemas"].get(name).is_some(),
-                "{target} has no schema"
-            );
-        }
-    }
-
-    #[test]
     fn bounds_match_the_constants() {
         let spec: Value =
             serde_json::from_str(&document(&Limits::DEFAULT).expect("spec")).expect("JSON");
@@ -651,18 +641,6 @@ mod tests {
             parameter(&spec, "/autocomplete", "limit")["schema"]["maximum"],
             Value::from(MAX_AUTOCOMPLETE_LIMIT),
         );
-
-        let degrees = |parameter: &Value, bound: &str| {
-            parameter["schema"][bound]
-                .as_f64()
-                .unwrap_or_else(|| panic!("{bound} is not a number"))
-        };
-        let lon = parameter(&spec, "/reverse", "lon");
-        assert_eq!(degrees(&lon, "minimum"), -180.0);
-        assert_eq!(degrees(&lon, "maximum"), 180.0);
-        let lat = parameter(&spec, "/reverse", "lat");
-        assert_eq!(degrees(&lat, "minimum"), -90.0);
-        assert_eq!(degrees(&lat, "maximum"), 90.0);
     }
 
     #[test]

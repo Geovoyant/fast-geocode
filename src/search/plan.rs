@@ -16,10 +16,10 @@ pub(super) struct QueryPlan {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct SubjectPart(pub(super) Option<Label>, pub(super) Split);
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Split(pub(super) bool);
+pub(super) struct SubjectPart {
+    pub(super) label: Option<Label>,
+    pub(super) split: bool,
+}
 
 impl PartialEq for SubjectPart {
     fn eq(&self, _: &Self) -> bool {
@@ -290,7 +290,10 @@ impl QueryPlan {
         }
         let named = street.iter().any(|word| !describes_street(&word.text));
         if tokens.iter().any(|tagged| tagged.label == Label::Street) && !street.is_empty() {
-            plan.subject_part = SubjectPart(Some(Label::Street), Split::default());
+            plan.subject_part = SubjectPart {
+                label: Some(Label::Street),
+                split: false,
+            };
         }
         plan.subject = street
             .into_iter()
@@ -303,7 +306,10 @@ impl QueryPlan {
         if plan.subject.is_empty() && plan.unplaced.is_empty() {
             let words = if !plan.context.is_empty() {
                 let part = plan.context.remove(0);
-                plan.subject_part = SubjectPart(Some(part.label), Split(part.split));
+                plan.subject_part = SubjectPart {
+                    label: Some(part.label),
+                    split: part.split,
+                };
                 Word::paired(part.words, part.corrected)
             } else if let Some(number) = plan.house_number.take() {
                 let words = number.text.split_whitespace().map(str::to_string);
@@ -331,7 +337,7 @@ impl QueryPlan {
             .iter()
             .map(|_| Label::HouseNumber)
             .chain(self.unit.iter().map(|_| Label::Unit))
-            .chain(self.subject_part.0)
+            .chain(self.subject_part.label)
             .chain(self.context.iter().map(|part| part.label))
     }
 
@@ -374,7 +380,7 @@ impl QueryPlan {
                 .cloned()
                 .chain((part.words.len() > 1).then(|| part.words.join(" ")))
         });
-        unique_strings(words.chain(parts).collect())
+        unique_parts(words.chain(parts).collect())
     }
 
     pub(super) fn text(&self) -> String {
@@ -465,7 +471,10 @@ impl QueryPlan {
                 Self {
                     subject,
                     context,
-                    subject_part: SubjectPart(Some(label), Split(split)),
+                    subject_part: SubjectPart {
+                        label: Some(label),
+                        split,
+                    },
                     ..Self::default()
                 },
                 area_layers(label),

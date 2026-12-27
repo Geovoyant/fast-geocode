@@ -92,13 +92,11 @@ pub(crate) async fn propagate(
     next: Next,
 ) -> Response {
     let started = Instant::now();
-    let incoming = request
-        .headers()
-        .get("cf-ray")
-        .or_else(|| request.headers().get("x-request-id"))
-        .and_then(|value| value.to_str().ok())
-        .and_then(sanitize);
-    let id = incoming.unwrap_or_else(generate);
+    let incoming = ["x-request-id", "cf-ray"]
+        .into_iter()
+        .filter_map(|name| request.headers().get(name)?.to_str().ok())
+        .find_map(sanitize);
+    let id = incoming.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let route = request.extensions().get::<MatchedPath>().cloned();
     request.extensions_mut().insert(RequestId(id.clone()));
 
@@ -141,10 +139,6 @@ fn sanitize(raw: &str) -> Option<String> {
     }
 }
 
-fn generate() -> String {
-    uuid::Uuid::new_v4().to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use axum::{Router, body::Body, middleware, routing::get};
@@ -159,6 +153,23 @@ mod tests {
         assert_eq!(sanitize("   "), None);
         let long = "x".repeat(MAX_REQUEST_ID_LEN + 50);
         assert_eq!(sanitize(&long).unwrap().len(), MAX_REQUEST_ID_LEN);
+    }
+
+    #[tokio::test]
+    async fn a_callers_own_id_wins_over_the_proxys() {
+        let router = Router::new()
+            .route("/", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                ErrorLog::default(),
+                propagate,
+            ));
+        let request = Request::get("/")
+            .header("cf-ray", "ray-1")
+            .header("x-request-id", "caller-1")
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.headers()["x-request-id"], "caller-1");
     }
 
     #[tokio::test]

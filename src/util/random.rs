@@ -18,6 +18,10 @@ impl SplitMix64 {
         self.next() >> 63 == 1
     }
 
+    pub(crate) fn uniform(&mut self) -> f64 {
+        (self.next() >> 32) as f64 / 4_294_967_296.0
+    }
+
     pub(crate) fn chance(&mut self, probability: f64) -> bool {
         ((self.next() >> 11) as f64 / (1u64 << 53) as f64) < probability
     }

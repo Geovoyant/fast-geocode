@@ -4,12 +4,12 @@ use rayon::prelude::*;
 
 use crate::{
     error::{Error, Result},
-    util::codec::{get_u64, put_u64},
+    util::codec::{get_bytes, get_u32, get_u64, put_bytes, put_u64},
 };
 
 use super::{
     super::footprint::Footprint,
-    block::{AtomBlock, CoordinateUse, block_of, number},
+    block::{AtomBlock, CoordinateUse, block_of},
 };
 
 const MAGIC: &[u8] = b"OGATOMS2";
@@ -39,15 +39,6 @@ pub(super) struct Frame<'a> {
     pub(super) bytes: &'a [u8],
 }
 
-fn field<'a>(input: &mut &'a [u8]) -> Result<&'a [u8]> {
-    let bytes = size(input)?;
-    let (value, rest) = input
-        .split_at_checked(bytes)
-        .ok_or(Error::Decode("truncated atom block"))?;
-    *input = rest;
-    Ok(value)
-}
-
 fn size(input: &mut &[u8]) -> Result<usize> {
     usize::try_from(get_u64(input)?)
         .map_err(|_| Error::Decode("atom block size exceeds address space"))
@@ -67,13 +58,12 @@ pub(super) fn decode_frame(bytes: &[u8], decoded: usize) -> Result<Vec<u8>> {
 pub(super) fn stage(block: &AtomBlock, out: &mut Vec<u8>) -> Result<()> {
     let mut rows = Vec::new();
     block.encode_rows(&mut rows);
-    put_u64(out, rows.len() as u64);
-    out.extend_from_slice(&rows);
+    put_bytes(out, &rows);
     block.encode_geometry(out)
 }
 
 pub(super) fn unstage(mut bytes: &[u8]) -> Result<AtomBlock> {
-    let rows = AtomBlock::decode_rows(field(&mut bytes)?)?;
+    let rows = AtomBlock::decode_rows(get_bytes(&mut bytes)?)?;
     AtomBlock::decode_geometry(bytes, rows, CoordinateUse::Exact)
 }
 
@@ -92,8 +82,6 @@ pub(super) fn encode(block: &AtomBlock) -> Result<Asset> {
     };
     let frames = block
         .split_frames()?
-        .into_iter()
-        .collect::<Vec<_>>()
         .into_par_iter()
         .map(|(key, part)| {
             let mut raw = Vec::new();
@@ -104,9 +92,7 @@ pub(super) fn encode(block: &AtomBlock) -> Result<Asset> {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(MAGIC);
     put_u64(&mut bytes, rows.len() as u64);
-    let packed = compress(&rows, LEVEL)?;
-    put_u64(&mut bytes, packed.len() as u64);
-    bytes.extend_from_slice(&packed);
+    put_bytes(&mut bytes, &compress(&rows, LEVEL)?);
     put_u64(&mut bytes, frames.len() as u64);
     let mut decoded = rows.len() as u64;
     let mut stored_edges = 0;
@@ -115,8 +101,7 @@ pub(super) fn encode(block: &AtomBlock) -> Result<Asset> {
         put_u64(&mut bytes, u64::from(row));
         put_u64(&mut bytes, u64::from(column));
         put_u64(&mut bytes, raw as u64);
-        put_u64(&mut bytes, packed.len() as u64);
-        bytes.extend_from_slice(&packed);
+        put_bytes(&mut bytes, &packed);
         decoded += raw as u64;
     }
     Ok(Asset {
@@ -135,7 +120,7 @@ pub(super) fn open(
         .strip_prefix(MAGIC)
         .ok_or(Error::Decode("invalid atom block signature"))?;
     let rows_bytes = size(&mut input)?;
-    let rows_packed = field(&mut input)?;
+    let rows_packed = get_bytes(&mut input)?;
     let count = size(&mut input)?;
     if count == 0 || count > 64 || rows_bytes as u64 > decoded {
         return Err(Error::Decode("invalid atom frame count or area rows"));
@@ -143,12 +128,12 @@ pub(super) fn open(
     let mut total = rows_bytes as u64;
     let mut frames = Vec::with_capacity(count);
     for _ in 0..count {
-        let key = [number(&mut input)?, number(&mut input)?];
+        let key = [get_u32(&mut input)?, get_u32(&mut input)?];
         if key[0] >= 2500 || key[1] >= 1250 {
             return Err(Error::Decode("invalid atom frame key"));
         }
         let raw = size(&mut input)?;
-        let bytes = field(&mut input)?;
+        let bytes = get_bytes(&mut input)?;
         total = total
             .checked_add(raw as u64)
             .ok_or(Error::Decode("invalid atom block size"))?;
@@ -176,29 +161,24 @@ pub(super) fn decode_geometry<A>(
     coordinates: CoordinateUse,
 ) -> Result<AtomBlock<A>> {
     if let [only] = frames {
-        let block = AtomBlock::decode_geometry(
-            &decode_frame(only.bytes, only.decoded)?,
-            rows,
-            coordinates,
-        )?;
-        if block.key() != asset_key(only.key) {
-            return Err(Error::Decode("atom frame key mismatch"));
-        }
-        return Ok(block);
+        return decode_one(rows, only, coordinates);
     }
     let shapes = frames
         .iter()
-        .map(|frame| {
-            let block = AtomBlock::decode_geometry(
-                &decode_frame(frame.bytes, frame.decoded)?,
-                vec![(); rows.len()],
-                coordinates,
-            )?;
-            if block.key() != asset_key(frame.key) {
-                return Err(Error::Decode("atom frame key mismatch"));
-            }
-            Ok(block)
-        })
+        .map(|frame| decode_one(vec![(); rows.len()], frame, coordinates))
         .collect::<Result<Vec<_>>>()?;
     AtomBlock::join_frames(rows, shapes)
+}
+
+fn decode_one<A>(
+    rows: Vec<A>,
+    frame: &Frame<'_>,
+    coordinates: CoordinateUse,
+) -> Result<AtomBlock<A>> {
+    let bytes = decode_frame(frame.bytes, frame.decoded)?;
+    let block = AtomBlock::decode_geometry(&bytes, rows, coordinates)?;
+    if block.key() != asset_key(frame.key) {
+        return Err(Error::Decode("atom frame key mismatch"));
+    }
+    Ok(block)
 }

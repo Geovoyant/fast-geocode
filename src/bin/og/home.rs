@@ -5,11 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use fast_geocode::{
-    builder::BuilderReport,
-    pack::{AUDIT_DIR, BUILD_REPORT_FILE, Reader},
-    record::Layer,
-};
+use fast_geocode::{bench::read_build_report, pack::Reader, record::Layer};
 use serde::{Deserialize, Serialize};
 
 use crate::regions::{self, Region};
@@ -33,12 +29,19 @@ impl Home {
         self.root.join("packs")
     }
 
-    pub(crate) fn pack_dir(&self, region: &Region) -> PathBuf {
-        self.packs_dir().join(region.slug())
-    }
-
-    pub(crate) fn named_pack_dir(&self, name: &str) -> PathBuf {
-        self.packs_dir().join(slugify(name))
+    pub(crate) fn pack_dir(&self, regions: &[&Region], name: Option<&str>) -> PathBuf {
+        let slug = match (regions, name) {
+            (_, Some(name)) => slugify(name),
+            ([region], None) => region.slug(),
+            (many, None) => slugify(
+                &many
+                    .iter()
+                    .map(|region| region.slug())
+                    .collect::<Vec<_>>()
+                    .join("-"),
+            ),
+        };
+        self.packs_dir().join(slug)
     }
 
     pub(crate) fn openaddresses_dir(&self) -> PathBuf {
@@ -95,18 +98,40 @@ impl Home {
             .with_context(|| format!("failed to write {}", path.display()))
     }
 
-    pub(crate) fn packs(&self) -> Vec<PackInfo> {
+    pub(crate) fn packs(&self) -> Packs {
+        let mut packs = Packs::default();
         let Ok(entries) = fs::read_dir(self.packs_dir()) else {
-            return Vec::new();
+            return packs;
         };
-        let mut packs: Vec<PackInfo> = entries
+        for dir in entries
             .filter_map(Result::ok)
-            .filter(|entry| entry.path().join("CURRENT").is_file())
-            .filter_map(|entry| PackInfo::read(&entry.path()))
-            .collect();
-        packs.sort_by_key(|pack| pack.name.to_lowercase());
+            .map(|entry| entry.path())
+            .filter(|dir| dir.join("CURRENT").is_file())
+        {
+            match PackInfo::read(&dir) {
+                Ok(pack) => packs.readable.push(pack),
+                Err(error) => packs
+                    .unreadable
+                    .push(format!("{}: {error:#}", dir_name(&dir))),
+            }
+        }
+        packs.readable.sort_by_key(|pack| pack.name.to_lowercase());
+        packs.unreadable.sort();
         packs
     }
+}
+
+#[derive(Default)]
+pub(crate) struct Packs {
+    pub readable: Vec<PackInfo>,
+    pub unreadable: Vec<String>,
+}
+
+pub(crate) fn dir_name(dir: &Path) -> String {
+    dir.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub(crate) struct Extract {
@@ -128,15 +153,10 @@ pub(crate) struct PackInfo {
 }
 
 impl PackInfo {
-    pub(crate) fn read(dir: &Path) -> Option<Self> {
-        let reader = Reader::open(dir).ok()?;
+    pub(crate) fn read(dir: &Path) -> Result<Self> {
+        let reader = Reader::open(dir)?;
         let manifest = reader.manifest();
-        let report = reader
-            .path()
-            .parent()
-            .map(|generation| generation.join(AUDIT_DIR).join(BUILD_REPORT_FILE))
-            .and_then(|path| fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice::<BuilderReport>(&bytes).ok());
+        let report = read_build_report(reader.path()).ok().flatten();
         let regions: Vec<&'static Region> = report
             .as_ref()
             .map(|report| {
@@ -149,9 +169,9 @@ impl PackInfo {
             .unwrap_or_default();
         let name = match regions.as_slice() {
             [region] => region.name.clone(),
-            _ => dir.file_name()?.to_string_lossy().into_owned(),
+            _ => dir_name(dir),
         };
-        Some(Self {
+        Ok(Self {
             name,
             dir: dir.to_path_buf(),
             regions,
@@ -198,11 +218,8 @@ pub(crate) struct BuildRecord {
     pub memory_budget_bytes: u64,
     pub threads: usize,
     pub finished_at: i64,
-    #[serde(default)]
     pub pack_format: u32,
-    #[serde(default)]
     pub openaddresses: bool,
-    #[serde(default)]
     pub overture: bool,
 }
 
@@ -224,8 +241,7 @@ pub(crate) fn estimate(
         .iter()
         .filter(|record| record.input_bytes > 0 && input_bytes > 0)
         .filter(|record| {
-            (fast_geocode::pack::MIN_PACK_SCHEMA_VERSION..=fast_geocode::pack::PACK_SCHEMA_VERSION)
-                .contains(&record.pack_format)
+            record.pack_format == fast_geocode::pack::PACK_SCHEMA_VERSION
                 && record.openaddresses == openaddresses
                 && !record.overture
         })

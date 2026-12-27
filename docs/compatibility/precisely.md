@@ -232,5 +232,6 @@ Send the candidate's `PB_KEY` and country to Lookup. For a bulk job, request an 
 | --- | --- |
 | Precisely-issued keys and licensed identifier lookups | Lookup accepts the `PB_KEY` from a fast-geocode result. Other key types such as `GNAF_PID`, `UDPRN`, `UPRN` and `EIR_CODE` are unsupported. |
 | Postal certification and delivery-point validation | Verify and Bulk Verify standardize and match against your pack. Workflows that require CASS or delivery-point validation need a certified service. |
+| Distances over 1 km | Reverse geocoding and Proximity Search look at most 1 km from the point. A larger `distance` is accepted, but nothing beyond 1 km is returned. |
 | Bulk job email | fast-geocode validates `notifyEmails` but sends no email. Poll the job status for completion. |
 | Bulk v1 paths | Use the v2 upload and job endpoints. |

@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from urllib.request import urlopen
 
-from report import START, WINDOW, passes, rate
+from report import START, WINDOW, passes, rate, read
 
 RESULTS = Path(os.environ.get("RESULTS", "."))
 HERE = Path(__file__).resolve().parent
@@ -102,9 +102,8 @@ def find_floor(engine):
                 active = []
                 break
             result.check_returncode()
-            with (RESULTS / "windows.csv").open() as f:
-                active = [r["op"] for r in csv.DictReader(f) if r["engine"] == engine
-                          and r["tag"] == tag and r["phase"] == "floor" and passes(r)]
+            active = [r["op"] for r in read(RESULTS / "windows.csv") if r["engine"] == engine
+                      and r["tag"] == tag and r["phase"] == "floor" and passes(r)]
             if not active:
                 break
         pending = [op for op in pending if op not in active]

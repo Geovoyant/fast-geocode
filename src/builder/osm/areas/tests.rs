@@ -1,8 +1,8 @@
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{collections::BTreeMap, path::Path, sync::LazyLock};
 
 use geo::{Covers, LineString, Point, Polygon};
 
-use crate::{search::structured::cell, test_support::TempDir};
+use crate::{error::Result, pinned, search::structured::cell, test_support::TempDir};
 
 use super::{
     super::{
@@ -11,7 +11,7 @@ use super::{
     },
     AtomBlock, Index, Layout, Report, Scratch,
     block::{CoordinateUse, block_of},
-    build, build_verified, frame, fs, read_atom_block, write_asset,
+    build_from, frame, fs, write_asset,
 };
 
 const STEM: &str = "admin-areas-2026-10-26";
@@ -87,7 +87,7 @@ fn ring(
 }
 
 fn build_assembled(
-    output: &std::path::Path,
+    output: &Path,
     kind: crate::record::ObjectType,
     id: i64,
     tags: &[(&str, &str)],
@@ -153,7 +153,7 @@ fn build_assembled(
     .expect("write assembled asset");
 }
 
-fn encoded_blocks(output: &std::path::Path) -> Vec<(Vec<u8>, u64)> {
+fn encoded_blocks(output: &Path) -> Vec<(Vec<u8>, u64)> {
     let index: Index = serde_json::from_slice(
         &fs::read(output.join(format!("{STEM}.index"))).expect("index file"),
     )
@@ -172,11 +172,20 @@ fn encoded_blocks(output: &std::path::Path) -> Vec<(Vec<u8>, u64)> {
         .collect()
 }
 
-fn read_assets(output: &std::path::Path) -> BTreeMap<[u32; 2], AtomBlock> {
+fn build(input: &Path, output: &Path, verify_points: u64) -> Result<()> {
+    build_from(input, output, Some(DATE), verify_points, None, None)
+}
+
+fn read_report(output: &Path) -> serde_json::Value {
+    let bytes = fs::read(output.join(format!("{STEM}.report.json"))).expect("report file");
+    serde_json::from_slice(&bytes).expect("producer report")
+}
+
+fn read_assets(output: &Path) -> BTreeMap<[u32; 2], AtomBlock> {
     encoded_blocks(output)
         .into_iter()
         .map(|(bytes, size)| {
-            let parsed = read_atom_block(&bytes, size).expect("atom block");
+            let parsed = frame::decode(&bytes, size).expect("atom block");
             (parsed.key, parsed)
         })
         .collect()
@@ -206,7 +215,7 @@ static WORLD_ASSET: LazyLock<TempDir> = LazyLock::new(|| {
         ways.push(ring(&mut nodes, id, &points, TOWN));
     }
     write_pbf(&input, &[nodes, ways]);
-    build_verified(&input, &out, Some(DATE), 512).expect("world asset");
+    build(&input, &out, 512).expect("world asset");
     temp
 });
 
@@ -338,7 +347,7 @@ fn an_open_relation_is_omitted_even_when_it_has_a_closed_shell() {
     let temp = TempDir::new("atom-open-ring");
     let input = temp.join("areas.osm.pbf");
     let output = temp.join("asset");
-    let write_relation = |path: &std::path::Path, tags: &[(&'static str, &'static str)]| {
+    let write_relation = |path: &Path, tags: &[(&'static str, &'static str)]| {
         let mut nodes = vec![
             node(1, 0.0, 0.0, &[]),
             node(2, 0.0, 0.004, &[]),
@@ -363,11 +372,8 @@ fn an_open_relation_is_omitted_even_when_it_has_a_closed_shell() {
             ("type", "boundary"),
         ],
     );
-    build_verified(&input, &output, Some(DATE), 128).expect("produce an empty verified asset");
-    let report: serde_json::Value = serde_json::from_slice(
-        &fs::read(output.join(format!("{STEM}.report.json"))).expect("report file"),
-    )
-    .expect("producer report");
+    build(&input, &output, 128).expect("produce an empty verified asset");
+    let report = read_report(&output);
     assert_eq!(
         report["omitted"]["relation:201"],
         "unmatched boundary way endpoints (0.0000000, 0.0000000), (0.0000000, 0.0040000)"
@@ -377,7 +383,7 @@ fn an_open_relation_is_omitted_even_when_it_has_a_closed_shell() {
 
     let official = temp.join("official.osm.pbf");
     write_relation(&official, WEST);
-    let error = build(&official, &temp.join("official"), Some(DATE))
+    let error = build(&official, &temp.join("official"), 0)
         .expect_err("an open official region fails the completeness gate");
     assert!(
         error
@@ -432,10 +438,7 @@ fn repaired_ring_is_reported_covers_both_lobes_and_rebuilds_identically() {
             fs::read(other).expect("second build")
         );
     }
-    let report: serde_json::Value = serde_json::from_slice(
-        &fs::read(first.join(format!("{STEM}.report.json"))).expect("report file"),
-    )
-    .expect("producer report");
+    let report = read_report(&first);
     assert_eq!(
         report["repairs"]["way:101"],
         serde_json::json!(["split a self-intersecting ring by even-odd coverage"])
@@ -475,11 +478,8 @@ fn named_linear_places_and_areas_without_geometry_ways_are_reported() {
     );
     let no_geometry = relation(202, &[], TOWN);
     write_pbf(&input, &[nodes, vec![closed, linear_place, no_geometry]]);
-    build(&input, &out, Some(DATE)).expect("asset with omitted relations");
-    let report: serde_json::Value = serde_json::from_slice(
-        &fs::read(out.join(format!("{STEM}.report.json"))).expect("report file"),
-    )
-    .expect("producer report");
+    build(&input, &out, 0).expect("asset with omitted relations");
+    let report = read_report(&out);
     assert_eq!(
         report["omitted"],
         serde_json::json!({
@@ -544,12 +544,9 @@ fn reports_nested_geometry_members_without_changing_direct_geometry() {
             (202, &[(301, "outer")]),
         ],
     );
-    build(&flattened, &direct, Some(DATE)).expect("asset from direct members");
-    build(&input, &out, Some(DATE)).expect("asset from relation with nested members");
-    let report: serde_json::Value = serde_json::from_slice(
-        &fs::read(out.join(format!("{STEM}.report.json"))).expect("report file"),
-    )
-    .expect("producer report");
+    build(&flattened, &direct, 0).expect("asset from direct members");
+    build(&input, &out, 0).expect("asset from relation with nested members");
+    let report = read_report(&out);
     assert_eq!(
         report["repairs"],
         serde_json::json!({
@@ -624,7 +621,7 @@ fn an_official_collection_covers_its_member_relations() {
         ],
     );
 
-    build_verified(&input, &output, Some(DATE), 128).expect("official collection asset");
+    build(&input, &output, 128).expect("official collection asset");
     let blocks = read_assets(&output);
     assert!(lookup(&blocks, -0.007, 0.0).contains(&204));
     assert!(lookup(&blocks, 0.005, 0.0).contains(&204));
@@ -689,7 +686,7 @@ fn informal_place_outlines_keep_the_official_region_slot() {
         })
         .collect::<Vec<_>>();
     write_pbf(&input, &[nodes, ways]);
-    build(&input, &output, Some(DATE)).expect("area asset");
+    build(&input, &output, 0).expect("area asset");
     let blocks = read_assets(&output);
     let areas = blocks[&block_of(cell(0, 0))]
         .containing_areas(0, 0)
@@ -731,7 +728,7 @@ fn a_late_index_collision_keeps_the_existing_file_and_allows_retry() {
     );
     write_pbf(&input, &[nodes, vec![boundary]]);
 
-    let error = build(&input, &output, Some(DATE)).expect_err("index name already exists");
+    let error = build(&input, &output, 0).expect_err("index name already exists");
     assert!(matches!(
         error,
         Error::IoPath { action: "failed to publish", path, source }
@@ -745,7 +742,7 @@ fn a_late_index_collision_keeps_the_existing_file_and_allows_retry() {
     assert_eq!(names, [index.file_name().expect("index name")]);
 
     fs::remove_file(&index).expect("release the test's index name");
-    build(&input, &output, Some(DATE)).expect("retry the asset build");
+    build(&input, &output, 0).expect("retry the asset build");
     assert_eq!(read_assets(&output).len(), 1);
 }
 
@@ -760,7 +757,7 @@ static COMPLETE_RELEASE: LazyLock<TempDir> = LazyLock::new(|| {
         TOWN,
     );
     write_pbf(&input, &[nodes, vec![outline]]);
-    build(&input, &temp.join("release"), Some(DATE)).expect("complete reference release");
+    build(&input, &temp.join("release"), 0).expect("complete reference release");
     temp
 });
 
@@ -783,7 +780,7 @@ fn a_build_resumes_after_publishing_checksums_but_before_publishing_the_index() 
         let diagnostic = output.join(format!("{STEM}.rejected-earlier.report.json"));
         fs::write(&diagnostic, b"earlier diagnostic").expect("retain an earlier diagnostic");
 
-        build(&COMPLETE_RELEASE.join("world.osm.pbf"), &output, Some(DATE))
+        build(&COMPLETE_RELEASE.join("world.osm.pbf"), &output, 0)
             .expect("resume a matching interrupted release");
         for name in &files {
             assert_eq!(
@@ -810,7 +807,7 @@ fn a_recovery_keeps_an_unrelated_report_and_refuses_to_publish_the_index() {
     let report = output.join(format!("{STEM}.report.json"));
     fs::write(&report, b"unrelated report").expect("write the unrelated report");
 
-    let error = build(&COMPLETE_RELEASE.join("world.osm.pbf"), &output, Some(DATE))
+    let error = build(&COMPLETE_RELEASE.join("world.osm.pbf"), &output, 0)
         .expect_err("refuse to reuse an unrelated report");
     assert_eq!(
         error.to_string(),
@@ -838,7 +835,7 @@ fn a_recovery_never_reuses_a_symlink_to_a_matching_part() {
     let target = original.join(part_name);
     std::os::unix::fs::symlink(&target, &destination).expect("reserve the part name with a link");
 
-    let error = build(&COMPLETE_RELEASE.join("world.osm.pbf"), &output, Some(DATE))
+    let error = build(&COMPLETE_RELEASE.join("world.osm.pbf"), &output, 0)
         .expect_err("refuse to reuse a symlink");
     assert_eq!(
         error.to_string(),
@@ -884,10 +881,7 @@ fn a_retraced_segment_is_outside_the_repaired_area() {
         &[],
         1,
     );
-    let report: serde_json::Value = serde_json::from_slice(
-        &fs::read(output.join(format!("{STEM}.report.json"))).expect("producer report file"),
-    )
-    .expect("producer report");
+    let report = read_report(&output);
     assert_eq!(
         report["repairs"]["way:10"],
         serde_json::json!(["removed retraced ring segments"])
@@ -902,34 +896,11 @@ fn a_retraced_segment_is_outside_the_repaired_area() {
 
 #[test]
 fn areas_build_lists_checksums_for_the_release_files() {
-    use ring::digest::{Context as Sha256, SHA256};
-
-    use crate::pinned;
-
-    let temp = TempDir::new("areas-release");
-    let input = temp.join("planet.osm.pbf");
-    let output = temp.join("release");
-    write_pbf(
-        &input,
-        &[
-            vec![
-                node(1, 0.0, 0.0, &[]),
-                node(2, 0.0, 0.004, &[]),
-                node(3, 0.004, 0.0, &[]),
-            ],
-            vec![way(
-                10,
-                &[1, 2, 3, 1],
-                &[("name", "Annex"), ("place", "suburb")],
-            )],
-        ],
-    );
-    build(&input, &output, Some("2026-10-26")).expect("produce release");
+    let output = COMPLETE_RELEASE.join("release");
     let line = |extension| {
-        let name = format!("admin-areas-2026-10-26.{extension}");
-        let mut sha = Sha256::new(&SHA256);
-        sha.update(&fs::read(output.join(&name)).expect("asset"));
-        format!("{}  {name}\n", pinned::hex(sha))
+        let name = format!("{STEM}.{extension}");
+        let bytes = fs::read(output.join(&name)).expect("asset");
+        format!("{}  {name}\n", pinned::sha256_hex(&bytes))
     };
     assert_eq!(
         fs::read_to_string(output.join("SHA256SUMS")).expect("release checksums"),

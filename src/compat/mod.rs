@@ -9,6 +9,8 @@ pub(crate) mod route;
 pub(crate) mod time_zone;
 pub(crate) mod usps;
 
+use std::io::{self, Write};
+
 use axum::{
     Router,
     body::{Body, Bytes},
@@ -19,13 +21,15 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::StreamExt;
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 use crate::{
     api::{ForwardCollection, ForwardFeature, PartMatch, QueryMatch, ReverseCollection},
     http::server::{self, AppState},
-    http::{house, problem::Problem, request_id::Logged},
+    http::{house, jobs::STREAM_CHUNK_BYTES, problem::Problem, request_id::Logged},
     ids::{self, RecordId},
     record::Layer,
+    util::geo::EARTH_RADIUS_M,
 };
 
 pub(crate) fn utc_date_time(seconds: u64) -> String {
@@ -218,10 +222,6 @@ impl Args {
             .map(|(_, value)| value.as_str())
     }
 
-    fn copied(&self) -> Self {
-        Self(self.0.clone())
-    }
-
     fn with(&self, name: &'static str, value: String) -> Self {
         let mut args = Self(
             self.0
@@ -234,18 +234,20 @@ impl Args {
         args
     }
 
-    fn query<T: serde::de::DeserializeOwned>(
-        &self,
-    ) -> Result<Query<T>, axum::extract::rejection::QueryRejection> {
-        let encoded = serde_urlencoded::to_string(&self.0).unwrap_or_default();
-        let uri = format!("/?{encoded}")
-            .parse()
-            .unwrap_or_else(|_| axum::http::Uri::from_static("/"));
-        Query::try_from_uri(&uri)
+    fn query<T: serde::de::DeserializeOwned>(&self) -> Result<Query<T>, Problem> {
+        let encoded = serde_urlencoded::to_string(&self.0)
+            .map_err(|error| Problem::internal(error.into()))?;
+        serde_urlencoded::from_str(&encoded)
+            .map(Query)
+            .map_err(|_| Problem::unparsable_parameters())
     }
 }
 
 pub(crate) fn name_joined_areas(pack: &crate::pack::Reader, context: &mut crate::api::Context) {
+    let joined = |name: &str| name.contains('/');
+    if !context.areas().any(|area| joined(&area.name)) {
+        return;
+    }
     let Some(languages) = place_languages(pack, context) else {
         return;
     };
@@ -259,7 +261,6 @@ pub(crate) fn name_joined_areas(pack: &crate::pack::Reader, context: &mut crate:
         &mut context.region,
         &mut context.country,
     ];
-    let joined = |name: &str| name.contains('/');
     for area in areas.into_iter().flatten() {
         if !joined(&area.name) {
             continue;
@@ -425,7 +426,10 @@ fn with_street_postcode(address: &mut crate::api::Address, street_postcode: Opti
 }
 
 pub(crate) mod native {
+    use std::sync::{Arc, atomic::AtomicBool};
+
     use super::*;
+    use crate::http::batch;
     pub(super) use crate::http::house::ask_again;
 
     fn local_forward(
@@ -483,36 +487,158 @@ pub(crate) mod native {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum Caller<'a> {
+        Request(&'a AppState),
+        Batch(&'a AppState, &'a Arc<AtomicBool>),
+    }
+
+    impl<'a> Caller<'a> {
+        pub(crate) fn state(self) -> &'a AppState {
+            match self {
+                Self::Request(state) | Self::Batch(state, _) => state,
+            }
+        }
+
+        pub(crate) async fn geocode(self, args: Args) -> Result<ForwardCollection, Problem> {
+            let args_lang = args.get("lang").is_some();
+            one_per_house(
+                args,
+                crate::http::bounds::MAX_SEARCH_LIMIT,
+                |found: &mut ForwardCollection| &mut found.features,
+                |args| async move {
+                    match self {
+                        Self::Request(state) => {
+                            let query = Ok(args.query()?);
+                            Ok(server::geocode(State(state.clone()), query).await?.0)
+                        }
+                        Self::Batch(state, cancel) => {
+                            batch_item(state, server::GEOCODE, &args, cancel)
+                        }
+                    }
+                },
+            )
+            .await
+            .map(|found| local_forward(self.state(), args_lang, found))
+        }
+
+        pub(crate) async fn places(self, args: Args) -> Result<ForwardCollection, Problem> {
+            let args_lang = args.get("lang").is_some();
+            let found = match self {
+                Self::Request(state) => {
+                    let query = Ok(args.query()?);
+                    server::places(State(state.clone()), query).await?.0
+                }
+                Self::Batch(state, cancel) => batch_item(state, server::PLACES, &args, cancel)?,
+            };
+            Ok(local_forward(self.state(), args_lang, found))
+        }
+
+        pub(crate) async fn autocomplete(self, args: Args) -> Result<ForwardCollection, Problem> {
+            let args_lang = args.get("lang").is_some();
+            let found = match self {
+                Self::Request(state) => {
+                    let query = Ok(args.query()?);
+                    server::autocomplete_lookup(state.clone(), query).await?
+                }
+                Self::Batch(state, cancel) => {
+                    batch_item(state, server::AUTOCOMPLETE, &args, cancel)?
+                }
+            };
+            Ok(local_forward(self.state(), args_lang, found))
+        }
+
+        pub(crate) async fn reverse(self, args: Args) -> Result<ReverseCollection, Problem> {
+            let args_lang = args.get("lang").is_some();
+            let mut found = one_per_house(
+                args,
+                crate::http::bounds::MAX_SEARCH_LIMIT,
+                |found: &mut ReverseCollection| &mut found.features,
+                |args| async move {
+                    match self {
+                        Self::Request(state) => {
+                            let query = Ok(args.query()?);
+                            Ok(server::reverse(State(state.clone()), query).await?.0)
+                        }
+                        Self::Batch(state, cancel) => {
+                            batch_item(state, server::REVERSE, &args, cancel)
+                        }
+                    }
+                },
+            )
+            .await?;
+            for feature in &mut found.features {
+                as_vendors_write(self.state(), args_lang, &mut feature.properties.common);
+            }
+            Ok(found)
+        }
+
+        pub(crate) async fn lookup(
+            self,
+            named: &OgRef,
+            lang: Option<&str>,
+        ) -> Result<Option<ForwardCollection>, Problem> {
+            let found = match named {
+                OgRef::Labelled { label, .. } => {
+                    let args = Args::new()
+                        .set("q", label)
+                        .set("limit", LABEL_CANDIDATES.to_string())
+                        .maybe("lang", lang);
+                    self.geocode(args).await
+                }
+                OgRef::Catalogued { id, .. } => {
+                    let args = Args::new().set("ids", id.as_str()).maybe("lang", lang);
+                    self.places(args).await
+                }
+            };
+            match found {
+                Ok(mut collection) => {
+                    keep_named(&mut collection, named);
+                    Ok(Some(collection))
+                }
+                Err(problem) if problem.status() == 400 => Ok(None),
+                Err(problem) => Err(problem),
+            }
+        }
+    }
+
+    fn batch_item<P, Q, A, K>(
+        state: &AppState,
+        lookup: batch::Lookup<P, Q, A, K>,
+        args: &Args,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<A, Problem>
+    where
+        P: serde::de::DeserializeOwned,
+    {
+        let Query(params) = args.query()?;
+        let query = (lookup.prepare)(state, params)?;
+        let item = batch::look_up(state, lookup, None, query, cancel);
+        match (item.response, item.error) {
+            (Some(response), _) => Ok(response),
+            (None, Some(problem)) => Err(problem),
+            (None, None) => Err(Problem::internal(anyhow::anyhow!(
+                "a batch item has neither an answer nor an error"
+            ))),
+        }
+    }
+
     pub(crate) async fn geocode(
         state: &AppState,
         args: Args,
     ) -> Result<ForwardCollection, Problem> {
-        let args_lang = args.get("lang").is_some();
-        one_per_house(
-            args,
-            crate::http::bounds::MAX_SEARCH_LIMIT,
-            |found: &mut ForwardCollection| &mut found.features,
-            |args| async move { Ok(server::geocode(State(state.clone()), args.query()).await?.0) },
-        )
-        .await
-        .map(|found| local_forward(state, args_lang, found))
+        Caller::Request(state).geocode(args).await
     }
 
     pub(crate) async fn places(state: &AppState, args: Args) -> Result<ForwardCollection, Problem> {
-        let args_lang = args.get("lang").is_some();
-        server::places(State(state.clone()), args.query())
-            .await
-            .map(|json| local_forward(state, args_lang, json.0))
+        Caller::Request(state).places(args).await
     }
 
     pub(crate) async fn autocomplete(
         state: &AppState,
         args: Args,
     ) -> Result<ForwardCollection, Problem> {
-        let args_lang = args.get("lang").is_some();
-        server::autocomplete_lookup(state.clone(), args.query())
-            .await
-            .map(|found| local_forward(state, args_lang, found))
+        Caller::Request(state).autocomplete(args).await
     }
 
     pub(crate) async fn search(state: &AppState, args: Args) -> Result<ForwardCollection, Problem> {
@@ -521,7 +647,7 @@ pub(crate) mod native {
             .and_then(|limit| limit.parse::<usize>().ok())
             .filter(|limit| *limit > 0);
         let query = args.get("q").map(str::to_owned);
-        let mut addresses = geocode(state, args.copied()).await?;
+        let mut addresses = geocode(state, args.clone()).await?;
         let places = self::places(state, args).await?.features;
         let limit = limit.unwrap_or_else(|| addresses.features.len().max(places.len()));
         addresses.features.retain(|feature| {
@@ -652,20 +778,7 @@ pub(crate) mod native {
         state: &AppState,
         args: Args,
     ) -> Result<ReverseCollection, Problem> {
-        let args_lang = args.get("lang").is_some();
-        one_per_house(
-            args,
-            crate::http::bounds::MAX_SEARCH_LIMIT,
-            |found: &mut ReverseCollection| &mut found.features,
-            |args| async move { Ok(server::reverse(State(state.clone()), args.query()).await?.0) },
-        )
-        .await
-        .map(|mut found| {
-            for feature in &mut found.features {
-                as_vendors_write(state, args_lang, &mut feature.properties.common);
-            }
-            found
-        })
+        Caller::Request(state).reverse(args).await
     }
 
     pub(crate) async fn landmarks(
@@ -714,7 +827,7 @@ pub(crate) mod native {
         args: Args,
     ) -> Result<ForwardCollection, Problem> {
         let args_lang = args.get("lang").is_some();
-        server::of_categories(State(state.clone()), categories, args.query())
+        server::of_categories(State(state.clone()), categories, Ok(args.query()?))
             .await
             .map(|json| local_forward(state, args_lang, json.0))
     }
@@ -724,48 +837,13 @@ pub(crate) mod native {
         named: &OgRef,
         lang: Option<&str>,
     ) -> Result<Option<ForwardFeature>, Problem> {
-        Ok(lookup(state, named, lang)
+        Ok(Caller::Request(state)
+            .lookup(named, lang)
             .await?
             .and_then(|collection| collection.features.into_iter().next()))
     }
 
-    pub(crate) async fn lookup(
-        state: &AppState,
-        named: &OgRef,
-        lang: Option<&str>,
-    ) -> Result<Option<ForwardCollection>, Problem> {
-        let label = match named {
-            OgRef::Labelled { label, .. } => label,
-            OgRef::Catalogued { id, .. } => {
-                return match places(
-                    state,
-                    Args::new().set("ids", id.as_str()).maybe("lang", lang),
-                )
-                .await
-                {
-                    Ok(mut collection) => {
-                        keep_named(&mut collection, named);
-                        Ok(Some(collection))
-                    }
-                    Err(problem) if problem.status() == 400 => Ok(None),
-                    Err(problem) => Err(problem),
-                };
-            }
-        };
-        let args = Args::new()
-            .set("q", label)
-            .set("limit", LABEL_CANDIDATES.to_string())
-            .maybe("lang", lang);
-        let mut collection = match geocode(state, args).await {
-            Ok(collection) => collection,
-            Err(problem) if problem.status() == 400 => return Ok(None),
-            Err(problem) => return Err(problem),
-        };
-        keep_named(&mut collection, named);
-        Ok(Some(collection))
-    }
-
-    pub(crate) fn keep_named(collection: &mut ForwardCollection, named: &OgRef) {
+    fn keep_named(collection: &mut ForwardCollection, named: &OgRef) {
         let same_id = |feature: &ForwardFeature| feature.properties.common.id == named.id();
         let same_label = |feature: &ForwardFeature| {
             Some(feature.properties.common.label.as_str()) == named.label()
@@ -787,7 +865,7 @@ pub(crate) mod native {
             .collect();
     }
 
-    pub(crate) const LABEL_CANDIDATES: usize = 10;
+    const LABEL_CANDIDATES: usize = 10;
 }
 
 #[derive(Debug)]
@@ -827,11 +905,51 @@ impl IntoResponse for VendorError {
     }
 }
 
-pub(crate) fn channel_body(chunks: tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>) -> Body {
+pub(crate) fn channel_body(chunks: mpsc::Receiver<io::Result<Bytes>>) -> Body {
     let stream = futures_util::stream::unfold(chunks, |mut chunks| async move {
         chunks.recv().await.map(|chunk| (chunk, chunks))
     });
     Body::from_stream(stream.fuse())
+}
+
+#[derive(Debug)]
+pub(crate) struct ChunkWriter {
+    chunk: Vec<u8>,
+    chunks: mpsc::Sender<io::Result<Bytes>>,
+}
+
+impl Write for ChunkWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.chunk.extend_from_slice(bytes);
+        if self.chunk.len() >= STREAM_CHUNK_BYTES {
+            self.flush()?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        let chunk = Bytes::from(std::mem::take(&mut self.chunk));
+        self.chunks
+            .blocking_send(Ok(chunk))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the reader has gone"))
+    }
+}
+
+pub(crate) fn write_chunks(
+    chunks: mpsc::Sender<io::Result<Bytes>>,
+    write: impl FnOnce(&mut ChunkWriter) -> io::Result<()>,
+) {
+    let mut out = ChunkWriter {
+        chunk: Vec::with_capacity(STREAM_CHUNK_BYTES),
+        chunks,
+    };
+    let written = write(&mut out).and_then(|()| out.flush());
+    if let Err(error) = written {
+        let _ = out.chunks.blocking_send(Err(error));
+    }
 }
 
 pub(crate) fn read_record<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
@@ -846,11 +964,46 @@ pub(crate) fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
         .filter(|value| !value.is_empty())
 }
 
+pub(crate) fn given(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+pub(crate) fn first_language(list: &str) -> Option<&str> {
+    list.split(',').map(str::trim).find(|code| !code.is_empty())
+}
+
+pub(crate) fn address_line(number: Option<&str>, street: Option<&str>) -> Option<String> {
+    let line = [number, street]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!line.is_empty()).then_some(line)
+}
+
 pub(crate) fn country_code(context: &crate::api::Context) -> Option<&str> {
     context.country.as_ref()?.code.as_deref()
 }
 
 pub(crate) const NEAREST_HOUSE_RADIUS_M: f64 = 150.0;
+
+pub(crate) fn circle_bbox([lon, lat]: [f64; 2], radius_m: f64) -> [f64; 4] {
+    let angular = radius_m / EARTH_RADIUS_M;
+    let lat_span = angular.to_degrees();
+    let south = (lat - lat_span).max(-90.0);
+    let north = (lat + lat_span).min(90.0);
+    if south > -90.0 && north < 90.0 {
+        let lon_span = (angular.sin() / lat.to_radians().cos())
+            .min(1.0)
+            .asin()
+            .to_degrees();
+        let (west, east) = (lon - lon_span, lon + lon_span);
+        if west >= -180.0 && east <= 180.0 {
+            return [west, south, east, north];
+        }
+    }
+    [-180.0, south, 180.0, north]
+}
 
 pub(crate) fn radius(metres: f64) -> String {
     metres
@@ -956,6 +1109,18 @@ mod tests {
         assert_eq!(without_kind("Berlin"), "Berlin");
         assert_eq!(without_kind("County Cork"), "Cork");
         assert_eq!(without_kind("Statesville"), "Statesville");
+    }
+
+    #[test]
+    fn a_circle_over_a_pole_or_the_antimeridian_is_boxed_at_every_longitude() {
+        for centre in [[179.99, 0.0], [-179.99, 0.0], [10.0, 89.99]] {
+            let [west, _, east, _] = circle_bbox(centre, 5_000.0);
+            assert_eq!([west, east], [-180.0, 180.0], "{centre:?}");
+        }
+        let [west, south, east, north] = circle_bbox([10.0, 0.0], 5_000.0);
+        assert!(9.9 < west && west < 9.96 && 10.04 < east && east < 10.1);
+        assert!(-0.05 < south && south < -0.04 && 0.04 < north && north < 0.05);
+        assert_eq!(circle_bbox([10.0, 20.0], 0.0), [10.0, 20.0, 10.0, 20.0]);
     }
 
     #[expect(
@@ -1064,7 +1229,7 @@ mod tests {
     async fn a_country_named_in_several_languages_takes_the_places_own() {
         use crate::http::server::router_tests::state_for;
         let pack = STATED_NAMES.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let q = "q=67%20Route%20de%20la%20T%C3%A9l%C3%A9cabine";
         let here = get_json(&router, &format!("/compat/here/v1/geocode?{q}")).await;
         assert_eq!(
@@ -1091,7 +1256,7 @@ mod tests {
     async fn a_local_name_is_in_the_language_its_place_speaks() {
         use crate::http::server::router_tests::state_for;
         let pack = STATED_NAMES.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let get = |uri: String| get_json(&router, uri);
         let q = "addressQuery=1%20Marienplatz";
         let languages = |answer: &Value| {
@@ -1329,7 +1494,7 @@ mod tests {
     async fn a_default_language_picks_among_alike_names_and_a_plate_code_is_the_county_code() {
         use crate::http::server::router_tests::state_for;
         let pack = DEFAULTS.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let google = get_json(
             &router,
             "/compat/google/v4/geocode/address?addressQuery=1600%20Amphitheatre%20Parkway",
@@ -1362,7 +1527,7 @@ mod tests {
     async fn a_building_is_the_premise_and_a_door_is_a_door() {
         use crate::http::server::router_tests::state_for;
         let pack = DEFAULTS.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let router = &router;
         let call = |request| async move { send(router, request).await.json() };
         let google = call(get(
@@ -1413,7 +1578,7 @@ mod tests {
     async fn the_narrowest_of_nested_areas_answers_and_unrelated_ones_stay() {
         use crate::http::server::router_tests::state_for;
         let pack = DEFAULTS.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let titles = |q: &str| {
             let answer = get_json(&router, format!("/compat/here/v1/geocode?q={q}"));
             async move {
@@ -1436,7 +1601,7 @@ mod tests {
     async fn every_vendor_names_a_stated_town_in_the_language_asked() {
         use crate::http::server::router_tests::state_for;
         let pack = STATED_NAMES.join("pack");
-        let router = crate::runtime::build_router(state_for(&pack, true), None, None);
+        let router = crate::runtime::build_router(state_for(&pack), None, None);
         let router = &router;
         let call = |request| async move { send(router, request).await.json() };
         let get = |uri: String| get_json(router, uri);

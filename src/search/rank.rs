@@ -33,7 +33,6 @@ pub struct Signals {
     pub inexact_query_words: u8,
     pub focus_band: u8,
     pub precision: u8,
-    pub poi: bool,
     pub demoted: bool,
     pub window_rank: u16,
     pub reading: u8,

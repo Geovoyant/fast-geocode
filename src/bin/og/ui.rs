@@ -17,7 +17,7 @@ use crate::{
     format,
     home::PackInfo,
     job::{BuildInput, Step, Unit},
-    regions,
+    regions::{self, Region},
 };
 
 const ACCENT: Color = Color::Rgb(92, 184, 255);
@@ -77,7 +77,7 @@ fn panel(title: &str) -> Block<'static> {
 }
 
 fn width(text: &str) -> usize {
-    text.chars().count()
+    Span::raw(text).width()
 }
 
 fn pad(text: &str, cells: usize) -> String {
@@ -86,7 +86,12 @@ fn pad(text: &str, cells: usize) -> String {
 
 fn cut(text: &str, cells: usize) -> String {
     if width(text) > cells {
-        let keep: String = text.chars().take(cells.saturating_sub(1)).collect();
+        let keep = text
+            .char_indices()
+            .map(|(at, c)| &text[..at + c.len_utf8()])
+            .take_while(|start| width(start) < cells)
+            .last()
+            .unwrap_or_default();
         format!("{keep}…")
     } else {
         text.to_string()
@@ -142,7 +147,7 @@ fn choice(label: &str, value: Vec<Span<'static>>) -> Line<'static> {
 
 fn answers(app: &App, count: usize, live: bool) -> Vec<Line<'static>> {
     let mut region = vec![
-        plain(app.region.label.clone()),
+        plain(app.build_label()),
         span(format!("  {}", format::bytes(app.input_bytes())), DIM),
     ];
     if !app.downloads() {
@@ -214,7 +219,7 @@ pub(crate) fn build_header(app: &App) -> Vec<Line<'static>> {
         Line::raw(""),
         Line::from(vec![
             plain("    "),
-            bold(format!("Building {}", app.region.label)),
+            bold(format!("Building {}", app.build_label())),
         ]),
         Line::raw(""),
     ]
@@ -255,7 +260,7 @@ pub(crate) fn done_summary(app: &App) -> Vec<Line<'static>> {
         ]),
         Line::from(vec![
             span("    Serve it        ", DIM),
-            span(format!("og serve {}", app.region.slug()), ACCENT),
+            span(app.serve_command(), ACCENT),
         ]),
         Line::from(vec![
             span("    Build it again  ", DIM),
@@ -323,6 +328,16 @@ fn footer(frame: &mut Frame, app: &App, hints: &[(&str, &str)]) {
 
 fn home(frame: &mut Frame, area: Rect, app: &App) {
     let on_build = app.home_cursor == app.packs.len();
+    let [area, unreadable] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(u16::from(!app.unreadable_packs.is_empty())),
+    ])
+    .areas(area);
+    let problems = format!("   ! Cannot open {}", app.unreadable_packs.join(" · "));
+    frame.render_widget(
+        Paragraph::new(span(cut(&problems, unreadable.width as usize), WARN)),
+        unreadable,
+    );
     if app.packs.is_empty() {
         let lines = vec![
             Line::from(bold("   Your Packs")),
@@ -374,7 +389,13 @@ fn home(frame: &mut Frame, area: Rect, app: &App) {
         span("+ ", ACCENT),
         emphasis("Build a Pack", on_build),
     ]));
-    frame.render_widget(Paragraph::new(list), left);
+    let selected = if on_build {
+        list.len()
+    } else {
+        app.home_cursor + 3
+    };
+    let above = selected.saturating_sub(usize::from(left.height)) as u16;
+    frame.render_widget(Paragraph::new(list).scroll((above, 0)), left);
 
     let detail = if on_build {
         vec![
@@ -457,11 +478,7 @@ fn pack_detail(pack: &PackInfo, update: Option<i64>, now: i64) -> Vec<Line<'stat
             match pack.regions.as_slice() {
                 [] => "not from the catalog".to_string(),
                 [region] => region.label.clone(),
-                many => many
-                    .iter()
-                    .map(|region| region.name.clone())
-                    .collect::<Vec<_>>()
-                    .join(" · "),
+                many => region_names(many, " · "),
             },
         ),
         detail_line(
@@ -583,11 +600,7 @@ fn region(frame: &mut Frame, area: Rect, app: &App) {
     }
     if !app.picked.is_empty() {
         let picked = app.build_regions();
-        let names = picked
-            .iter()
-            .map(|region| region.name.clone())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let names = region_names(&picked, ", ");
         let secs: Option<f64> = picked
             .iter()
             .map(|region| app.estimate_for(region).map(|estimate| estimate.secs))
@@ -637,7 +650,7 @@ fn region(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         vec![
             ("↑↓", "move"),
-            ("space", "select"),
+            ("tab", "select"),
             enter,
             ("esc", "clear search"),
         ]
@@ -734,10 +747,27 @@ fn button(label: &str, selected: bool, enabled: bool) -> Span<'static> {
     }
 }
 
+fn button_row(labels: &[&str], cursor: usize) -> Vec<Span<'static>> {
+    let mut row = vec![plain("  ")];
+    for (index, label) in labels.iter().enumerate() {
+        row.push(button(label, index == cursor, true));
+        row.push(plain("  "));
+    }
+    row
+}
+
+fn region_names(regions: &[&Region], separator: &str) -> String {
+    let names: Vec<&str> = regions.iter().map(|region| region.name.as_str()).collect();
+    names.join(separator)
+}
+
 fn confirm(frame: &mut Frame, area: Rect, app: &App) {
     let (newest, live_done, live_error) = match &*app.live.lock().expect("live lock") {
         Live::Checking => (None, false, None),
-        Live::Checked { remote, data_at } => (*data_at, true, remote.as_ref().err().cloned()),
+        Live::Checked {
+            remote_bytes,
+            data_at,
+        } => (*data_at, true, remote_bytes.as_ref().err().cloned()),
     };
     let picked = app.build_regions();
     let inputs = app.build_inputs();
@@ -824,11 +854,7 @@ fn confirm(frame: &mut Frame, area: Rect, app: &App) {
         field("Output", vec![plain(app.pack_dir().display().to_string())]),
     ]);
     if several {
-        let names = picked
-            .iter()
-            .map(|region| region.name.clone())
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let names = region_names(&picked, " · ");
         lines.push(field(
             "Regions",
             vec![plain(cut(&names, area.width.saturating_sub(20) as usize))],
@@ -1098,8 +1124,9 @@ fn running_line(app: &App, step: &Step, done: u64, inner: usize) -> Line<'static
     match (step.unit, step.total) {
         (unit, Some(total)) if unit != Unit::None && total > 0 => {
             let ratio = (done as f64 / total as f64).min(1.0);
-            let rate = done as f64 / elapsed.max(0.001);
-            let speed = if elapsed < 1.0 || done == 0 {
+            let new = done.saturating_sub(step.kept);
+            let rate = new as f64 / elapsed.max(0.001);
+            let speed = if elapsed < 1.0 || new == 0 {
                 String::new()
             } else {
                 match unit {
@@ -1107,7 +1134,7 @@ fn running_line(app: &App, step: &Step, done: u64, inner: usize) -> Line<'static
                     _ => format!("{}/s", format::count(rate as u64)),
                 }
             };
-            let left = if elapsed < 1.0 || done == 0 {
+            let left = if elapsed < 1.0 || new == 0 {
                 String::new()
             } else {
                 format::duration(total.saturating_sub(done) as f64 / rate)
@@ -1265,11 +1292,7 @@ fn done(frame: &mut Frame, area: Rect, app: &App) {
     };
     let more =
         |text: String, color: Color| Line::from(vec![plain(" ".repeat(20)), span(text, color)]);
-    let mut buttons = vec![plain("  ")];
-    for (index, label) in app::DONE_ITEMS.iter().enumerate() {
-        buttons.push(button(label, index == app.done_cursor, true));
-        buttons.push(plain("  "));
-    }
+    let buttons = button_row(&app::DONE_ITEMS, app.done_cursor);
     let lines = vec![
         Line::raw(""),
         Line::from(vec![
@@ -1291,7 +1314,7 @@ fn done(frame: &mut Frame, area: Rect, app: &App) {
         Line::raw(""),
         Line::from(bold("   Next")),
         Line::raw(""),
-        step("Serve the API", format!("og serve {}", app.region.slug())),
+        step("Serve the API", app.serve_command()),
         more(
             format!("then GET http://{}/geocode?q=…", app::SERVE_ADDRESS),
             DIM,
@@ -1596,13 +1619,14 @@ fn batch_table(app: &App, area: Rect) -> Vec<Line<'static>> {
             emphasis(address, selected),
             plain("  "),
         ];
-        match row.hit() {
-            Some(hit) => {
+        match (row.hit(), &row.answer) {
+            (Some(hit), _) => {
                 spans.push(span("✓ ", OK));
                 spans.push(plain(pad(&cut(&hit.label, match_width), match_width)));
                 spans.push(span(format!("  {}", measure(hit.measure)), DIM));
             }
-            None => spans.push(span("– no match", DIM)),
+            (None, Err(error)) => spans.push(span(format!("✗ {}", cut(error, match_width)), ERR)),
+            (None, Ok(_)) => spans.push(span("– no match", DIM)),
         }
         lines.push(Line::from(spans));
     }
@@ -1790,19 +1814,18 @@ fn visible_columns(widths: &[usize], selected: usize, avail: usize) -> std::ops:
 const MATCH_WIDTH: usize = 20;
 const LAT_WIDTH: usize = 9;
 const LON_WIDTH: usize = 10;
-const LAST_WIDTH: usize = ACCURACY_WIDTH;
 const ACCURACY_WIDTH: usize = "interpolated".len();
 
 fn query_width(inner: usize) -> usize {
     inner
-        .saturating_sub(3 + 2 + MATCH_WIDTH + 2 + LAT_WIDTH + 2 + LON_WIDTH + 2 + LAST_WIDTH)
+        .saturating_sub(3 + 2 + MATCH_WIDTH + 2 + LAT_WIDTH + 2 + LON_WIDTH + 2 + ACCURACY_WIDTH)
         .clamp(14, 30)
 }
 
 fn result_header(inner: usize, title: &str, last: &str) -> Line<'static> {
     Line::from(span(
         format!(
-            "   {}  {}  {:>LAT_WIDTH$}  {:>LON_WIDTH$}  {last:>LAST_WIDTH$}",
+            "   {}  {}  {:>LAT_WIDTH$}  {:>LON_WIDTH$}  {last:>ACCURACY_WIDTH$}",
             pad(title, query_width(inner)),
             " ".repeat(MATCH_WIDTH),
             "lat",
@@ -1819,20 +1842,13 @@ fn result_line(
     last: Span<'static>,
 ) -> Line<'static> {
     let query_cells = query_width(inner);
+    let fitted = |text: &str| pad(&cut(text, query_cells), query_cells);
     let shown = if query.is_empty() {
-        "(no address)"
+        span(fitted("(no address)"), FAINT)
     } else {
-        query
+        plain(fitted(query))
     };
-    let mut spans = vec![
-        plain("   "),
-        if query.is_empty() {
-            span(pad(&cut(shown, query_cells), query_cells), FAINT)
-        } else {
-            plain(pad(&cut(shown, query_cells), query_cells))
-        },
-        plain("  "),
-    ];
+    let mut spans = vec![plain("   "), shown, plain("  ")];
     if let Some((name, lat, lon)) = hit {
         spans.push(plain(pad(&cut(name, MATCH_WIDTH), MATCH_WIDTH)));
         spans.push(plain(format!("  {lat:>LAT_WIDTH$.5}")));
@@ -1957,8 +1973,8 @@ fn batch_setup(frame: &mut Frame, area: Rect, app: &App) {
             continue;
         };
         let last = match &hit {
-            Some(hit) => span(format!("{:>LAST_WIDTH$}", measure(hit.measure)), DIM),
-            None => span(format!("{:>LAST_WIDTH$}", "–"), DIM),
+            Some(hit) => span(format!("{:>ACCURACY_WIDTH$}", measure(hit.measure)), DIM),
+            None => span(format!("{:>ACCURACY_WIDTH$}", "–"), DIM),
         };
         lines.push(result_line(
             inner,
@@ -2021,6 +2037,7 @@ fn batch_run(frame: &mut Frame, area: Rect, app: &App) {
         explain: ["", ""],
         unit: Unit::Count("rows"),
         total: session.file.counted().then(|| session.file.rows()),
+        kept: 0,
         started: Some(run.started),
         secs: None,
     };
@@ -2060,7 +2077,7 @@ fn batch_run(frame: &mut Frame, area: Rect, app: &App) {
                 .as_ref()
                 .map(|(name, lat, lon)| (name.as_str(), *lat, *lon)),
             span(
-                format!("{:>LAST_WIDTH$}", milliseconds(latest.millis)),
+                format!("{:>ACCURACY_WIDTH$}", milliseconds(latest.millis)),
                 color,
             ),
         ));
@@ -2188,12 +2205,8 @@ fn batch_done(frame: &mut Frame, area: Rect, app: &App) {
     ];
     lines.extend(output_table(&summary.output_head, inner));
     lines.push(Line::raw(""));
-    let mut buttons = vec![plain("  ")];
-    for (index, label) in ["Search in the shell", "Done"].iter().enumerate() {
-        buttons.push(button(label, index == app.batch_button, true));
-        buttons.push(plain("  "));
-    }
-    lines.push(Line::from(buttons));
+    let labels = ["Search in the shell", "Done"];
+    lines.push(Line::from(button_row(&labels, app.batch_button)));
     frame.render_widget(Paragraph::new(lines), area);
     footer(
         frame,
@@ -2211,6 +2224,13 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn a_column_of_wide_characters_takes_the_cells_it_is_given() {
+        assert_eq!(cut("東京都港区", 6), "東京…");
+        assert_eq!(pad("東京", 6), "東京  ");
+        assert_eq!(cut("Toronto", 6), "Toron…");
     }
 
     #[test]

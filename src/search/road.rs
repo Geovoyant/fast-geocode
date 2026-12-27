@@ -1,6 +1,8 @@
-use crate::util::street_words::direction_word;
-use crate::util::street_words::is_street_type;
-use crate::{parse::lattice, util::fold::search_key};
+use crate::util::street_words::{DIRECTIONS, is_street_type};
+use crate::{
+    parse::lattice,
+    util::{fold::search_key, geo::longitude_delta, unions::Unions},
+};
 
 pub(crate) const ROAD_LINK_M: f64 = 1_000.0;
 
@@ -12,19 +14,11 @@ pub(crate) struct RoadName {
     direction: Option<&'static str>,
 }
 
-const DIRECTIONS: [&str; 8] = [
-    "north",
-    "south",
-    "east",
-    "west",
-    "northeast",
-    "northwest",
-    "southeast",
-    "southwest",
-];
-
 pub(crate) fn direction_of(word: &str) -> Option<&'static str> {
-    direction_word(word).or_else(|| DIRECTIONS.iter().find(|full| **full == word).copied())
+    DIRECTIONS
+        .iter()
+        .find(|(short, full)| [*short, *full].contains(&word))
+        .map(|(_, full)| *full)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -146,27 +140,19 @@ pub(crate) fn same_road_near(
 
 pub(crate) fn planar_m(left: [f64; 2], right: [f64; 2]) -> f64 {
     let latitude = ((left[1] + right[1]) / 2.0).to_radians();
-    let east = (left[0] - right[0]) * latitude.cos();
+    let east = longitude_delta(right[0], left[0]) * latitude.cos();
     let north = left[1] - right[1];
     (east * east + north * north).sqrt() * 111_195.0
 }
 
 pub(crate) fn road_groups(pieces: &[(Option<RoadName>, Vec<[f64; 2]>)]) -> Vec<Vec<usize>> {
-    fn root(group: &mut [usize], mut at: usize) -> usize {
-        while group[at] != at {
-            group[at] = group[group[at]];
-            at = group[at];
-        }
-        at
-    }
-    let mut group = (0..pieces.len()).collect::<Vec<_>>();
+    let mut unions = Unions((0..pieces.len()).collect());
     for left in 0..pieces.len() {
         for right in left + 1..pieces.len() {
             let (Some(left_name), Some(right_name)) = (&pieces[left].0, &pieces[right].0) else {
                 continue;
             };
-            if root(&mut group, left) == root(&mut group, right) || !left_name.same_road(right_name)
-            {
+            if unions.root(left) == unions.root(right) || !left_name.same_road(right_name) {
                 continue;
             }
             let near = pieces[left].1.iter().any(|mine| {
@@ -176,15 +162,14 @@ pub(crate) fn road_groups(pieces: &[(Option<RoadName>, Vec<[f64; 2]>)]) -> Vec<V
                     .any(|theirs| planar_m(*mine, *theirs) <= ROAD_LINK_M)
             });
             if near {
-                let (left_root, right_root) = (root(&mut group, left), root(&mut group, right));
-                group[right_root.max(left_root)] = right_root.min(left_root);
+                unions.connect(left, right);
             }
         }
     }
     let mut groups = Vec::<Vec<usize>>::new();
     let mut heads = Vec::<usize>::new();
     for at in 0..pieces.len() {
-        let head = root(&mut group, at);
+        let head = unions.root(at);
         if let Some(index) = heads.iter().position(|held| *held == head) {
             groups[index].push(at);
         } else {
@@ -197,15 +182,16 @@ pub(crate) fn road_groups(pieces: &[(Option<RoadName>, Vec<[f64; 2]>)]) -> Vec<V
 
 pub(crate) fn road_middle(points: &[[f64; 2]]) -> Option<[f64; 2]> {
     let first = points.first()?;
-    let (mut west, mut south, mut east, mut north) = (first[0], first[1], first[0], first[1]);
-    for point in points {
-        (west, south) = (west.min(point[0]), south.min(point[1]));
-        (east, north) = (east.max(point[0]), north.max(point[1]));
+    let from_first = |point: &[f64; 2]| [longitude_delta(first[0], point[0]), point[1]];
+    let (mut west, mut south, mut east, mut north) = (0.0f64, first[1], 0.0f64, first[1]);
+    for [lon, lat] in points.iter().map(from_first) {
+        (west, south) = (west.min(lon), south.min(lat));
+        (east, north) = (east.max(lon), north.max(lat));
     }
     let wide = planar_m([west, south], [east, south]) >= planar_m([west, south], [west, north]);
     let axis = usize::from(!wide);
     let mut sorted = points.to_vec();
-    sorted.sort_by(|left, right| left[axis].total_cmp(&right[axis]));
+    sorted.sort_by(|left, right| from_first(left)[axis].total_cmp(&from_first(right)[axis]));
     Some(sorted[sorted.len() / 2])
 }
 
@@ -261,5 +247,13 @@ mod tests {
         assert_eq!(road_groups(&pieces), vec![vec![0, 1], vec![2], vec![3]]);
         let middle = road_middle(&[[0.0, 0.0], [0.002, 0.0001], [0.001, 0.0]]);
         assert_eq!(middle, Some([0.001, 0.0]));
+    }
+
+    #[test]
+    fn a_road_across_the_antimeridian_is_one_road() {
+        let points = [[179.999, -16.8], [-179.9999, -16.8], [179.9999, -16.8]];
+        let pieces = points.map(|point| (RoadName::of("Coral Road"), vec![point]));
+        assert_eq!(road_groups(&pieces), vec![vec![0, 1, 2]]);
+        assert_eq!(road_middle(&points), Some([179.9999, -16.8]));
     }
 }

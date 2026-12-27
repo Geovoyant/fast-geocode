@@ -4,7 +4,6 @@ knowledge_base:
       - "REVIEW.md"
 
 reviews:
-  auto_review:
   path_instructions:
     - path: "**"
       instructions: |
