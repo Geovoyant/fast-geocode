@@ -29,7 +29,6 @@ use fast_geocode::{
     alloc::CountingAlloc,
     builder::{Leftover, resume},
     limits::Limits,
-    resources,
     runtime::{DEFAULT_SHUTDOWN_TIMEOUT_SECS, ServeOptions, serve},
 };
 use ratatui::{
@@ -146,7 +145,6 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let home = Home::locate()?;
-    resources::opt_out_of_power_throttling();
     match cli.command {
         Some(Command::Build {
             regions,

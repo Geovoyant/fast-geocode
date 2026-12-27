@@ -6,7 +6,6 @@ pub(crate) async fn shutdown_signal() {
         }
     };
 
-    #[cfg(unix)]
     let terminate = async {
         use tokio::signal::unix::{SignalKind, signal};
         match signal(SignalKind::terminate()) {
@@ -19,8 +18,6 @@ pub(crate) async fn shutdown_signal() {
             }
         }
     };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
 
     tokio::select! {
         () = ctrl_c => {}

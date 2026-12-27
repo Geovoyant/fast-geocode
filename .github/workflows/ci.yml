@@ -25,13 +25,10 @@ jobs:
       docs: ${{ steps.paths.outputs.docs }}
       engine: ${{ steps.paths.outputs.engine }}
       arm: ${{ steps.paths.outputs.arm }}
-      desktop: ${{ steps.paths.outputs.desktop }}
       rust: ${{ steps.paths.outputs.rust }}
-      release: ${{ steps.paths.outputs.release }}
       deps: ${{ steps.paths.outputs.deps }}
       bench: ${{ steps.paths.outputs.bench }}
       tooling: ${{ steps.paths.outputs.tooling }}
-      tooling_windows: ${{ steps.paths.outputs.tooling_windows }}
       catalog: ${{ steps.paths.outputs.catalog }}
       package: ${{ steps.paths.outputs.package }}
       workflows: ${{ steps.paths.outputs.workflows }}
@@ -319,12 +316,12 @@ jobs:
         id: osmium
         shell: bash
         run: |
-          if ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/install_test_osmium.py "$RUNNER_TEMP/osmium" --check; then
+          if python3 scripts/install_test_osmium.py "$RUNNER_TEMP/osmium" --check; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install pinned osmium for producer tests (Linux)
-        if: runner.os == 'Linux' && steps.osmium.outputs.ready != 'true'
+      - name: Install pinned osmium for producer tests
+        if: steps.osmium.outputs.ready != 'true'
         env:
           CMAKE_BUILD_PARALLEL_LEVEL: "2"
         run: |
@@ -332,28 +329,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends libboost-program-options-dev libbz2-dev libexpat1-dev liblz4-dev nlohmann-json3-dev zlib1g-dev
           python3 scripts/install_test_osmium.py "$RUNNER_TEMP/osmium"
 
-      - name: Install pinned osmium for producer tests (macOS)
-        if: runner.os == 'macOS' && steps.osmium.outputs.ready != 'true'
-        env:
-          CMAKE_BUILD_PARALLEL_LEVEL: "2"
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_UPGRADE: "1"
-        run: |
-          brew install boost nlohmann-json
-          python3 scripts/install_test_osmium.py "$RUNNER_TEMP/osmium" "-DCMAKE_PREFIX_PATH=$(brew --prefix)" -DBoost_USE_STATIC_LIBS=ON
-
-      - name: Install pinned osmium for producer tests (Windows)
-        if: runner.os == 'Windows' && steps.osmium.outputs.ready != 'true'
-        env:
-          CMAKE_BUILD_PARALLEL_LEVEL: "2"
-        run: |
-          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install boost-program-options:x64-windows bzip2:x64-windows expat:x64-windows lz4:x64-windows nlohmann-json:x64-windows zlib:x64-windows
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/install_test_osmium.py "$env:RUNNER_TEMP/osmium" "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=x64-windows"
-
       - name: Run tests
-        # Concurrent Pack builds can exhaust the HTTP deadline on Windows debug runners.
-        run: cargo test --locked --all-features ${{ runner.os == 'Windows' && '-- --test-threads=1' || '' }}
+        run: cargo test --locked --all-features
 
   test-linux-arm:
     name: Test (ubuntu-24.04-arm)
@@ -363,47 +340,10 @@ jobs:
     env: *test_profile
     steps: *engine_tests
 
-  test-macos:
-    name: Test (macos-latest)
-    needs: changes
-    if: needs.changes.outputs.desktop == 'true' && needs.changes.outputs.release != 'true'
-    runs-on: macos-latest
-    env: *test_profile
-    steps: *engine_tests
-
-  test-macos-release:
-    name: Release tests (macos-latest)
-    needs: changes
-    if: needs.changes.outputs.release == 'true'
-    runs-on: macos-latest
-    env: *test_profile
-    steps: *engine_tests
-
-  tooling-windows:
-    name: Test developer tooling (Windows)
-    needs: changes
-    if: needs.changes.outputs.tooling_windows == 'true'
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install --no-self-update
-      - run: cargo test --manifest-path tools/xtask/Cargo.toml --target-dir target --locked
-      - run: cargo xtask storage audit
-
-  test-windows:
-    name: Test (windows-latest)
-    needs: changes
-    if: needs.changes.outputs.desktop == 'true'
-    runs-on: windows-latest
-    env: *test_profile
-    steps: *engine_tests
-
   passed:
     name: CI passed
     if: always()
-    needs: [changes, lint, docs, deny, licenses, minimum-rust, test-linux, test-linux-arm, test-windows, test-macos-release, tooling-windows]
+    needs: [changes, lint, docs, deny, licenses, minimum-rust, test-linux, test-linux-arm]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

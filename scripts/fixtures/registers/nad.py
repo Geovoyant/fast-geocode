@@ -73,11 +73,8 @@ def title(text):
 
 def sevenzip():
     found = shutil.which("7z") or shutil.which("7zz")
-    default = Path("C:/Program Files/7-Zip/7z.exe")
     if found:
         return found
-    if default.is_file():
-        return str(default)
     raise SystemExit("nad needs 7-Zip: the archive is Deflate64, which neither zipfile nor duckdb reads")
 
 

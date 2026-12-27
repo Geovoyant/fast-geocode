@@ -3,8 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub use platform::{
-    ThreadClock, lower_this_thread, opt_out_of_power_throttling, process_cpu_time, resident_bytes,
-    yield_to_interactive_programs,
+    ThreadClock, lower_this_thread, process_cpu_time, resident_bytes, yield_to_interactive_programs,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,262 +69,6 @@ pub fn use_small_memory_pages() {
     }
 }
 
-#[cfg(windows)]
-mod platform {
-    use std::{os::windows::ffi::OsStrExt, path::Path};
-
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, FILETIME, HANDLE},
-        Storage::FileSystem::GetDiskFreeSpaceExW,
-        System::{
-            JobObjects::{
-                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
-                JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-                JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-                JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
-                QueryInformationJobObject,
-            },
-            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
-            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-            Threading::{
-                ALL_PROCESSOR_GROUPS, BELOW_NORMAL_PRIORITY_CLASS, GetActiveProcessorCount,
-                GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetProcessAffinityMask,
-                GetProcessTimes, GetThreadTimes, OpenThread,
-                PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
-                SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_LOWEST,
-                THREAD_QUERY_LIMITED_INFORMATION,
-            },
-        },
-    };
-
-    use super::Resources;
-
-    pub(super) fn probe() -> Resources {
-        let (usable_cpus, cpu_limit) = cpus();
-        let mut resources = Resources {
-            usable_cpus,
-            cpu_limit,
-            ..Resources::default()
-        };
-        let mut status = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-            // SAFETY: MEMORYSTATUSEX is plain integers, valid all zero.
-            ..unsafe { std::mem::zeroed() }
-        };
-        // SAFETY: `status` is a MEMORYSTATUSEX with its length set.
-        if unsafe { GlobalMemoryStatusEx(&raw mut status) } != 0 {
-            resources.total_memory_bytes = status.ullTotalPhys;
-            resources.available_memory_bytes = status.ullAvailPhys;
-            resources.memory_limit = "available physical memory".to_string();
-            resources.lower_available(status.ullAvailPageFile, "commit limit");
-        }
-        if let Some(limit) = job_memory_limit() {
-            let private = memory_counters().map_or(0, |counters| counters.PrivateUsage as u64);
-            let left = limit.saturating_sub(private);
-            resources.cap_memory(limit, left, "Job object memory limit");
-        }
-        resources
-    }
-
-    const CPU_RATE_OF_EVERY_PROCESSOR_IN_HUNDREDTHS_OF_A_PERCENT: usize = 10_000;
-
-    fn cpus() -> (usize, String) {
-        // SAFETY: plain queries of the current process.
-        let all = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) } as usize;
-        let (mut process, mut system) = (0usize, 0usize);
-        // SAFETY: both out-pointers are valid for the call.
-        let masked = unsafe {
-            GetProcessAffinityMask(GetCurrentProcess(), &raw mut process, &raw mut system)
-        } != 0;
-        let (mut cpus, mut limit) = if masked && process != system {
-            (process.count_ones() as usize, "affinity mask".to_string())
-        } else {
-            (all.max(1), "online processors".to_string())
-        };
-        let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
-        // SAFETY: a null job handle queries the job of this process; the
-        // buffer is the size passed.
-        let queried = unsafe {
-            QueryInformationJobObject(
-                std::ptr::null_mut(),
-                JobObjectCpuRateControlInformation,
-                (&raw mut rate).cast(),
-                std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
-                std::ptr::null_mut(),
-            )
-        } != 0;
-        let capped = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
-        if queried && rate.ControlFlags & capped == capped {
-            // SAFETY: with a hard cap the union holds `CpuRate`.
-            let share = unsafe { rate.Anonymous.CpuRate } as usize;
-            let allowed = (all * share)
-                .div_ceil(CPU_RATE_OF_EVERY_PROCESSOR_IN_HUNDREDTHS_OF_A_PERCENT)
-                .max(1);
-            if allowed < cpus {
-                cpus = allowed;
-                limit = "Job object CPU rate".to_string();
-            }
-        }
-        (cpus, limit)
-    }
-
-    fn job_memory_limit() -> Option<u64> {
-        // SAFETY: the limit information is plain integers, valid all zero.
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: as in `cpus`.
-        let queried = unsafe {
-            QueryInformationJobObject(
-                std::ptr::null_mut(),
-                JobObjectExtendedLimitInformation,
-                (&raw mut info).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                std::ptr::null_mut(),
-            )
-        } != 0;
-        if !queried {
-            return None;
-        }
-        let flags = info.BasicLimitInformation.LimitFlags;
-        [
-            (JOB_OBJECT_LIMIT_PROCESS_MEMORY, info.ProcessMemoryLimit),
-            (JOB_OBJECT_LIMIT_JOB_MEMORY, info.JobMemoryLimit),
-        ]
-        .into_iter()
-        .filter(|(flag, _)| flags & flag != 0)
-        .map(|(_, limit)| limit as u64)
-        .min()
-    }
-
-    fn memory_counters() -> Option<PROCESS_MEMORY_COUNTERS_EX> {
-        // SAFETY: the counters are plain integers, valid all zero.
-        let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
-        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-        // SAFETY: the EX counters start with the plain ones, and `cb` says
-        // which were passed.
-        let read = unsafe {
-            K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), counters.cb)
-        } != 0;
-        read.then_some(counters)
-    }
-
-    fn busy(kernel: FILETIME, user: FILETIME) -> std::time::Duration {
-        let ticks =
-            |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
-        std::time::Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
-    }
-
-    pub fn process_cpu_time() -> Option<std::time::Duration> {
-        let mut times = [FILETIME::default(); 4];
-        let [created, exited, kernel, user] = &mut times;
-        // SAFETY: four valid FILETIME out-pointers for the current process.
-        let read =
-            unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) } != 0;
-        read.then(|| busy(*kernel, *user))
-    }
-
-    #[derive(Debug)]
-    pub struct ThreadClock(HANDLE);
-
-    // SAFETY: the handle is a kernel object reference, valid on any thread
-    // until closed, and only ever used to query times.
-    unsafe impl Send for ThreadClock {}
-    // SAFETY: as for `Send`; queries do not mutate the handle.
-    unsafe impl Sync for ThreadClock {}
-
-    impl ThreadClock {
-        pub fn current() -> Option<Self> {
-            // SAFETY: opens the calling thread, which exists, for queries.
-            let handle =
-                unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
-            (!handle.is_null()).then_some(Self(handle))
-        }
-
-        pub fn cpu_time(&self) -> Option<std::time::Duration> {
-            let mut times = [FILETIME::default(); 4];
-            let [created, exited, kernel, user] = &mut times;
-            // SAFETY: an open thread handle and four valid out-pointers.
-            let read = unsafe { GetThreadTimes(self.0, created, exited, kernel, user) } != 0;
-            read.then(|| busy(*kernel, *user))
-        }
-    }
-
-    impl Drop for ThreadClock {
-        fn drop(&mut self) {
-            // SAFETY: the handle was opened by `current` and is closed once.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-
-    pub fn resident_bytes() -> Option<u64> {
-        memory_counters().map(|counters| counters.WorkingSetSize as u64)
-    }
-
-    pub(super) fn free_disk(path: &Path) -> Option<u64> {
-        let wide = path
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<u16>>();
-        let mut free = 0u64;
-        // SAFETY: `wide` is a NUL-terminated path; the totals may be null.
-        let read = unsafe {
-            GetDiskFreeSpaceExW(
-                wide.as_ptr(),
-                &raw mut free,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } != 0;
-        read.then_some(free)
-    }
-
-    pub(super) fn same_volume(left: &Path, right: &Path) -> bool {
-        let root = |path: &Path| {
-            path.components()
-                .next()
-                .map(|part| part.as_os_str().to_ascii_lowercase())
-        };
-        root(left) == root(right)
-    }
-
-    pub fn yield_to_interactive_programs() {
-        // SAFETY: the pseudo handle of this process, and a priority class
-        // the call takes. Failure leaves the normal priority.
-        unsafe {
-            SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-        }
-    }
-
-    pub fn lower_this_thread() {
-        // SAFETY: the pseudo handle of the calling thread, and a priority the
-        // call takes. Failure leaves the normal priority.
-        unsafe {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-        }
-    }
-
-    pub fn opt_out_of_power_throttling() {
-        const CONTROLLED_BUT_UNSET_MEANS_NEVER_THROTTLED: u32 = 0;
-        let state = PROCESS_POWER_THROTTLING_STATE {
-            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: CONTROLLED_BUT_UNSET_MEANS_NEVER_THROTTLED,
-        };
-        // SAFETY: `state` is the structure this information class takes.
-        // Failure (an older Windows) leaves the default policy.
-        unsafe {
-            SetProcessInformation(
-                GetCurrentProcess(),
-                ProcessPowerThrottling,
-                (&raw const state).cast(),
-                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-            );
-        }
-    }
-}
-
-#[cfg(unix)]
 mod platform {
     #[cfg(target_os = "linux")]
     use std::path::{Component, PathBuf};
@@ -629,8 +372,6 @@ mod platform {
         }
     }
 
-    pub fn opt_out_of_power_throttling() {}
-
     #[cfg(target_os = "linux")]
     pub fn lower_this_thread() {
         // SAFETY: gettid and setpriority read no memory. Failure leaves the
@@ -665,7 +406,7 @@ mod tests {
         assert!(free_disk(&missing).is_some_and(|free| free > 0));
         assert!(same_volume(&missing, &std::env::temp_dir()));
         assert!(process_cpu_time().is_some());
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         {
             let clock = ThreadClock::current().expect("thread clock");
             let before = clock.cpu_time().expect("thread time");
@@ -678,7 +419,7 @@ mod tests {
             let read = std::thread::scope(|scope| scope.spawn(|| clock.cpu_time()).join());
             assert!(read.expect("joined").expect("thread time") >= spun);
         }
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(target_os = "linux")]
         assert!(resident_bytes().is_some_and(|bytes| bytes > 0));
     }
 

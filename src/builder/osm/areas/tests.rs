@@ -706,7 +706,6 @@ fn informal_place_outlines_keep_the_official_region_slot() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn a_late_index_collision_keeps_the_existing_file_and_allows_retry() {
     use crate::error::Error;
@@ -823,7 +822,6 @@ fn a_recovery_keeps_an_unrelated_report_and_refuses_to_publish_the_index() {
     assert!(!output.join(format!("{STEM}.index")).exists());
 }
 
-#[cfg(unix)]
 #[test]
 fn a_recovery_never_reuses_a_symlink_to_a_matching_part() {
     let output = TempDir::new("atom-interrupted-release-symlink");

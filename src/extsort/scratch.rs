@@ -29,7 +29,6 @@ const CHECKPOINT_LABEL: &str = "checkpoint";
 pub struct Scratch {
     path: PathBuf,
     next_file: AtomicU64,
-    cache_bytes: AtomicU64,
     cancel: OnceLock<Arc<AtomicBool>>,
     budget: AtomicU64,
     live: AtomicU64,
@@ -249,7 +248,6 @@ impl Scratch {
         Self {
             path,
             next_file: AtomicU64::new(next_file),
-            cache_bytes: AtomicU64::new(0),
             cancel: OnceLock::new(),
             budget: AtomicU64::new(u64::MAX),
             live: AtomicU64::new(0),
@@ -293,10 +291,6 @@ impl Scratch {
             return Err(Error::Cancelled);
         }
         Ok(())
-    }
-
-    pub fn set_cache_bytes(&self, bytes: u64) {
-        self.cache_bytes.store(bytes, Ordering::Relaxed);
     }
 
     pub fn set_stage(&self, stage: &'static str) {
@@ -779,24 +773,6 @@ impl Scratch {
             .refresh(&self.path, self.live_bytes());
     }
 
-    #[cfg_attr(
-        not(windows),
-        expect(
-            clippy::unused_self,
-            reason = "only Windows reads the cache size to mark a file temporary"
-        )
-    )]
-    pub(super) fn create_file(&self, path: &Path) -> std::io::Result<File> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(windows)]
-        if self.spilled_bytes() < self.cache_bytes.load(Ordering::Relaxed) {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.attributes(windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY);
-        }
-        options.open(path)
-    }
-
     pub(crate) fn new_file(&self, label: &str) -> PathBuf {
         let index = self.next_file.fetch_add(1, Ordering::Relaxed);
         self.path.join(format!("{label}-{index:06}.bin"))
@@ -855,12 +831,9 @@ fn sync_path(path: &Path) -> Result<()> {
 }
 
 fn sync_directory(path: &Path) {
-    #[cfg(unix)]
     if let Ok(directory) = File::open(path) {
         let _ = directory.sync_all();
     }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 pub(crate) fn nanos(time: Duration) -> u64 {
@@ -951,9 +924,7 @@ impl ScratchFile {
     }
 
     fn create_at(scratch: &Arc<Scratch>, label: &str, path: PathBuf) -> Result<Self> {
-        let file = scratch
-            .create_file(&path)
-            .at("failed to create scratch file", &path)?;
+        let file = File::create(&path).at("failed to create scratch file", &path)?;
         Ok(Self {
             file: Some(file),
             path,

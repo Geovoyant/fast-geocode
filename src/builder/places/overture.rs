@@ -1168,7 +1168,6 @@ mod tests {
     const BOUNDS: [[f64; 4]; 1] = [[-123.0, 47.0, -122.0, 48.0]];
     const GERS: &str = "99003ee6-e75b-4dd6-8a8a-53a5a716c50d";
 
-    #[cfg(unix)]
     #[test]
     fn duckdb_is_reaped_when_cancelled_after_stdout_closes() {
         use std::{cell::Cell, io::Read};

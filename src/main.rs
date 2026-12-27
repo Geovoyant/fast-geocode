@@ -684,7 +684,6 @@ async fn main() -> Result<()> {
             qrank,
             timezones,
         }) => {
-            resources::opt_out_of_power_throttling();
             resources::yield_to_interactive_programs();
             let addresses = address_sources(&pack, *openaddresses, japan_chiban, &address_files)?;
             let OvertureArgs {

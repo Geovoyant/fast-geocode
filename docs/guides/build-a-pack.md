@@ -163,7 +163,7 @@ You can also copy both folders from an earlier build.
 ## Where files go
 
 og keeps its files in its home directory.
-That is `OG_HOME` if it is set, otherwise the platform's local data directory, such as `~/.local/share/fast-geocode` on Linux or `~/Library/Application Support/fast-geocode` on macOS.
+That is `OG_HOME` if it is set, otherwise `fast-geocode` in your data directory, normally `~/.local/share/fast-geocode`.
 
 ```text
 <home>/pbf/<region id>.osm.pbf    a downloaded extract
