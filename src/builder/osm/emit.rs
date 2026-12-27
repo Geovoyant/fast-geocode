@@ -73,6 +73,7 @@ pub(crate) fn assemble(
     members: &HashSet<i64>,
 ) -> Assembled {
     let mut assembled = Assembled::default();
+    #[cfg(unix)]
     locations.fetch(block.elements().flat_map(|element| match element {
         Element::Way(way) => Some(way.refs()).into_iter().flatten(),
         _ => None.into_iter().flatten(),

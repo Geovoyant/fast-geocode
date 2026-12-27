@@ -622,6 +622,7 @@ impl MappedSlots {
         }
     }
 
+    #[cfg(unix)]
     fn fetch(&self, mut indexes: Vec<usize>) {
         const PER_PAGE: usize = 4096 / LOCATION_BYTES as usize;
         const JOINED_PAGES: usize = 4;
@@ -630,7 +631,6 @@ impl MappedSlots {
         }
         indexes.sort_unstable();
         indexes.dedup();
-        #[cfg(unix)]
         if let Some(map) = &self.map {
             for pages in indexes.chunk_by(|page, next| next - page <= JOINED_PAGES) {
                 let start = pages[0] * 4096;
@@ -916,6 +916,7 @@ impl Locations {
         })
     }
 
+    #[cfg(unix)]
     pub(crate) fn fetch(&self, ids: impl Iterator<Item = i64>) {
         if let Slots::Mapped(mapped) = &self.slots {
             mapped.fetch(ids.filter_map(|id| self.set.slot(id)).collect());
