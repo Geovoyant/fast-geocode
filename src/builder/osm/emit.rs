@@ -6,6 +6,7 @@ use osmpbf::{Element, PrimitiveBlock};
 use crate::geo::Entrance;
 use crate::{
     builder::report::CandidateIssue,
+    error::{Error, Result},
     record::{LocationPrecision, ObjectType},
 };
 
@@ -15,7 +16,7 @@ use super::{
     emitted::Emitted,
     geometry::{centroid, closed_way_polygon},
     interpolation::{InterpolationNode, emit_interpolation},
-    locations::{Location, Locations},
+    locations::{Location, LocationReader, Locations},
     poi::{PoiCandidate, emit_poi, outline},
     scan::{may_matter, way_features},
     spill::{WayFeature, WayKind},
@@ -40,21 +41,25 @@ pub(crate) struct Assembled {
 
 fn resolve(
     refs: &[i64],
+    reader: Option<&mut LocationReader<'_>>,
     locations: &Locations,
     tags: bool,
     entrances: bool,
-) -> (Option<Vec<WayNode>>, u64) {
+) -> Result<(Option<Vec<WayNode>>, u64)> {
+    let reader = reader.ok_or_else(|| {
+        Error::Inconsistent("a way is assembled from a block the scan kept no ways of".into())
+    })?;
     let mut found = 0;
     let mut nodes = Some(Vec::with_capacity(refs.len()));
     for id in refs {
-        match locations.get(*id) {
+        match reader.read()? {
             Some(location) => {
                 found += 1;
                 if let Some(nodes) = &mut nodes {
                     nodes.push(WayNode {
                         id: *id,
                         location,
-                        tags: tags.then(|| locations.tags(*id).cloned()).flatten(),
+                        tags: if tags { locations.tags(*id)? } else { None },
                         entrance: entrances
                             .then(|| locations.entrance(*id).map(str::to_string))
                             .flatten(),
@@ -64,19 +69,17 @@ fn resolve(
             None => nodes = None,
         }
     }
-    (nodes, found)
+    Ok((nodes, found))
 }
 
 pub(crate) fn assemble(
     block: &PrimitiveBlock,
     locations: &Locations,
+    mut features: Option<LocationReader<'_>>,
+    mut lines: Option<LocationReader<'_>>,
     members: &HashSet<i64>,
-) -> Assembled {
+) -> Result<Assembled> {
     let mut assembled = Assembled::default();
-    locations.fetch(block.elements().flat_map(|element| match element {
-        Element::Way(way) => Some(way.refs()).into_iter().flatten(),
-        _ => None.into_iter().flatten(),
-    }));
     for element in block.elements() {
         let Element::Way(way) = element else {
             continue;
@@ -95,16 +98,17 @@ pub(crate) fn assemble(
             for (feature, way_refs) in way_features(way.id(), &tags, refs) {
                 let (nodes, found) = resolve(
                     &way_refs,
+                    features.as_mut(),
                     locations,
                     feature.kind == WayKind::Interpolation,
                     matches!(feature.kind, WayKind::Address | WayKind::Poi),
-                );
+                )?;
                 assembled.resolved += found;
                 emit_feature(feature, nodes, &mut assembled.emitted);
             }
         }
         if members.contains(&way.id()) {
-            let (nodes, found) = resolve(refs(), locations, false, true);
+            let (nodes, found) = resolve(refs(), lines.as_mut(), locations, false, true)?;
             assembled.entrances.extend(
                 nodes
                     .iter()
@@ -115,7 +119,7 @@ pub(crate) fn assemble(
             assembled.members.push((way.id(), vertices, found));
         }
     }
-    assembled
+    Ok(assembled)
 }
 
 fn vertex(node: &WayNode) -> Vertex {

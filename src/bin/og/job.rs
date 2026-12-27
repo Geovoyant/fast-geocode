@@ -320,7 +320,7 @@ fn build_step(stage: BuildStage) -> Step {
             "node coordinates",
             [
                 "Keeping the coordinates of the points streets and buildings are drawn with.",
-                "When memory cannot hold them they go to a scratch file; that is normal.",
+                "They go to a scratch file, grouped by the ways that use them.",
             ],
         ),
         BuildStage::AssembleWays => (

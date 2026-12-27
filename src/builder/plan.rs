@@ -4,10 +4,7 @@ use rayon::{ThreadPoolBuildError, ThreadPoolBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    builder::{
-        osm::{NODE_SET_CHUNK_BYTES, NODE_SET_CHUNK_IDS, NODE_SET_TABLE_BYTES, NODE_SLOT_BYTES},
-        resume::Found,
-    },
+    builder::resume::Found,
     error::{Error, Result},
     memory::{MAX_DERIVED_BUDGET_BYTES, MIN_BUDGET_BYTES},
     resources::{self, Resources},
@@ -20,13 +17,13 @@ const GERMANY_RECORDS: f64 = 26_131_991.0;
 const GERMANY_ADDRESSES: f64 = 19_719_186.0;
 const GERMANY_STREETS: f64 = 4_103_850.0;
 const PLANET_INPUT_BYTES: f64 = 95_631_115_419.0;
-const PLANET_NEEDED_NODES: f64 = 1_646_327_702.0;
+const PLANET_NODE_REFS: f64 = 1_900_000_000.0;
 const PLANET_KEPT_WAYS: f64 = 156_619_174.0;
 const PLANET_RECORDS: f64 = 269_486_139.0;
 const PLANET_ADDRESSES: f64 = 173_821_696.0;
 const PLANET_STREETS: f64 = 56_214_445.0;
-const NODE_ID_SPACE: u64 = 14_300_000_000;
 
+const NODE_REF_BYTES: f64 = 12.0;
 const RECORD_SPILL_BYTES: f64 = 200.0;
 const ADDRESS_SPILL_BYTES: f64 = 88.0;
 const ADDRESS_BOOK_BYTES: f64 = 33.0;
@@ -43,8 +40,7 @@ const WARN_SHARE: f64 = 0.1;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ItemCounts {
-    pub needed_nodes: u64,
-    pub node_set_bytes: u64,
+    pub node_refs: u64,
     pub kept_ways: u64,
     pub records: u64,
     pub addresses: u64,
@@ -60,10 +56,8 @@ impl ItemCounts {
             let whole = planet * (bytes / PLANET_INPUT_BYTES).max(1.0);
             dense.min(whole) as u64
         };
-        let needed_nodes = at(GERMANY_NODE_REFS, PLANET_NEEDED_NODES);
         Self {
-            needed_nodes,
-            node_set_bytes: node_set_bytes(needed_nodes),
+            node_refs: at(GERMANY_NODE_REFS, PLANET_NODE_REFS),
             kept_ways: at(GERMANY_KEPT_WAYS, PLANET_KEPT_WAYS),
             records: at(GERMANY_RECORDS, PLANET_RECORDS),
             addresses: at(GERMANY_ADDRESSES, PLANET_ADDRESSES),
@@ -87,11 +81,6 @@ impl ItemCounts {
     }
 }
 
-fn node_set_bytes(needed: u64) -> u64 {
-    let chunks = needed.min(NODE_ID_SPACE.div_ceil(NODE_SET_CHUNK_IDS));
-    NODE_SET_TABLE_BYTES + chunks * NODE_SET_CHUNK_BYTES
-}
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuildPlan {
     pub resources: Resources,
@@ -104,10 +93,7 @@ pub struct BuildPlan {
     pub input_bytes: u64,
     pub untracked_bytes: u64,
     pub measured_untracked_bytes: u64,
-    pub locations_in_memory: bool,
     pub memory_needed_bytes: u64,
-    #[serde(default)]
-    pub budget_needed_bytes: u64,
     pub memory_free_bytes: u64,
     pub scratch_disk_needed_bytes: u64,
     pub shared_disk_needed_bytes: u64,
@@ -189,11 +175,8 @@ impl BuildPlan {
         self.untracked_bytes = self
             .measured_untracked_bytes
             .max(untracked_build_bytes(self.threads));
-        let locations = self.items.needed_nodes * NODE_SLOT_BYTES;
-        let available = scanned.resources.available_memory_bytes;
-        self.locations_in_memory = scanned.tracked_bytes + locations <= self.memory_budget_bytes
-            && locations <= available / 10 * 9;
-        self.memory_free_bytes = available + scanned.heap_bytes.unwrap_or(scanned.tracked_bytes);
+        self.memory_free_bytes = scanned.resources.available_memory_bytes
+            + scanned.heap_bytes.unwrap_or(scanned.tracked_bytes);
         self.size();
         self.check()
     }
@@ -222,13 +205,12 @@ impl BuildPlan {
             self.memory_budget_bytes
         };
         self.memory_needed_bytes = least_budget + self.untracked_bytes;
-        self.budget_needed_bytes = items.node_set_bytes + MIN_BUDGET_BYTES as u64;
         let records = (items.records + items.imported_rows) as f64;
         let addresses = (items.addresses + items.imported_rows) as f64;
         let streets = items.streets as f64;
         let pack = items.records as f64 * PACK_BYTES_PER_RECORD
             + items.imported_rows as f64 * PACK_BYTES_PER_IMPORTED_ROW;
-        let locations = (items.needed_nodes * NODE_SLOT_BYTES) as f64;
+        let locations = items.node_refs as f64 * NODE_REF_BYTES;
         let ways = (items.records as f64 - items.addresses as f64 - streets).max(0.0)
             * RECORD_SPILL_BYTES
             + items.addresses as f64 * ADDRESS_SPILL_BYTES
@@ -305,22 +287,6 @@ impl BuildPlan {
                 "free space there",
             ));
         }
-        let budget_need = (
-            format!("memory budget for the node set and sorters ({counted})"),
-            self.budget_needed_bytes,
-            Some(self.memory_budget_bytes),
-            "raise --memory-budget-mb",
-        );
-        if self.counted {
-            needs.push(budget_need);
-        } else if budget_need.1 > self.memory_budget_bytes {
-            self.warnings.push(format!(
-                "{}: needs about {} MiB of a {} MiB budget; counted after the first scan",
-                budget_need.0,
-                budget_need.1 >> 20,
-                self.memory_budget_bytes >> 20
-            ));
-        }
         let mut shortfalls = Vec::new();
         for (what, needed, free, fix) in needs {
             let Some(free) = free else {
@@ -390,8 +356,6 @@ fn preflight(
         memory_budget_derived: budget_override.is_none(),
         sorter_bytes: memory_budget_bytes.min(MAX_DERIVED_BUDGET_BYTES as u64),
         threads,
-        locations_in_memory: items.node_set_bytes + items.needed_nodes * NODE_SLOT_BYTES
-            <= memory_budget_bytes,
         memory_free_bytes: resources.available_memory_bytes,
         untracked_bytes: untracked_build_bytes(threads),
         items,
@@ -473,13 +437,6 @@ mod tests {
         let plan = plan(true).expect("forced");
         assert!(plan.forced);
         assert_eq!(plan.shortfalls.len(), 1, "{:?}", plan.shortfalls);
-        assert!(
-            plan.warnings
-                .iter()
-                .any(|warning| warning.contains("node set and sorters")),
-            "{:?}",
-            plan.warnings
-        );
     }
 
     #[test]
@@ -523,7 +480,6 @@ mod tests {
         let planet = preflight(machine(28), 24, 95_380_942_829, 0, None);
         assert_eq!(planet.threads, 24);
         assert!(planet.memory_budget_bytes > 16 << 30);
-        assert!(planet.locations_in_memory);
         assert!(
             planet.shared_disk_needed_bytes < disk / 10 * 9,
             "{} GiB",
@@ -537,15 +493,13 @@ mod tests {
 
         let mut counted = planet;
         counted.items = ItemCounts {
-            needed_nodes: 1_600_000_000,
-            node_set_bytes: node_set_bytes(1_600_000_000),
+            node_refs: 1_900_000_000,
             kept_ways: 165_000_000,
             records: 280_000_000,
             addresses: 190_000_000,
             streets: 56_400_000,
             imported_rows: 0,
         };
-        counted.locations_in_memory = true;
         counted.size();
         assert!(
             counted.shared_disk_needed_bytes < 100_000_000_000,
@@ -568,7 +522,7 @@ mod tests {
         let items = preflight(machine(28), 24, 1_000_000_000, 0, None).items;
         assert_eq!(
             (
-                items.needed_nodes,
+                items.node_refs,
                 items.kept_ways,
                 items.records,
                 items.addresses,
@@ -590,14 +544,14 @@ mod tests {
         let items = plan.items;
         assert_eq!(
             (
-                items.needed_nodes,
+                items.node_refs,
                 items.kept_ways,
                 items.records,
                 items.addresses,
                 items.streets
             ),
             (
-                2 * 1_646_327_702,
+                2 * 1_900_000_000,
                 2 * 156_619_174,
                 2 * 269_486_139,
                 2 * 173_821_696,
@@ -607,20 +561,14 @@ mod tests {
     }
 
     #[test]
-    fn coordinates_count_as_scratch_in_memory_or_mapped() {
+    fn node_references_count_as_scratch() {
         let mut plan = preflight(machine(28), 24, 200_000_000, 0, None);
-        plan.items.needed_nodes = 0;
+        plan.items.node_refs = 0;
         plan.size();
         let none = plan.scratch_disk_needed_bytes;
-        plan.items.needed_nodes = 1_000_000_000;
-        plan.locations_in_memory = true;
+        plan.items.node_refs = 1_000_000_000;
         plan.size();
-        let in_memory = plan.scratch_disk_needed_bytes;
-        plan.locations_in_memory = false;
-        plan.size();
-        let mapped = plan.scratch_disk_needed_bytes;
-        assert_eq!(mapped, in_memory);
-        assert!(mapped > none, "{mapped} > {none}");
+        assert!(plan.scratch_disk_needed_bytes > none);
     }
 
     #[test]
@@ -635,7 +583,7 @@ mod tests {
         plan.check().expect("a small input fits");
         let scanned = Scanned {
             items: ItemCounts {
-                needed_nodes: 1_000,
+                node_refs: 1_000,
                 records: 100_000_000,
                 addresses: 50_000_000,
                 ..ItemCounts::default()
@@ -649,7 +597,7 @@ mod tests {
         assert!(format!("{error:#}").contains("(counted)"), "{error:#}");
         plan.forced = true;
         plan.refine(&scanned).expect("forced");
-        assert!(plan.counted && plan.locations_in_memory);
+        assert!(plan.counted);
         assert_eq!(plan.shortfalls.len(), 1, "{:?}", plan.shortfalls);
         assert_eq!(plan.memory_free_bytes, (28 << 30) + (1 << 30));
     }
@@ -657,13 +605,13 @@ mod tests {
     #[test]
     fn counts_of_inputs_not_yet_read_are_extrapolated() {
         let read = ItemCounts {
-            needed_nodes: 10,
+            node_refs: 10,
             records: 100,
             addresses: 50,
             ..ItemCounts::default()
         };
         let all = read.extrapolated(1_000, 3_000);
         assert_eq!((all.records, all.addresses), (300, 150));
-        assert_eq!(all.needed_nodes, 10, "the node store is per input");
+        assert_eq!(all.node_refs, 10, "node references are joined per input");
     }
 }

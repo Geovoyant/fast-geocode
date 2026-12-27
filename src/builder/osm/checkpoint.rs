@@ -19,6 +19,7 @@ use crate::{
 use super::{
     areas::AtomFiles,
     boundary::{BoundaryMemberRole, BoundaryRelationMember, PolygonRelation, Vertex},
+    buckets::BucketState,
     footprint::Footprint,
     locations::{LocationsState, degrees},
 };
@@ -163,10 +164,17 @@ pub(super) struct InputState {
     pub node_blobs: RunState,
     pub way_blobs: RunState,
     pub kept_blobs: RunState,
-    pub node_set: Option<RunState>,
-    pub tag_ids: Option<RunState>,
+    pub member_blobs: RunState,
+    pub marked: Option<MarkedState>,
     pub members: RunState,
     pub locations: Option<LocationsState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct MarkedState {
+    pub refs: Vec<BucketState>,
+    pub next_ref: u64,
+    pub tag_ids: RunState,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
