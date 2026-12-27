@@ -44,9 +44,10 @@ use fast_geocode::{
     runtime::{DEFAULT_SHUTDOWN_TIMEOUT_SECS, ServeOptions, serve},
     search::{TextSearchOptions, TextSearcher},
 };
+use tikv_jemallocator::Jemalloc;
 
 #[global_allocator]
-static ALLOCATOR: CountingAlloc<mimalloc::MiMalloc> = CountingAlloc::new(mimalloc::MiMalloc);
+static ALLOCATOR: CountingAlloc<Jemalloc> = CountingAlloc::new(Jemalloc);
 
 #[derive(Debug, Parser)]
 #[command(name = "fast-geocode", version)]
@@ -772,7 +773,7 @@ async fn main() -> Result<()> {
             let builder = fast_geocode::pack::places::build(&reader)?;
             let entries = builder.len();
             let path = fast_geocode::pack::places::sidecar_path(reader.path());
-            builder.write(&path, reader.container().fingerprint())?;
+            builder.write(&path, fast_geocode::pack::places::fingerprint(&reader))?;
             write_json(&serde_json::json!({
                 "path": path.display().to_string(),
                 "entries": entries,

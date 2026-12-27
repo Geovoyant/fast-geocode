@@ -538,6 +538,7 @@ An entry holds the place's extent, the sorted list of context tuples it covers.
 Resolve finds the places a query names through the table, and two places nest when their extents share a tuple.
 Judge counts a record inside a stated place when its tuple lies in the place's extent.
 The table is tied to its Pack by fingerprint, and a server builds it when it is missing or stale, so there is one code path.
+The fingerprint covers only the sections the table is made from, because a build writes the table before it adds the last sections, and a fingerprint of the whole Pack made every server build it again, 917 s for the planet.
 The parse query command reads a table that matches its Pack and never builds one, so it runs on a read-only folder, and without a table it reports nesting as unchecked.
 A town name written on at least a fifth of the addresses of a tuple gives a Named entry holding that tuple.
 The fifth is low enough for the mailing name of an unincorporated area, written beside the county's own names, and high enough that a stray locality names nothing.
@@ -2396,10 +2397,12 @@ What a record is and where it is go to separate fields so a name word is not mat
 The where field holds locality, region, country, postcode and context names because a POI name alone rarely identifies one place ("Tim Hortons") and most addresses carry no addr:city.
 Postcode centroids rank a record that states no postcode by its nearest one, since most addresses state none and a query's postcode could otherwise rank only the few that do.
 Documents are added one at a time so Tantivy's bounded indexing queue blocks the producer when the indexer falls behind, where a batch would be one message and the queue would hold thousands of batches.
+Tantivy queues up to 10,000 documents a writer, so a queued one holds only its names, numbers and context, and is spelled out into index terms on the writer's thread as it is indexed.
 
 Rejected.
 
 - **One shared field for all names and address text.** A word common in shop names would be common among street names too.
+- **Queue documents already spelled out.** With four parts, 40,000 expanded documents waited in memory; on Argentina the live heap while writing records was 641 MiB against 508 MiB.
 - **Feeding documents to the indexer in batches.** A batch is one queue message, so the queue would hold thousands of batches and every record of the build.
 - **Count repeated words with field norms off.** Repeats would add to the score so repetition alone could outrank the named record.
 - **Rank postcode only from stated postcodes.** Most addresses state none.
@@ -3281,18 +3284,21 @@ Rejected.
 - **Use installed CPU and RAM.** A process may be held below that by affinity, a cgroup or an rlimit.
 - **Probe live free memory in tests.** Parallel test builds see each other's memory as taken, so plans flip between refused, warned and fine.
 
-### The global allocator is mimalloc version 2, wrapped in a counter
+### The global allocator is jemalloc, wrapped in a counter
 
-Where. `ALLOCATOR` in `src/main.rs` and `src/bin/og/main.rs`; the `mimalloc` dependency in `Cargo.toml`.
+Where. `ALLOCATOR` in `src/main.rs` and `src/bin/og/main.rs`; the `tikv-jemallocator` dependency in `Cargo.toml`.
 
-Both binaries allocate through mimalloc, wrapped in `CountingAlloc`.
-A build runs many threads that allocate and free all the time, and mimalloc keeps a heap per thread, so threads do not wait on one another to allocate.
+Both binaries allocate through jemalloc, wrapped in `CountingAlloc`.
+A build runs many threads that allocate all the time and free on other threads, so an allocator has to keep threads from waiting on one another and still give freed memory back.
+On Argentina with 2 cores, 1 GiB and a 256 MiB budget, writing records held 647 MiB in 102 s, where mimalloc held 893 MiB in 130 s for the same live heap, and the build took 256 s against 278 s.
+jemalloc fixes the page size when it is compiled, so an ARM host with 64 KiB pages needs a binary compiled there.
 The counter lets the build's memory pool see the heap that no budget tracks.
 
 Rejected.
 
 - **The system allocator.** Threads of a build wait on one another to allocate.
-- **mimalloc version 3, the crate's default.** It crashed a Germany build with a null read in its arena bitmap (`mi_bitmap_try_find_and_claim`).
+- **mimalloc version 2.** It keeps memory freed on another thread, about 350 MiB while records are written. Purging at once (`MIMALLOC_PURGE_DELAY=0`) held 874 MiB and took 394 s.
+- **mimalloc version 3.** It crashed a Germany build with a null read in its arena bitmap (`mi_bitmap_try_find_and_claim`).
 
 ### A build runs below normal priority
 
