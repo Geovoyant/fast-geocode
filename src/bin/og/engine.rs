@@ -1,7 +1,7 @@
 use std::{path::Path, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result};
-use open_geocode::{
+use fast_geocode::{
     api::{self, ForwardCollection, ReverseCollection},
     pack::Reader,
     reverse::{GeocodeOptions, PackReverseGeocoder},

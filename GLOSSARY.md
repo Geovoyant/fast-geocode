@@ -1,4 +1,4 @@
-# open-geocode
+# fast-geocode
 
 A self-hosted geocoder: it turns written addresses and place names into locations, and locations back into addresses, from OpenStreetMap and other open data.
 

@@ -70,7 +70,7 @@ fn preview(target: &Path, scope: Scope) -> Result<()> {
     let config = format!("build.build-dir='{path}'");
     let mut args = vec!["clean", "--locked", "--offline"];
     match scope {
-        Scope::Package => args.extend(["--package", "open-geocode"]),
+        Scope::Package => args.extend(["--package", "fast-geocode"]),
         Scope::EntireDirectory => println!(
             "Entire directory including dependencies and any unrelated files. Review every listed path."
         ),

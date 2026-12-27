@@ -1,13 +1,10 @@
----
-title: Responses
-description: Native forward and reverse lookups return GeoJSON FeatureCollections. This page explains the feature properties, layers, accuracy tiers, score and confidence, and the RFC 9457 error format.
----
+# Responses
 
 The native forward and reverse endpoints return GeoJSON `FeatureCollection` objects.
 Forward results include a ranking score.
 Reverse results include the distance from the query point in metres.
 
-Look up the Empire State Building on the [USA pack](/docs/guides/download-packs/).
+Look up the Empire State Building on a pack that covers New York.
 
 ```sh
 curl --get 'http://127.0.0.1:8080/geocode' \
@@ -138,7 +135,7 @@ Pass `layer=` to `/geocode`, `/autocomplete` or `/reverse` to get only one kind.
   To judge a single result, use `confidence`, or `accuracy` and `layer`.
 - `confidence` is the probability, from 0 to 1, that the result is the address the query asks for.
   Of results at 0.8, about 8 in 10 are correct.
-  It is only present on a pack calibrated with `open-geocode geocode calibrate`, which fits it to held-out address points.
+  It is only present on a pack calibrated with `fast-geocode geocode calibrate`, which fits it to held-out address points.
 - `fallback` is `true` when nothing matched and the result is the most precise area the query names instead, such as its postcode or town.
   Its `confidence` is 0.
 
@@ -165,4 +162,4 @@ Branch on `error_code`, which is one of a fixed set.
 | `pack_outdated` | 501 | The pack was built before this feature, such as looking places up by id. | Rebuild the pack with the current og. |
 | `internal_error` | 500 | Something failed on the server. | Report it with `request_id`. |
 
-The full schemas are in the [API reference](/docs/api/) and in [`/openapi.json`](/openapi.json).
+The full schemas are in the [API reference](../contract/openapi.json) and in [`/openapi.json`](../contract/openapi.json).

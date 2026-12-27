@@ -594,7 +594,7 @@ pub fn load(pack: &pack::Reader) -> Result<Reader> {
         .write(&path, fingerprint)
         .map_err(|error| {
             Error::Inconsistent(format!(
-                "the place table {} is missing or out of date and could not be written ({error}); run `open-geocode pack places --pack {}` where the Pack's folder is writable",
+                "the place table {} is missing or out of date and could not be written ({error}); run `fast-geocode pack places --pack {}` where the Pack's folder is writable",
                 path.display(),
                 pack.path().display()
             ))

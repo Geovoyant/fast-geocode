@@ -329,7 +329,7 @@ fn offline_asset_help(error: Error, cache: &Path) -> Error {
     Error::Fetch {
         url,
         message: format!(
-            "{message}. Install the pinned index and data parts in {}. Use `open-geocode areas build` to produce the asset from the original planet snapshot",
+            "{message}. Install the pinned index and data parts in {}. Use `fast-geocode areas build` to produce the asset from the original planet snapshot",
             cache.display()
         ),
     }

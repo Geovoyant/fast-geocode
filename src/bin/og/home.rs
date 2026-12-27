@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use open_geocode::{
+use fast_geocode::{
     builder::BuilderReport,
     pack::{AUDIT_DIR, BUILD_REPORT_FILE, Reader},
     record::Layer,
@@ -24,7 +24,7 @@ impl Home {
             Some(path) if !path.is_empty() => PathBuf::from(path),
             _ => dirs::data_local_dir()
                 .context("this system names no local data directory; set OG_HOME")?
-                .join("open-geocode"),
+                .join("fast-geocode"),
         };
         Ok(Self { root })
     }
@@ -224,7 +224,7 @@ pub(crate) fn estimate(
         .iter()
         .filter(|record| record.input_bytes > 0 && input_bytes > 0)
         .filter(|record| {
-            (open_geocode::pack::MIN_PACK_SCHEMA_VERSION..=open_geocode::pack::PACK_SCHEMA_VERSION)
+            (fast_geocode::pack::MIN_PACK_SCHEMA_VERSION..=fast_geocode::pack::PACK_SCHEMA_VERSION)
                 .contains(&record.pack_format)
                 && record.openaddresses == openaddresses
                 && !record.overture

@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 
-use open_geocode::{
+use fast_geocode::{
     alloc::CountingAlloc,
     api,
     batch::{Column, CoordinateJoinOptions, GeocodeOptions, parse_field_groups, run_batch_geocode},
@@ -49,7 +49,7 @@ use open_geocode::{
 static ALLOCATOR: CountingAlloc<mimalloc::MiMalloc> = CountingAlloc::new(mimalloc::MiMalloc);
 
 #[derive(Debug, Parser)]
-#[command(name = "open-geocode", version)]
+#[command(name = "fast-geocode", version)]
 #[command(about = "Build and serve lightweight geocoding data packs")]
 struct Cli {
     #[command(subcommand)]
@@ -638,7 +638,7 @@ async fn main() -> Result<()> {
             outlines,
             output,
         }) => {
-            let cover = open_geocode::builder::osm::areas::extract_areas(&cache, &outlines)?;
+            let cover = fast_geocode::builder::osm::areas::extract_areas(&cache, &outlines)?;
             let mut json = serde_json::to_vec_pretty(&cover)?;
             json.push(b'\n');
             std::fs::write(&output, json)
@@ -646,7 +646,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Areas(AreasCommand::Prepare { input, output }) => {
-            open_geocode::builder::osm::areas::prepare_outlines(&input, &output)?;
+            fast_geocode::builder::osm::areas::prepare_outlines(&input, &output)?;
             Ok(())
         }
         Commands::Areas(AreasCommand::Build {
@@ -657,7 +657,7 @@ async fn main() -> Result<()> {
             osmium_work,
             continuity,
         }) => {
-            open_geocode::builder::osm::areas::build_from(
+            fast_geocode::builder::osm::areas::build_from(
                 &input,
                 &output,
                 date.as_deref(),
@@ -770,9 +770,9 @@ async fn main() -> Result<()> {
         Commands::Pack(PackCommand::Places { pack }) => {
             let started = std::time::Instant::now();
             let reader = Reader::open(pack)?;
-            let builder = open_geocode::pack::places::build(&reader)?;
+            let builder = fast_geocode::pack::places::build(&reader)?;
             let entries = builder.len();
-            let path = open_geocode::pack::places::sidecar_path(reader.path());
+            let path = fast_geocode::pack::places::sidecar_path(reader.path());
             builder.write(&path, reader.container().fingerprint())?;
             write_json(&serde_json::json!({
                 "path": path.display().to_string(),
@@ -1289,7 +1289,7 @@ mod tests {
     #[test]
     fn contract_help() {
         use clap::CommandFactory;
-        crate::help_contract::assert_help("open-geocode.txt", super::Cli::command());
+        crate::help_contract::assert_help("fast-geocode.txt", super::Cli::command());
     }
 
     #[test]
@@ -1335,7 +1335,7 @@ mod tests {
 
     fn build_budget(value: Option<&str>) -> Result<Option<u64>, clap::Error> {
         let mut args = vec![
-            "open-geocode",
+            "fast-geocode",
             "pack",
             "build",
             "--input",
@@ -1385,7 +1385,7 @@ mod tests {
 
     fn address_sources_of(extra: &[&str]) -> Result<Option<Arc<dyn AddressSource>>> {
         let mut args = vec![
-            "open-geocode",
+            "fast-geocode",
             "pack",
             "build",
             "--input",

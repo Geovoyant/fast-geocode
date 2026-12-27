@@ -6,7 +6,7 @@ use crate::http::server::AppState;
 /// The server build and the Pack it serves.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub(crate) struct VersionInfo {
-    /// Version of the `open-geocode` server.
+    /// Version of the `fast-geocode` server.
     #[schema(example = "0.1.0")]
     version: &'static str,
     pack: PackInfo,
@@ -21,7 +21,7 @@ struct PackInfo {
     /// Version of the Pack file format.
     #[schema(example = 10)]
     schema_version: u32,
-    /// Version of the `open-geocode` that built the Pack.
+    /// Version of the `fast-geocode` that built the Pack.
     #[schema(example = "0.1.0")]
     built_by: String,
     /// When the Pack was built, in seconds since the Unix epoch.

@@ -1,6 +1,6 @@
 use std::{alloc::System, hint::black_box, sync::Mutex};
 
-use open_geocode::{
+use fast_geocode::{
     alloc::{self, CountingAlloc},
     memory::{Budget, Reservation},
     resources::Resources,

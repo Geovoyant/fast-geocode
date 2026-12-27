@@ -44,8 +44,6 @@ __pycache__/
 !/scripts/ci.py
 !/scripts/cargo-deny.sh
 !/scripts/test_ci.py
-!/scripts/publish-docs.sh
-!/scripts/test_publish_docs.py
 !/scripts/binary_size.py
 !/scripts/test_binary_size.py
 !/scripts/ranking/

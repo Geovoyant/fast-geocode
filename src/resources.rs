@@ -694,7 +694,7 @@ mod tests {
         assert!(resources.total_memory_bytes > 0, "{resources:?}");
         assert!(resources.available_memory_bytes > 0, "{resources:?}");
         assert!(resources.available_memory_bytes <= resources.total_memory_bytes);
-        let missing = std::env::temp_dir().join("open-geocode-no-such-directory/below");
+        let missing = std::env::temp_dir().join("fast-geocode-no-such-directory/below");
         assert!(free_disk(&missing).is_some_and(|free| free > 0));
         assert!(same_volume(&missing, &std::env::temp_dir()));
         assert!(process_cpu_time().is_some());

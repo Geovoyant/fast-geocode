@@ -1474,9 +1474,9 @@ Where. `select` and `area_of` in `src/builder/addresses/openaddresses.rs`, `Tree
 
 The region catalog is the ground truth for which OpenAddresses sources a region holds, so a build takes its sources from the areas it names and never guesses them from its input data.
 `og build --region` names the region it downloads.
-`open-geocode pack build --openaddresses` and `--openaddresses-zip` need `--covers`, once for each area, given as a catalog region id or an ISO 3166 code, and refuse to start without it.
+`fast-geocode pack build --openaddresses` and `--openaddresses-zip` need `--covers`, once for each area, given as a catalog region id or an ISO 3166 code, and refuse to start without it.
 The catalog derives the areas of every region the same way, from the admin areas asset and the outline Geofabrik cuts the region's extract by, with no region written by hand.
-`open-geocode areas cover` lists, for each outline, the countries and subdivisions whose interior point lies inside it and those whose cells touch it, and `catalog.py update geofabrik` runs it into `upstream/extract-areas.json` whenever it repins the outlines.
+`fast-geocode areas cover` lists, for each outline, the countries and subdivisions whose interior point lies inside it and those whose cells touch it, and `catalog.py update geofabrik` runs it into `upstream/extract-areas.json` whenever it repins the outlines.
 A region with ISO codes takes its codes and every area whose interior point its outline holds.
 The `canada` extract holds Saint Pierre and Miquelon, so `canada` takes `FR-PM`, and the `france` extract holds Monaco, so `france` takes `MC`.
 A region without codes, such as a group of countries or a part of a country, takes every area its outline touches.
@@ -2774,7 +2774,7 @@ The enum is closed so a new error cannot reach a client undocumented, and so the
 
 Where. `health` in `src/main.rs`; `HEALTHCHECK` in `Dockerfile`.
 
-`open-geocode health` asks the server's `/readyz` on the bound address, with a 3 second timeout.
+`fast-geocode health` asks the server's `/readyz` on the bound address, with a 3 second timeout.
 The image ships no shell and no HTTP client, so the binary probes itself.
 The probe ignores proxy settings from the environment.
 
@@ -3666,7 +3666,7 @@ Where. `scripts/comment_lint.py`, the `Check comments` step of the `Lint` job in
 A comment stays only when it ships to a reader or a tool checks it.
 The lint allows `// SAFETY:`, docs that become OpenAPI or `--help`, and docs on the public library API, and fails on anything else.
 It reads every tracked Rust file on every pull request in about two seconds, so a comment that got in some other way fails the next pull request.
-Library modules that exist only for og's own binaries are `#[doc(hidden)]`, which keeps the public API, and the docs that must stay true, to `open_geocode::api` and `open_geocode::Error`.
+Library modules that exist only for og's own binaries are `#[doc(hidden)]`, which keeps the public API, and the docs that must stay true, to `fast_geocode::api` and `fast_geocode::Error`.
 A fact about something outside og is pinned by a test named for it, which fails when the fact changes.
 
 Rejected.
@@ -3697,7 +3697,7 @@ The lint parses the code with tree-sitter, because a text search cannot tell a c
 
 Rejected.
 
-- **Make the variant's fields private or add a constructor-only type.** `open_geocode::Error` is public API, and changing a variant's shape breaks callers.
+- **Make the variant's fields private or add a constructor-only type.** `fast_geocode::Error` is public API, and changing a variant's shape breaks callers.
 - **Mark the variant `#[non_exhaustive]`.** It stops only other crates from building it, and og builds it in many modules of its own crate.
 - **A Clippy lint.** `disallowed_methods` and `disallowed_types` match functions and types, and a struct variant is built with neither.
 - **Leave it to review.** Before this check, main built the variant by hand at 69 sites, and two modules kept private helpers that built the same value.

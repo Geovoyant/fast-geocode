@@ -383,7 +383,7 @@ fn call(state: &AppState, id: &str, facts: &Facts) -> Result<(), String> {
         .timeout_global(Some(TIMEOUT))
         .http_status_as_error(false)
         .max_redirects(0)
-        .user_agent(concat!("open-geocode/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("fast-geocode/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
     let outcome = match agent.get(&url).call() {

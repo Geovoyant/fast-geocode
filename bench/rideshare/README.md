@@ -26,8 +26,8 @@ The runner checks Envoy's SHA-256 and drops cached source pages as it copies the
 From the repository root, run
 
 ```sh
-cargo build --release --locked --bin open-geocode
-export OG="$PWD/target/release/open-geocode"
+cargo build --release --locked --bin fast-geocode
+export OG="$PWD/target/release/fast-geocode"
 export ENVOY=/path/to/envoy
 cd bench/rideshare
 ./run.sh /path/to/pack.ogp
@@ -75,7 +75,7 @@ A missed deadline stays in the CSV.
 
 ## Original inputs
 
-The archived trials used [og d8af9e05](https://github.com/open-geocode-rs/open-geocode/commit/d8af9e05122542d236b4debfc5ba6fb33038d385) and US and Canada Pack `dd4054b1-e4cf-4f75-8ecc-6d7d28c3ed9e` with 219,743,538 records.
+The archived trials used [og d8af9e05](https://github.com/Geovoyant/fast-geocode/commit/d8af9e05122542d236b4debfc5ba6fb33038d385) and US and Canada Pack `dd4054b1-e4cf-4f75-8ecc-6d7d28c3ed9e` with 219,743,538 records.
 The Pack is separate from this repository.
 Different data can change the cost of a query.
 

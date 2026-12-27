@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
-use open_geocode::licences::OSM_DATASET;
-use open_geocode::{builder::BuildPlan, record::Layer};
+use fast_geocode::licences::OSM_DATASET;
+use fast_geocode::{builder::BuildPlan, record::Layer};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -112,7 +112,7 @@ pub(crate) fn logo() -> Vec<Line<'static>> {
             Span::styled("█  █ ", o),
             Span::styled("█ ▀█", g),
             plain("   "),
-            bold("open-geocode"),
+            bold("fast-geocode"),
             span(concat!(" ", env!("CARGO_PKG_VERSION")), DIM),
         ]),
         Line::from(vec![
@@ -184,7 +184,7 @@ fn sources(app: &App, live: bool) -> Vec<Span<'static>> {
     }
     let mut spans = vec![plain(format!("{osm} · OpenAddresses"))];
     if live {
-        spans.push(if open_geocode::openaddresses::token().is_some() {
+        spans.push(if fast_geocode::openaddresses::token().is_some() {
             span(format!("  up to {addresses}"), DIM)
         } else {
             span("  needs OA_TOKEN in .env or the environment", WARN)
@@ -1176,7 +1176,7 @@ fn build(frame: &mut Frame, area: Rect, app: &App) {
     let build_started = steps
         .iter()
         .rev()
-        .take(open_geocode::builder::BuildStage::ALL.len())
+        .take(fast_geocode::builder::BuildStage::ALL.len())
         .filter_map(|step| step.started)
         .min();
     if let (Some(estimate), Some(started)) = (app.estimate(), build_started) {

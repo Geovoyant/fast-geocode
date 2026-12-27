@@ -2,7 +2,7 @@
 set -euo pipefail
 ulimit -n 65536
 export HERE=$(cd "$(dirname "$0")" && pwd)
-export O="${O:?Set O to the absolute path of open-geocode}" P="${P:?Set P to the Photon directory}"
+export O="${O:?Set O to the absolute path of fast-geocode}" P="${P:?Set P to the Photon directory}"
 export LOADSET=16-23
 work=${WORK:-$HERE/work}
 engines=(og photon pelias)

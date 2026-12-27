@@ -20,7 +20,7 @@ def download(cache):
     path = cache / "RN_SLO_NASLOVI.zip"
     if not path.is_file():
         # The service answers with a short-lived signed link to the archive.
-        request = urllib.request.Request(SOURCE["url"], headers={"User-Agent": "open-geocode fixtures"})
+        request = urllib.request.Request(SOURCE["url"], headers={"User-Agent": "fast-geocode fixtures"})
         with urllib.request.urlopen(request) as response:
             link = json.load(response)["url"]
         fetch(link, path)

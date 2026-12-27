@@ -6,7 +6,7 @@ use std::{
     sync::LazyLock,
 };
 
-const ROOT_PREFIX: &str = "open-geocode-tests-";
+const ROOT_PREFIX: &str = "fast-geocode-tests-";
 const LOCK_FILE: &str = "lock";
 
 struct Root {

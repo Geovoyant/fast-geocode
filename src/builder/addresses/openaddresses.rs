@@ -501,9 +501,9 @@ fn agent() -> ureq::Agent {
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
         .user_agent(concat!(
-            "open-geocode/",
+            "fast-geocode/",
             env!("CARGO_PKG_VERSION"),
-            " (+https://github.com/open-geocode-rs/open-geocode)"
+            " (+https://github.com/Geovoyant/fast-geocode)"
         ))
         .build()
         .into()

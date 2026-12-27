@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use open_geocode::{
+use fast_geocode::{
     alloc,
     builder::{BuildPlan, Leftover, plan_build},
     resources,
@@ -594,7 +594,7 @@ impl App {
 
     fn open_confirm(&mut self) {
         self.on_disk = self.home.extract(self.region).map(|extract| OnDisk {
-            data_at: open_geocode::builder::replication_timestamp(&extract.path)
+            data_at: fast_geocode::builder::replication_timestamp(&extract.path)
                 .ok()
                 .flatten(),
             path: extract.path,

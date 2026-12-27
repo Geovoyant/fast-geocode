@@ -43,7 +43,7 @@ case "$mode" in
     *) usage;;
 esac
 PACK=$(realpath -e "$1")
-OG=$(realpath -e "${OG:?Set OG to the open-geocode binary}")
+OG=$(realpath -e "${OG:?Set OG to the fast-geocode binary}")
 ENVOY=$(realpath -e "${ENVOY:?Set ENVOY to Envoy 1.40.2 for Linux x86_64}")
 export PACK OG ENVOY
 [[ -r $PACK.places && -x $OG && -x $ENVOY ]]

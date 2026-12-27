@@ -84,7 +84,7 @@ def table(folder):
         data.append({"Index size": f"{int(build['index_bytes']) / 1e9:.3f} GB",
                      "Import time (8 vCPUs)": f"{minutes} min {seconds:02d} s",
                      **summary(folder, engine)})
-    yield "| | **open-geocode** | Photon | Pelias |"
+    yield "| | **fast-geocode** | Photon | Pelias |"
     yield "|---|---:|---:|---:|"
     for section, keys in (
         ("Build and startup", ["Index size", "Import time (8 vCPUs)", "Ready after start"]),

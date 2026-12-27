@@ -26,7 +26,7 @@ const REQUEST_ID_HEADER: &str = "X-Request-Id";
 #[derive(OpenApi)]
 #[openapi(
     info(
-        title = "open-geocode",
+        title = "fast-geocode",
         description = "Forward, autocomplete and reverse geocoding of addresses, \
                        served from a Pack built from OpenStreetMap and OpenAddresses.\n\n\
                        Every response is a GeoJSON FeatureCollection. Forward results \

@@ -1,7 +1,7 @@
-$ open-geocode --help
+$ fast-geocode --help
 Build and serve lightweight geocoding data packs
 
-Usage: open-geocode <COMMAND>
+Usage: fast-geocode <COMMAND>
 
 Commands:
   pack     Build, inspect and query a Pack
@@ -20,10 +20,10 @@ Options:
   -V, --version
           Print version
 
-$ open-geocode pack --help
+$ fast-geocode pack --help
 Build, inspect and query a Pack
 
-Usage: open-geocode pack <COMMAND>
+Usage: fast-geocode pack <COMMAND>
 
 Commands:
   build    Build a Pack from an OSM .pbf extract, from a city up to the planet
@@ -39,10 +39,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode pack build --help
+$ fast-geocode pack build --help
 Build a Pack from an OSM .pbf extract, from a city up to the planet
 
-Usage: open-geocode pack build [OPTIONS] --input <INPUTS> --pack <PACK>
+Usage: fast-geocode pack build [OPTIONS] --input <INPUTS> --pack <PACK>
 
 Options:
       --input <INPUTS>
@@ -108,10 +108,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode pack inspect --help
+$ fast-geocode pack inspect --help
 Inspect Pack records as readable JSON
 
-Usage: open-geocode pack inspect [OPTIONS] --pack <PACK>
+Usage: fast-geocode pack inspect [OPTIONS] --pack <PACK>
 
 Options:
       --pack <PACK>
@@ -140,10 +140,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode pack verify --help
+$ fast-geocode pack verify --help
 Check a Pack file against its section checksums, for example after copying or downloading it
 
-Usage: open-geocode pack verify --pack <PACK>
+Usage: fast-geocode pack verify --pack <PACK>
 
 Options:
       --pack <PACK>
@@ -152,10 +152,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode pack places --help
+$ fast-geocode pack places --help
 Build the place table of a Pack ahead of time and write it beside the Pack, as the Pack file name with `.places` added. A server that finds it missing or out of date builds it when it opens the Pack
 
-Usage: open-geocode pack places --pack <PACK>
+Usage: fast-geocode pack places --pack <PACK>
 
 Options:
       --pack <PACK>
@@ -164,10 +164,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode pack search --help
+$ fast-geocode pack search --help
 Search a Pack text index and hydrate matching records
 
-Usage: open-geocode pack search [OPTIONS] --pack <PACK> --query <QUERY>
+Usage: fast-geocode pack search [OPTIONS] --pack <PACK> --query <QUERY>
 
 Options:
       --pack <PACK>
@@ -187,10 +187,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode pack reverse --help
+$ fast-geocode pack reverse --help
 Reverse geocode one coordinate from a Pack spatial index
 
-Usage: open-geocode pack reverse --pack <PACK> --lon <LON> --lat <LAT>
+Usage: fast-geocode pack reverse --pack <PACK> --lon <LON> --lat <LAT>
 
 Options:
       --pack <PACK>
@@ -205,10 +205,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode pack bench --help
+$ fast-geocode pack bench --help
 Benchmark Pack size, open time, and query latency
 
-Usage: open-geocode pack bench [OPTIONS] --pack <PACK>
+Usage: fast-geocode pack bench [OPTIONS] --pack <PACK>
 
 Options:
       --pack <PACK>
@@ -233,10 +233,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode areas --help
+$ fast-geocode areas --help
 Manage shared admin and place areas
 
-Usage: open-geocode areas <COMMAND>
+Usage: fast-geocode areas <COMMAND>
 
 Commands:
   prepare  Prepare the pinned osmium outlines and source census
@@ -248,10 +248,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode areas prepare --help
+$ fast-geocode areas prepare --help
 Prepare the pinned osmium outlines and source census
 
-Usage: open-geocode areas prepare --input <INPUT> --output <OUTPUT>
+Usage: fast-geocode areas prepare --input <INPUT> --output <OUTPUT>
 
 Options:
       --input <INPUT>
@@ -263,10 +263,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode areas cover --help
+$ fast-geocode areas cover --help
 List the countries and subdivisions each region outline holds in the pinned areas asset
 
-Usage: open-geocode areas cover --cache <CACHE> --outlines <OUTLINES> --output <OUTPUT>
+Usage: fast-geocode areas cover --cache <CACHE> --outlines <OUTLINES> --output <OUTPUT>
 
 Options:
       --cache <CACHE>
@@ -281,10 +281,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode areas build --help
+$ fast-geocode areas build --help
 Build the shared areas asset
 
-Usage: open-geocode areas build [OPTIONS] --input <INPUT> --output <OUTPUT>
+Usage: fast-geocode areas build [OPTIONS] --input <INPUT> --output <OUTPUT>
 
 Options:
       --input <INPUT>
@@ -308,10 +308,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode geocode --help
+$ fast-geocode geocode --help
 Geocode in bulk, and score how well it does
 
-Usage: open-geocode geocode <COMMAND>
+Usage: fast-geocode geocode <COMMAND>
 
 Commands:
   batch      Geocode CSV rows into lat/lon columns using a Pack text index
@@ -323,10 +323,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode geocode batch --help
+$ fast-geocode geocode batch --help
 Geocode CSV rows into lat/lon columns using a Pack text index
 
-Usage: open-geocode geocode batch [OPTIONS] --input <INPUT> --output <OUTPUT> --audit <AUDIT>
+Usage: fast-geocode geocode batch [OPTIONS] --input <INPUT> --output <OUTPUT> --audit <AUDIT>
 
 Options:
       --pack <PACK>
@@ -393,10 +393,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode geocode bench --help
+$ fast-geocode geocode bench --help
 Score forward geocoding against authoritative coordinates, in frozen distance buckets plus geohash agreement
 
-Usage: open-geocode geocode bench [OPTIONS] --pack <PACK> --queries <QUERIES>
+Usage: fast-geocode geocode bench [OPTIONS] --pack <PACK> --queries <QUERIES>
 
 Options:
       --pack <PACK>
@@ -416,10 +416,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode geocode calibrate --help
+$ fast-geocode geocode calibrate --help
 Fit the Pack's answer confidence to held-out address points: each is written as messy queries, searched, and its answers judged right or wrong. The model is written beside the Pack file, replacing any before it. From then on every answer to a query that states a house number carries a `confidence`; answers to other queries carry none, except a `fallback`, which always carries 0
 
-Usage: open-geocode geocode calibrate [OPTIONS] --pack <PACK> --addresses <[DATASET=]PATH>
+Usage: fast-geocode geocode calibrate [OPTIONS] --pack <PACK> --addresses <[DATASET=]PATH>
 
 Options:
       --pack <PACK>
@@ -451,10 +451,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode parse --help
+$ fast-geocode parse --help
 Label address queries
 
-Usage: open-geocode parse <COMMAND>
+Usage: fast-geocode parse <COMMAND>
 
 Commands:
   query  Label the tokens of an address query with the Pack's parser, and print its best labellings
@@ -464,10 +464,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode parse query --help
+$ fast-geocode parse query --help
 Label the tokens of an address query with the Pack's parser, and print its best labellings
 
-Usage: open-geocode parse query --pack <PACK> <QUERY>
+Usage: fast-geocode parse query --pack <PACK> <QUERY>
 
 Arguments:
   <QUERY>
@@ -480,10 +480,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode fixture --help
+$ fast-geocode fixture --help
 Build the fixtures the benchmarks read
 
-Usage: open-geocode fixture <COMMAND>
+Usage: fast-geocode fixture <COMMAND>
 
 Commands:
   sample-poi  Sample a seeded answer key of named POIs for `pack bench`: each case queries "<name>, <locality>" and expects that POI
@@ -493,10 +493,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode fixture sample-poi --help
+$ fast-geocode fixture sample-poi --help
 Sample a seeded answer key of named POIs for `pack bench`: each case queries "<name>, <locality>" and expects that POI
 
-Usage: open-geocode fixture sample-poi [OPTIONS] --pack <PACK> --output <OUTPUT>
+Usage: fast-geocode fixture sample-poi [OPTIONS] --pack <PACK> --output <OUTPUT>
 
 Options:
       --pack <PACK>
@@ -518,10 +518,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode serve --help
+$ fast-geocode serve --help
 Serve the Runtime HTTP API and static demo files
 
-Usage: open-geocode serve [OPTIONS] --pack <PACK>
+Usage: fast-geocode serve [OPTIONS] --pack <PACK>
 
 Options:
       --pack <PACK>
@@ -600,10 +600,10 @@ Options:
   -h, --help
           Print help
 
-$ open-geocode health --help
+$ fast-geocode health --help
 Check that a running server is ready: exit 0 if its /readyz answers 200, 1 otherwise. A container health check runs it
 
-Usage: open-geocode health [OPTIONS]
+Usage: fast-geocode health [OPTIONS]
 
 Options:
       --bind <BIND>

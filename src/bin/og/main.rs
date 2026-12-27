@@ -9,7 +9,7 @@ mod help_contract;
 mod home;
 mod job;
 mod net;
-use open_geocode::regions;
+use fast_geocode::regions;
 #[cfg(test)]
 #[path = "../../test_support.rs"]
 mod test_support;
@@ -25,7 +25,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, builder::NonEmptyStringValueParser};
-use open_geocode::{
+use fast_geocode::{
     alloc::CountingAlloc,
     builder::Leftover,
     limits::Limits,
@@ -464,9 +464,9 @@ mod tests {
     }
 
     fn write_pack(dir: &Path) {
-        use open_geocode::geo::point_geometry;
-        use open_geocode::pack::Writer;
-        use open_geocode::record::{
+        use fast_geocode::geo::point_geometry;
+        use fast_geocode::pack::Writer;
+        use fast_geocode::record::{
             AddressComponents, AddressRecord, LocationPrecision, ObjectType, PlaceLayer,
             PlaceRecord, Record, SourceProvenance,
         };
@@ -526,13 +526,13 @@ mod tests {
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
         let bind = listener.local_addr().unwrap();
-        let options = open_geocode::runtime::ServeOptions {
+        let options = fast_geocode::runtime::ServeOptions {
             job_dir: Some(dir.join("jobs")),
             ..super::serve_options(pack.clone(), bind)
         };
         let (stopped_tx, stopped) = std::sync::mpsc::channel();
         runtime.spawn(async move {
-            let _ = stopped_tx.send(open_geocode::runtime::serve_on(listener, options).await);
+            let _ = stopped_tx.send(fast_geocode::runtime::serve_on(listener, options).await);
         });
         let engine = crate::engine::Engine::open(&pack).unwrap();
         let get = |path: &str| -> serde_json::Value {
@@ -582,11 +582,11 @@ mod tests {
         }
         let address = "carrer prat de la creu 70, andorra la vella";
         std::fs::write(dir.join("in.csv"), format!("address\n\"{address}\"\n")).unwrap();
-        open_geocode::batch::run_batch_geocode(&open_geocode::batch::GeocodeOptions {
+        fast_geocode::batch::run_batch_geocode(&fast_geocode::batch::GeocodeOptions {
             pack: Some(pack),
             input: dir.join("in.csv"),
             output: dir.join("out.csv"),
-            address_field_groups: vec![vec![open_geocode::batch::Column::At(0)]],
+            address_field_groups: vec![vec![fast_geocode::batch::Column::At(0)]],
             ..Default::default()
         })
         .unwrap();
@@ -642,11 +642,11 @@ mod tests {
         assert!(app.quit);
         drop(build_held_at_first_stage);
         drop(app);
-        let stopped = open_geocode::builder::resume::find(&pack).unwrap();
+        let stopped = fast_geocode::builder::resume::find(&pack).unwrap();
         assert!(
             stopped
                 .iter()
-                .all(open_geocode::builder::resume::Found::resumable)
+                .all(fast_geocode::builder::resume::Found::resumable)
                 && generations(&pack) == stopped.len(),
             "an unfinished generation was left in {}",
             pack.display()

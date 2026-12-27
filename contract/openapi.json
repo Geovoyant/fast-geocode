@@ -834,7 +834,7 @@
             "type": "integer"
           },
           "built_by": {
-            "description": "Version of the `open-geocode` that built the Pack.",
+            "description": "Version of the `fast-geocode` that built the Pack.",
             "example": "0.1.0",
             "type": "string"
           },
@@ -1305,7 +1305,7 @@
             "$ref": "#/components/schemas/PackInfo"
           },
           "version": {
-            "description": "Version of the `open-geocode` server.",
+            "description": "Version of the `fast-geocode` server.",
             "example": "0.1.0",
             "type": "string"
           }
@@ -1324,7 +1324,7 @@
       "identifier": "Apache-2.0",
       "name": "Apache-2.0"
     },
-    "title": "open-geocode",
+    "title": "fast-geocode",
     "version": "1.1.1"
   },
   "openapi": "3.1.0",

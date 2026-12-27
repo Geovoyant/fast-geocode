@@ -1,49 +1,16 @@
----
-title: HERE
-description: Geocoding and Search v7 and Batch v7 on OpenGeocode.
----
+# HERE
 
-import { Tabs, TabItem } from "@astrojs/starlight/components";
-
-OpenGeocode serves HERE Geocoding and Search v7 and Batch v7. Search and lookup use `/v1` paths. File jobs use `/v7` paths.
+fast-geocode serves HERE Geocoding and Search v7 and Batch v7. Search and lookup use `/v1` paths. File jobs use `/v7` paths.
 
 ## Change the endpoint
 
 Send requests to `http://127.0.0.1:8080/compat/here` followed by the HERE path. Remove the HERE API key or bearer token.
 
-If you use `@open-geocode/client/here`, change the client configuration. Your existing method call stays the same.
-
-```diff
--const client = here({ apiKey: hereKey });
-+const client = here({ baseUrl: "http://127.0.0.1:8080" });
-```
-
 ## Geocode an address
 
 Look up [the San Francisco Museum of Modern Art](https://www.sfmoma.org/about/contact-us/).
 
-Serve the [USA pack](/docs/guides/download-packs/). For TypeScript, [install the client](/docs/guides/typescript/#install-the-client).
-
-<Tabs>
-<TabItem label="TypeScript">
-
-```typescript
-import { here } from "@open-geocode/client/here";
-
-const client = here({
-  baseUrl: "http://127.0.0.1:8080",
-});
-
-const { items } = await client.geocode({
-  q: "151 Third Street, San Francisco, CA 94103",
-  limit: 1,
-});
-
-console.log(items[0]?.title, items[0]?.position);
-```
-
-</TabItem>
-<TabItem label="cURL">
+Serve a pack that covers the United States.
 
 ```bash
 curl --get 'http://127.0.0.1:8080/compat/here/v1/geocode' \
@@ -51,15 +18,11 @@ curl --get 'http://127.0.0.1:8080/compat/here/v1/geocode' \
   --data-urlencode 'limit=1'
 ```
 
-</TabItem>
-</Tabs>
-
 ## Response
 
 The match includes a house-number location, mapped access points and per-field scores.
 
-<Tabs>
-<TabItem label="Match">
+### Match
 
 HTTP 200
 
@@ -118,8 +81,7 @@ HTTP 200
 }
 ```
 
-</TabItem>
-<TabItem label="No match">
+### No match
 
 HTTP 200. A valid query with no geocoding match returns an empty `items` array.
 
@@ -129,8 +91,7 @@ HTTP 200. A valid query with no geocoding match returns an empty `items` array.
 }
 ```
 
-</TabItem>
-<TabItem label="Invalid request">
+### Invalid request
 
 Omitting both `q` and `qq` returns HTTP 400. This excerpt omits the request and correlation IDs.
 
@@ -142,9 +103,6 @@ Omitting both `q` and `qq` returns HTTP 400. This excerpt omits the request and 
 }
 ```
 
-</TabItem>
-</Tabs>
-
 ## Supported endpoints
 
 Paths are relative to `/compat/here`.
@@ -153,7 +111,7 @@ Paths are relative to `/compat/here`.
 | --- | --- | --- |
 | Forward and reverse geocoding | `GET /v1/geocode`, `GET /v1/revgeocode`, `POST /v1/multi-revgeocode` | `geocode()`, `revgeocode()`, and `multiRevgeocode()` |
 | Autocomplete and suggestions | `GET /v1/autocomplete`, `GET or POST /v1/autosuggest` | `autocomplete()` and `autosuggest()` |
-| Discovery, browse, and lookup | `GET or POST /v1/discover`, `GET or POST /v1/browse`, `GET /v1/lookup` | Browse uses the categories available in OpenGeocode. |
+| Discovery, browse, and lookup | `GET or POST /v1/discover`, `GET or POST /v1/browse`, `GET /v1/lookup` | Browse uses the categories available in fast-geocode. |
 | Batch jobs | `/v7/batch/jobs` | Create, list, start, stop, delete, poll, and download results and errors. |
 | Batch notifications | `/v7/batch/notifications` | Callbacks require an allowed host configured with `serve --hook-host`. |
 | Batch status endpoints | `GET /v7/version`, `GET /v7/health` | Version and health of the batch service. |
@@ -164,11 +122,11 @@ Discover, Autosuggest and Browse can search along a HERE flexible polyline. Cate
 
 Send a result's `id` to `lookup()`. If Autosuggest returns a suggested query instead of an ID, run that query first. Poll the server that created a batch job to get its status, results and errors.
 
-## What OpenGeocode leaves out
+## What fast-geocode leaves out
 
-| Feature | What happens on OpenGeocode |
+| Feature | What happens on fast-geocode |
 | --- | --- |
 | Routing and live traffic | Search can use a supplied polyline. Use a routing service to calculate it or get traffic data. |
 | Chain inclusion filters | Browse returns no matches for chain IDs. Browse by name or a supported category. |
 | Signals and Batch OpenAPI | `POST /v1/signals` and `GET /v7/openapi` return not-found errors. |
-| HERE-issued record IDs | Get an OpenGeocode ID from search or geocoding before calling Lookup. |
+| HERE-issued record IDs | Get a fast-geocode ID from search or geocoding before calling Lookup. |

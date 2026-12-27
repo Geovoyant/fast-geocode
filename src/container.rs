@@ -531,7 +531,7 @@ mod tests {
         let newer = container.section("alpha", 2).unwrap_err().to_string();
         assert!(newer.contains("newer than this og reads (2)"), "{newer}");
         assert!(
-            newer.contains("update og from https://opengeocode.com/docs/installation/"),
+            newer.contains("update og from https://github.com/Geovoyant/fast-geocode"),
             "{newer}"
         );
         let container_newer = Error::UnsupportedVersion {

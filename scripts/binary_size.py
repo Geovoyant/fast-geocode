@@ -15,7 +15,7 @@ def main():
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
         print("| Binary | Base | PR | Growth |", file=report)
         print("|---|---:|---:|---:|", file=report)
-        print(f"| open-geocode | {base} B | {current} B | {growth:+.4%} |", file=report)
+        print(f"| fast-geocode | {base} B | {current} B | {growth:+.4%} |", file=report)
     if current * 100 > base * 101:
         if accepted != "true":
             print("::error::Binary grew by more than 1%. Reduce it or request accept:space.")

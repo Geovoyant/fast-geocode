@@ -527,7 +527,7 @@ impl Context {
     /// Its areas, smallest first.
     ///
     /// ```
-    /// use open_geocode::api::{Context, ContextArea};
+    /// use fast_geocode::api::{Context, ContextArea};
     ///
     /// let area = |name: &str| ContextArea {
     ///     id: name.to_string(),
@@ -782,7 +782,7 @@ impl Languages {
     /// Repeats are dropped before the cap counts, keeping the first spelling.
     ///
     /// ```
-    /// use open_geocode::api::{Languages, LanguagesError};
+    /// use fast_geocode::api::{Languages, LanguagesError};
     ///
     /// let languages = Languages::parse("pt-BR, de,PT-br,zh-Hant").unwrap();
     /// assert_eq!(languages.codes(), ["pt-BR", "de", "zh-Hant"]);
@@ -1702,7 +1702,7 @@ fn name_stated_parts(contexts: &mut Contexts, common: &mut Common) -> Result<Vec
 /// empty, so this is also the one list of column names.
 ///
 /// ```
-/// use open_geocode::api::flat_columns;
+/// use fast_geocode::api::flat_columns;
 ///
 /// let columns = flat_columns(None);
 /// assert_eq!(columns[0].0, "confidence");

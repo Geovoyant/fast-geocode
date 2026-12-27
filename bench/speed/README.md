@@ -16,7 +16,7 @@ Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright
 | Reverse | Exact address coordinates | 1 address |
 | Autocomplete | House number and first two thirds of the street name | 5 |
 
-[og d8af9e05](https://github.com/open-geocode-rs/open-geocode/commit/d8af9e05122542d236b4debfc5ba6fb33038d385) included Dutch administrative areas and used its default reverse radius.
+[og d8af9e05](https://github.com/Geovoyant/fast-geocode/commit/d8af9e05122542d236b4debfc5ba6fb33038d385) included Dutch administrative areas and used its default reverse radius.
 Photon 1.3.0 imported the addresses in dump format and used `/api` for both text operations.
 Pelias ran with Elasticsearch and libpostal, without administrative lookup.
 It split some house numbers into separate documents, yielding 9,607,380 documents.
@@ -54,7 +54,7 @@ Use the pinned [Pelias images](images.txt) and a Photon directory containing `jd
 [run.sh](run.sh) checks the source, JAR, filtered extract and query hashes.
 
 ```sh
-export O=/absolute/path/to/open-geocode
+export O=/absolute/path/to/fast-geocode
 export P=/absolute/path/to/photon
 export WORK=/absolute/path/to/new-directory
 ./run.sh build /absolute/path/to/netherlands.osm.pbf

@@ -8,4 +8,4 @@
 
 ## Earlier Netherlands speed results
 
-The [original country-scale harness](https://github.com/open-geocode-rs/open-geocode/tree/1d0d2654a025c9695065ff5cb423166c9c043fc6/bench) documents the November 2026 Netherlands comparison on 16 vCPUs and 64 GiB.
+The [original country-scale harness](https://github.com/Geovoyant/fast-geocode/tree/1d0d2654a025c9695065ff5cb423166c9c043fc6/bench) documents the November 2026 Netherlands comparison on 16 vCPUs and 64 GiB.

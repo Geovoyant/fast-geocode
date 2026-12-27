@@ -26,7 +26,7 @@ pub enum Error {
     #[error("{input} has no column {column}")]
     MissingColumn { input: PathBuf, column: String },
 
-    #[error("not an open-geocode Pack file")]
+    #[error("not a fast-geocode Pack file")]
     NotAPack,
 
     #[error("{}", format_mismatch("container", *found, CONTAINER_VERSION))]
@@ -160,8 +160,7 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 pub(crate) const CONTAINER_VERSION: u32 = 2;
 
-const INSTALL_URL: &str = "https://opengeocode.com/docs/installation/";
-const DOWNLOAD_URL: &str = "https://opengeocode.com/docs/guides/download-packs/";
+const INSTALL_URL: &str = "https://github.com/Geovoyant/fast-geocode";
 
 fn format_mismatch(part: &str, found: u32, expected: u32) -> String {
     if found > expected {
@@ -170,7 +169,7 @@ fn format_mismatch(part: &str, found: u32, expected: u32) -> String {
         )
     } else {
         format!(
-            "the Pack's {part} is format {found}, older than this og reads ({expected}); download a current Pack from {DOWNLOAD_URL} or rebuild the Pack"
+            "the Pack's {part} is format {found}, older than this og reads ({expected}); rebuild the Pack with this version"
         )
     }
 }
@@ -180,8 +179,8 @@ impl Error {
     /// opposed to the Pack or the machine being at fault.
     ///
     /// ```
-    /// assert!(open_geocode::Error::EmptyQuery.is_caller_error());
-    /// assert!(!open_geocode::Error::NotAPack.is_caller_error());
+    /// assert!(fast_geocode::Error::EmptyQuery.is_caller_error());
+    /// assert!(!fast_geocode::Error::NotAPack.is_caller_error());
     /// ```
     #[must_use]
     pub fn is_caller_error(&self) -> bool {

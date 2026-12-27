@@ -5,8 +5,6 @@ knowledge_base:
 
 reviews:
   auto_review:
-    ignore_usernames:
-      - abhigyaan-jha
   path_instructions:
     - path: "**"
       instructions: |

@@ -1,14 +1,11 @@
----
-title: Batch geocode a CSV
-description: Geocode every row of a CSV file offline with OpenGeocode. Choose address columns and fallbacks, check answers against city, region and postcode columns, and read the audit file.
----
+# Batch geocode a CSV
 
-`open-geocode geocode batch` reads a CSV, geocodes each row against a pack, and writes the same rows back with latitude and longitude columns.
+`fast-geocode geocode batch` reads a CSV, geocodes each row against a pack, and writes the same rows back with latitude and longitude columns.
 Nothing leaves your machine, and there is no per-row fee.
 
 ```sh
-open-geocode geocode batch \
-  --pack "$HOME/Library/Application Support/open-geocode/packs/canada-ontario" \
+fast-geocode geocode batch \
+  --pack "$HOME/Library/Application Support/fast-geocode/packs/canada-ontario" \
   --input customers.csv \
   --output customers-geocoded.csv \
   --audit customers-audit.csv \
@@ -17,8 +14,6 @@ open-geocode geocode batch \
   --region-field province \
   --postcode-field postal_code
 ```
-
-In og's demo recording, a CSV of 4,000 Luxembourg addresses matched every row in about a second, at 1.6 ms p50 and 5.4 ms p99.
 
 ## Outputs
 

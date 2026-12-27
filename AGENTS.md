@@ -32,7 +32,7 @@ These stay, and nothing else.
 - `///` docs that become `--help`.
   These are docs on clap `Parser`, `Args`, `Subcommand` and `ValueEnum` types, fields and variants.
 - `///` docs on the library's public API, which docs.rs shows.
-  Only `open_geocode::api` and `open_geocode::Error` are public.
+  Only `fast_geocode::api` and `fast_geocode::Error` are public.
   Every other library module is `#[doc(hidden)]`, because it is public only for og's own binaries.
   A public function's doc carries an example, which `cargo test` runs.
 
@@ -42,7 +42,7 @@ That includes plain `//` comments, `//!` module docs, license notes (attribution
 A doc that stays is a contract, and a test keeps it true.
 
 - `contract/openapi.json` is committed and `cargo test contract` fails when the spec drifts.
-- The help of `og` and `open-geocode` is committed under `contract/help/` and a snapshot test fails when it drifts.
+- The help of `og` and `fast-geocode` is committed under `contract/help/` and a snapshot test fails when it drifts.
   Regenerate both with `OG_UPDATE_CONTRACT=1 cargo test --all-features contract`.
 - A public function's example runs as a doctest.
 - `cargo doc` runs in `Lint`, so a public doc that links to a private item fails before it breaks docs.rs.
@@ -120,7 +120,7 @@ Not:
 
 - Never swallow an error or report success on a failure.
   No `let _ =` on a `Result`, no catch-all returning a default and no fallback without a stated reason.
-- The library returns `open_geocode::Error` through `thiserror`.
+- The library returns `fast_geocode::Error` through `thiserror`.
   Binaries and tooling use `anyhow`.
 - The real error propagates through a typed error, never a sentinel value.
   Use `IoPathExt::at` or `Error::io_path` for path errors.

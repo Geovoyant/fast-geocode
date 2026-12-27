@@ -34,7 +34,7 @@ def fetch(url, path: Path, *, bearer=None):
     stamp = path.with_name(path.name + ".release")
     if not path.is_file():
         partial = path.with_name(path.name + ".part")
-        request = urllib.request.Request(url, headers={"User-Agent": "open-geocode fixtures"})
+        request = urllib.request.Request(url, headers={"User-Agent": "fast-geocode fixtures"})
         if bearer:
             request.add_unredirected_header("Authorization", f"Bearer {bearer}")
         with urllib.request.urlopen(request) as response, open(partial, "wb") as handle:

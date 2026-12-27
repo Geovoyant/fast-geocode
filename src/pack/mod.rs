@@ -2258,14 +2258,14 @@ mod tests {
                 copy("older.ogp", older),
                 older,
                 format!(
-                    "the Pack's schema is format {older}, older than this og reads ({PACK_SCHEMA_VERSION}); download a current Pack from https://opengeocode.com/docs/guides/download-packs/ or rebuild the Pack"
+                    "the Pack's schema is format {older}, older than this og reads ({PACK_SCHEMA_VERSION}); rebuild the Pack with this version"
                 ),
             ),
             (
                 copy("newer.ogp", newer),
                 newer,
                 format!(
-                    "the Pack's schema is format {newer}, newer than this og reads ({PACK_SCHEMA_VERSION}); update og from https://opengeocode.com/docs/installation/"
+                    "the Pack's schema is format {newer}, newer than this og reads ({PACK_SCHEMA_VERSION}); update og from https://github.com/Geovoyant/fast-geocode"
                 ),
             ),
         ] {

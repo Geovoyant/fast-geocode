@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use open_geocode::{
+use fast_geocode::{
     builder::{
         BuildObserver, BuildOsmOptions, BuildPlan, BuildStage, Leftover, LiveStage, StageUnit,
         build_planned_osm_pack, plan_osm_build,
@@ -255,8 +255,8 @@ impl Drop for BuildJob {
 
 pub(crate) fn cancelled(error: &anyhow::Error) -> bool {
     matches!(
-        error.downcast_ref::<open_geocode::Error>(),
-        Some(open_geocode::Error::Cancelled)
+        error.downcast_ref::<fast_geocode::Error>(),
+        Some(fast_geocode::Error::Cancelled)
     )
 }
 
@@ -487,11 +487,11 @@ fn run(
     progress: &Arc<Progress>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Built> {
-    use open_geocode::builder::addresses::{
+    use fast_geocode::builder::addresses::{
         AddressSource, AddressSources, Coverage, japan_chiban::JapanChiban,
     };
     if request.options.overture {
-        open_geocode::builder::check_overture_duckdb()?;
+        fast_geocode::builder::check_overture_duckdb()?;
     }
     let mut offset = 0;
     let mut index = None;
@@ -641,7 +641,7 @@ fn run(
             memory_budget_bytes: report.resources.plan.memory_budget_bytes,
             threads: report.resources.threads,
             finished_at,
-            pack_format: open_geocode::pack::PACK_SCHEMA_VERSION,
+            pack_format: fast_geocode::pack::PACK_SCHEMA_VERSION,
             openaddresses: request.options.openaddresses,
             overture: request.options.overture,
         })?;

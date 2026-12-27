@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::Result;
-use open_geocode::{
+use fast_geocode::{
     api::Accuracy,
     batch::{
         Column, GeocodeOptions, Observer, Row, cells, delimiter_of, detect_delimiter,

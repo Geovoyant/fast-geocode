@@ -54,7 +54,7 @@ fn validate_sources(lock: &str) -> Result<()> {
     ensure!(
         local.next().is_some_and(|package| package
             .lines()
-            .any(|line| line == "name = \"open-geocode\""))
+            .any(|line| line == "name = \"fast-geocode\""))
             && local.next().is_none(),
         "shared testing requires OG as the only local package. Use cargo test --lib for path dependencies"
     );
@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn rejects_additional_local_packages() {
         let registry = "[[package]]\nname = \"example\"\nsource = \"registry+abc\"\n";
-        let og = "[[package]]\nname = \"open-geocode\"\n";
+        let og = "[[package]]\nname = \"fast-geocode\"\n";
         validate_sources(&format!("{registry}{og}")).expect("registry dependencies are supported");
         assert_eq!(
             validate_sources(&format!("{og}[[package]]\nname = \"local\"\n"))

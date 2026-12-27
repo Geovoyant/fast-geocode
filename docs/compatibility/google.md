@@ -1,50 +1,16 @@
----
-title: Google
-description: Geocoding API v4 and Places API (New) v1 on OpenGeocode.
----
+# Google
 
-import { Tabs, TabItem } from "@astrojs/starlight/components";
-
-OpenGeocode serves Geocoding API v4 and Places API (New) v1. Geocoding returns addresses and coordinates. Places provides search, autocomplete and details.
+fast-geocode serves Geocoding API v4 and Places API (New) v1. Geocoding returns addresses and coordinates. Places provides search, autocomplete and details.
 
 ## Change the endpoint
 
 Send requests to `http://127.0.0.1:8080/compat/google` followed by the Google path, such as `/v4/geocode/address`. Keep your field mask and remove the Google API key.
 
-If you use `@open-geocode/client/google`, change the client configuration. Your existing method call stays the same.
-
-```diff
--const client = google({ apiKey: googleKey });
-+const client = google({ baseUrl: "http://127.0.0.1:8080" });
-```
-
 ## Geocode an address
 
 Look up [the Empire State Building](https://portal.311.nyc.gov/article/?kanumber=KA-01441).
 
-Serve the [USA pack](/docs/guides/download-packs/). For TypeScript, [install the client](/docs/guides/typescript/#install-the-client).
-
-<Tabs>
-<TabItem label="TypeScript">
-
-```typescript
-import { google } from "@open-geocode/client/google";
-
-const client = google({
-  baseUrl: "http://127.0.0.1:8080",
-});
-
-const { results = [] } = await client.geocode.address({
-  addressQuery: "350 Fifth Avenue, New York, NY 10118",
-  fieldMask: ["*"],
-});
-
-const match = results[0];
-console.log(match?.formattedAddress, match?.location);
-```
-
-</TabItem>
-<TabItem label="cURL">
+Serve a pack that covers the United States.
 
 ```bash
 curl --get 'http://127.0.0.1:8080/compat/google/v4/geocode/address' \
@@ -52,15 +18,11 @@ curl --get 'http://127.0.0.1:8080/compat/google/v4/geocode/address' \
   --data-urlencode 'addressQuery=350 Fifth Avenue, New York, NY 10118'
 ```
 
-</TabItem>
-</Tabs>
-
 ## Response
 
 The first match includes the building name, address components, Plus Codes and a viewport. The API can return multiple results.
 
-<Tabs>
-<TabItem label="Match">
+### Match
 
 HTTP 200
 
@@ -187,8 +149,7 @@ HTTP 200
 }
 ```
 
-</TabItem>
-<TabItem label="No match">
+### No match
 
 HTTP 200. The v4 result omits `results` when the query has no match. Default the field to an empty array when reading it.
 
@@ -196,8 +157,7 @@ HTTP 200. The v4 result omits `results` when the query has no match. Default the
 {}
 ```
 
-</TabItem>
-<TabItem label="Invalid request">
+### Invalid request
 
 An address request without an address returns HTTP 400.
 
@@ -211,9 +171,6 @@ An address request without an address returns HTTP 400.
 }
 ```
 
-</TabItem>
-</Tabs>
-
 ## Supported endpoints
 
 Paths are relative to `/compat/google`.
@@ -226,20 +183,20 @@ Paths are relative to `/compat/google`.
 | Destinations | `POST /v4/geocode/destinations` | `geocode.destinations()` returns entrances when the pack has them. |
 | Text and nearby search | `POST /v1/places:searchText`, `POST /v1/places:searchNearby` | `places.searchText()` and `places.searchNearby()`. Nearby results are ranked by distance. |
 | Autocomplete | `POST /v1/places:autocomplete` | `places.autocomplete()` |
-| Place details | `GET /v1/places/{placeId}` | `places.get()` accepts a place ID returned by OpenGeocode. |
+| Place details | `GET /v1/places/{placeId}` | `places.get()` accepts a place ID returned by fast-geocode. |
 
 Geocoding v4 also accepts the address and coordinates in the URL path. Use `fieldMask` in the SDK or `X-Goog-FieldMask` over HTTP to select fields.
 
 ## Follow-up requests
 
-Use the `placeId` from an OpenGeocode geocode result for Geocoding place lookup. For Places, send the autocomplete result's `placePrediction.placeId` to Place Details.
+Use the `placeId` from a fast-geocode geocode result for Geocoding place lookup. For Places, send the autocomplete result's `placePrediction.placeId` to Place Details.
 
-## What OpenGeocode leaves out
+## What fast-geocode leaves out
 
-| Feature | What happens on OpenGeocode |
+| Feature | What happens on fast-geocode |
 | --- | --- |
 | Geocoding v3 and Places Legacy | Use Geocoding v4 or Places API (New) v1. |
 | Photos, reviews and ratings | Place responses omit this content. Photo media requests return an error. |
 | Opening status, rating, price and EV filters | `openNow` returns an input error. Minimum rating, price and EV filters return no matches. |
-| Google-issued place IDs | Lookups accept OpenGeocode-issued IDs. Search by address or coordinates to replace existing IDs. |
+| Google-issued place IDs | Lookups accept fast-geocode-issued IDs. Search by address or coordinates to replace existing IDs. |
 | Popularity ranking and pagination | Nearby Search sorts by distance. Text Search returns one page without a continuation token. |

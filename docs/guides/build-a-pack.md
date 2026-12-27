@@ -1,7 +1,4 @@
----
-title: Build a pack
-description: Build an OpenGeocode pack from OpenStreetMap, add address points and places from other sources, set memory and disk limits, and resume a stopped build.
----
+# Build a pack
 
 Use `og build` to download a region's OpenStreetMap extract and build a pack from it.
 A pack holds the records and the indexes og uses to search them.
@@ -26,10 +23,10 @@ og build --region canada/ontario --region canada/quebec --name canada-east
 `--name` sets what the pack is called.
 It defaults to the region ids joined together.
 
-:::note
-og refuses two regions where one contains the other, such as `canada` and `canada/ontario`, because the pack would index the same places twice.
-Build the wider one alone.
-:::
+> **Note**
+>
+> og refuses two regions where one contains the other, such as `canada` and `canada/ontario`, because the pack would index the same places twice.
+> Build the wider one alone.
 
 ## Add OpenAddresses
 
@@ -41,7 +38,7 @@ export OA_TOKEN=...
 og build --region canada/ontario --openaddresses
 ```
 
-If you already have the OpenAddresses collection ZIP, pass `--openaddresses-zip collection-global.zip` to `open-geocode pack build`.
+If you already have the OpenAddresses collection ZIP, pass `--openaddresses-zip collection-global.zip` to `fast-geocode pack build`.
 The build reads the archive directly without a token.
 
 ## Add U.S. TIGER data
@@ -56,7 +53,7 @@ og build --region us/california --tiger
 og caches the county and state Census archives under `<pack>/tiger` and reuses them in later builds.
 In vendor-compatible responses, a Census ZIP Code Tabulation Area fills a missing ZIP code when neither the address source nor the street has one.
 
-Use `--openaddresses --tiger` for both sources, or [download the USA pack](/docs/guides/download-packs/), which has both.
+Use `--openaddresses --tiger` for both sources.
 
 ## Add Overture Maps Places
 
@@ -68,7 +65,7 @@ og build --region canada/ontario --overture
 ```
 
 og checks the source licences and keeps the OpenStreetMap record when it confirms a duplicate.
-To find an imported place by ID, pass `overture:places:<GERS UUID>` in the `ids` parameter of [`/places`](/docs/api/operations/places/).
+To find an imported place by ID, pass `overture:places:<GERS UUID>` in the `ids` parameter of [`/places`](../../contract/openapi.json).
 
 ## Add Japan chiban (地番)
 
@@ -85,11 +82,11 @@ og keeps lot numbers separate from house numbers.
 
 ## Add local files
 
-Use `open-geocode pack build --addresses [DATASET=]PATH` to add address points from a local file.
+Use `fast-geocode pack build --addresses [DATASET=]PATH` to add address points from a local file.
 Use a CSV with `LON`, `LAT`, `NUMBER` and `STREET` columns or an OpenAddresses GeoJSON file with one feature per line.
 Prefix a path with `DATASET=` to set the source name. Repeat `--addresses` to add several files.
 
-To include time zones in results, pass `--timezones` to `open-geocode pack build` with the unpacked `timezones.geojson` from [timezone-boundary-builder](https://github.com/evansiroky/timezone-boundary-builder/releases).
+To include time zones in results, pass `--timezones` to `fast-geocode pack build` with the unpacked `timezones.geojson` from [timezone-boundary-builder](https://github.com/evansiroky/timezone-boundary-builder/releases).
 
 ## Memory and disk
 
@@ -115,10 +112,10 @@ If it still can't fit, it stops early.
 
 Builds even when the pre-flight check finds too little memory or disk.
 
-:::tip[Performance]
-The whole planet, from OpenStreetMap alone, built in 2 h 51 min on a 24-core, 32 GB desktop with a 9 GB memory budget.
-The result was one 17.9 GB file with 233.7 million records.
-:::
+> **Performance**
+>
+> The whole planet, from OpenStreetMap alone, built in 2 h 51 min on a 24-core, 32 GB desktop with a 9 GB memory budget.
+> The result was one 17.9 GB file with 233.7 million records.
 
 ## Stopped builds
 
@@ -153,7 +150,7 @@ The first build downloads the snapshot's index and only the data blocks its regi
 A Monaco build downloads about 6.7 MB.
 
 Later builds reuse both caches and make no network requests for them.
-To build without a network connection, copy these files into the pack directory, then build from a local extract with `open-geocode pack build --input <file>.osm.pbf`.
+To build without a network connection, copy these files into the pack directory, then build from a local extract with `fast-geocode pack build --input <file>.osm.pbf`.
 
 ```text
 <pack>/typed-queries/typed-queries-2026-11.tsv.zst
@@ -166,7 +163,7 @@ You can also copy both folders from an earlier build.
 ## Where files go
 
 og keeps its files in its home directory.
-That is `OG_HOME` if it is set, otherwise the platform's local data directory, such as `~/.local/share/open-geocode` on Linux or `~/Library/Application Support/open-geocode` on macOS.
+That is `OG_HOME` if it is set, otherwise the platform's local data directory, such as `~/.local/share/fast-geocode` on Linux or `~/Library/Application Support/fast-geocode` on macOS.
 
 ```text
 <home>/pbf/<region id>.osm.pbf    a downloaded extract
@@ -181,4 +178,4 @@ Show the credits in `geocoding.attribution` wherever you show results.
 Follow the license terms of the data you build from.
 
 A build leaves out OpenAddresses data sets whose licence forbids commercial use or serving, and warns about each one.
-For a pack used only for non-commercial purposes, pass `--openaddresses-non-commercial` to `open-geocode pack build` to include the non-commercial ones.
+For a pack used only for non-commercial purposes, pass `--openaddresses-non-commercial` to `fast-geocode pack build` to include the non-commercial ones.

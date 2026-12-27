@@ -55,7 +55,7 @@ SNAPSHOTS = {name: f"upstream/{name}.json" for name in ("geofabrik", "geofabrik-
                                                        "id-tagging-schema", "id-tagging-schema-words", "organicmaps")}
 EXTRACT_AREAS = os.path.join(UPSTREAM, "extract-areas.json")
 KINDS = ("world", "continent", "country", "subregion", "group")
-USER_AGENT = "og-catalog (https://github.com/nexa-ca/open-geocode)"
+USER_AGENT = "og-catalog (https://github.com/Geovoyant/fast-geocode)"
 SIZE_CHANGE = 0.20
 
 
@@ -201,7 +201,7 @@ def refresh_extract_areas():
     cache = os.environ.get("OG_AREAS_CACHE") or os.path.join(ROOT, "target", "admin-areas")
     outlines = os.path.join(UPSTREAM, "geofabrik-outlines.json")
     log(f"geofabrik: listing what each outline holds, with the admin areas asset in {cache}")
-    subprocess.run(["cargo", "run", "--release", "--locked", "--quiet", "--bin", "open-geocode", "--",
+    subprocess.run(["cargo", "run", "--release", "--locked", "--quiet", "--bin", "fast-geocode", "--",
                     "areas", "cover", "--cache", cache, "--outlines", outlines, "--output", EXTRACT_AREAS],
                    cwd=ROOT, check=True)
     subprocess.run(["cargo", "test", "--release", "--locked", "--lib", "the_compressed_catalogs_are_current"],

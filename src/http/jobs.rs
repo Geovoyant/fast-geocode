@@ -1763,5 +1763,5 @@ pub(crate) async fn delete(
 }
 
 pub(crate) fn default_dir(port: u16) -> PathBuf {
-    std::env::temp_dir().join(format!("open-geocode-jobs-{port}"))
+    std::env::temp_dir().join(format!("fast-geocode-jobs-{port}"))
 }

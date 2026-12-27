@@ -18,7 +18,7 @@ The `Catalog sync` workflow runs `moved` every 3 hours and, when a link moved or
 `python3 -I -m unittest discover -s catalog` runs the offline tests of this tool.
 
 Each region's OpenAddresses areas come from `upstream/extract-areas.json`, never from a hand list.
-`update geofabrik` pins Geofabrik's extract outlines and runs `open-geocode areas cover` to list the countries and subdivisions each outline holds in the admin areas asset.
+`update geofabrik` pins Geofabrik's extract outlines and runs `fast-geocode areas cover` to list the countries and subdivisions each outline holds in the admin areas asset.
 That step needs cargo and fetches the asset, about 2 GB, into `target/admin-areas`, or into `$OG_AREAS_CACHE` when set.
 It also refreshes `outlines.json.zst`, the outlines a build clips address rows to.
 

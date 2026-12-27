@@ -1164,7 +1164,7 @@ fn a_corrupt_block_fails_the_build_with_its_checksum_and_repair() {
     assert_eq!(
         message,
         format!(
-            "{name} block at byte {} did not match SHA-256 {}. Delete {} if present and retry, or replace the offline asset with the pinned release. Install the pinned index and data parts in {}. Use `open-geocode areas build` to produce the asset from the original planet snapshot",
+            "{name} block at byte {} did not match SHA-256 {}. Delete {} if present and retry, or replace the offline asset with the pinned release. Install the pinned index and data parts in {}. Use `fast-geocode areas build` to produce the asset from the original planet snapshot",
             block.offset,
             block.sha256,
             pack.join(CACHE).join(&block.sha256).display(),

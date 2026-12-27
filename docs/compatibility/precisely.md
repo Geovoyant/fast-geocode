@@ -1,53 +1,16 @@
----
-title: Precisely
-description: Geo Addressing v1, Express Autocomplete v2, and Bulk Geo Addressing v2 on OpenGeocode.
----
+# Precisely
 
-import { Tabs, TabItem } from "@astrojs/starlight/components";
-
-OpenGeocode serves Precisely Geo Addressing v1, Express Autocomplete v2 and Bulk Geo Addressing v2. Use the real-time API for a few addresses or submit a file as a bulk job.
+fast-geocode serves Precisely Geo Addressing v1, Express Autocomplete v2 and Bulk Geo Addressing v2. Use the real-time API for a few addresses or submit a file as a bulk job.
 
 ## Change the endpoint
 
 Send requests to `http://127.0.0.1:8080/compat/precisely` followed by the Precisely path. Keep the request body and skip the Precisely token exchange.
 
-If you use `@open-geocode/client/precisely`, change the client configuration. Your existing method call stays the same.
-
-```diff
--const client = precisely({ apiKey: preciselyKey, apiSecret: preciselySecret });
-+const client = precisely({ baseUrl: "http://127.0.0.1:8080" });
-```
-
 ## Geocode an address
 
 Look up [the Space Needle](https://www.spaceneedle.com/contact).
 
-Serve the [USA pack](/docs/guides/download-packs/). For TypeScript, [install the client](/docs/guides/typescript/#install-the-client).
-
-<Tabs>
-<TabItem label="TypeScript">
-
-```typescript
-import { precisely } from "@open-geocode/client/precisely";
-
-const client = precisely({
-  baseUrl: "http://127.0.0.1:8080",
-});
-
-const { responses } = await client.geocode({
-  addresses: [{
-    addressLines: ["400 Broad Street, Seattle, WA 98109"]
-  }],
-  preferences: { maxResults: 1 },
-});
-
-const first = responses[0];
-const point = first?.results?.[0]?.location?.feature?.geometry;
-console.log(first?.status, point?.coordinates);
-```
-
-</TabItem>
-<TabItem label="cURL">
+Serve a pack that covers the United States.
 
 ```bash
 curl 'http://127.0.0.1:8080/compat/precisely/v1/geocode' \
@@ -62,15 +25,11 @@ curl 'http://127.0.0.1:8080/compat/precisely/v1/geocode' \
   }'
 ```
 
-</TabItem>
-</Tabs>
-
 ## Response
 
 The match includes address and location explanations, plus Census block and county codes.
 
-<Tabs>
-<TabItem label="Match">
+### Match
 
 HTTP 200
 
@@ -220,8 +179,7 @@ HTTP 200
 }
 ```
 
-</TabItem>
-<TabItem label="No match">
+### No match
 
 HTTP 200. Check the `status` on each item in `responses`. A single address with no match can return `ZERO_RESULTS` inside HTTP 200.
 
@@ -236,8 +194,7 @@ HTTP 200. Check the `status` on each item in `responses`. A single address with 
 }
 ```
 
-</TabItem>
-<TabItem label="Invalid request">
+### Invalid request
 
 An empty `addresses` array returns HTTP 400 for the whole request.
 
@@ -252,9 +209,6 @@ An empty `addresses` array returns HTTP 400 for the whole request.
 }
 ```
 
-</TabItem>
-</Tabs>
-
 ## Supported endpoints
 
 Paths are relative to `/compat/precisely`.
@@ -262,7 +216,7 @@ Paths are relative to `/compat/precisely`.
 | Operation | Path | Behavior |
 | --- | --- | --- |
 | Geocode and reverse geocode | `POST /v1/geocode`, `POST /v1/reverse-geocode` | Results have per-address status. |
-| Lookup and verification | `POST /v1/lookup`, `POST /v1/verify` | Use the OpenGeocode reference and the matching country for lookup. |
+| Lookup and verification | `POST /v1/lookup`, `POST /v1/verify` | Use the fast-geocode reference and the matching country for lookup. |
 | Autocomplete | `POST /v1/autocomplete`, `POST /v1/express-autocomplete`, `POST /v2/express-autocomplete`, `POST /v1/autocomplete/postal-city` | Autocomplete includes postal-city search. |
 | Proximity and match codes | `POST /v1/proximity-search`, `POST /v1/explain-addresscode` | Proximity Search returns nearby addresses. Explain Address Code reads Global Match Codes. |
 | Bulk files | `/v2/files` | Request an upload URL, upload content, list files, or delete a file. |
@@ -272,11 +226,11 @@ Paths are relative to `/compat/precisely`.
 
 Send the candidate's `PB_KEY` and country to Lookup. For a bulk job, request an upload URL, upload the file, then submit its `fileId`. Poll the status URL and download the results from the server that created the job.
 
-## What OpenGeocode leaves out
+## What fast-geocode leaves out
 
-| Feature | What happens on OpenGeocode |
+| Feature | What happens on fast-geocode |
 | --- | --- |
-| Precisely-issued keys and licensed identifier lookups | Lookup accepts the `PB_KEY` from an OpenGeocode result. Other key types such as `GNAF_PID`, `UDPRN`, `UPRN` and `EIR_CODE` are unsupported. |
+| Precisely-issued keys and licensed identifier lookups | Lookup accepts the `PB_KEY` from a fast-geocode result. Other key types such as `GNAF_PID`, `UDPRN`, `UPRN` and `EIR_CODE` are unsupported. |
 | Postal certification and delivery-point validation | Verify and Bulk Verify standardize and match against your pack. Workflows that require CASS or delivery-point validation need a certified service. |
-| Bulk job email | OpenGeocode validates `notifyEmails` but sends no email. Poll the job status for completion. |
+| Bulk job email | fast-geocode validates `notifyEmails` but sends no email. Poll the job status for completion. |
 | Bulk v1 paths | Use the v2 upload and job endpoints. |

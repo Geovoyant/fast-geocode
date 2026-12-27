@@ -28,7 +28,7 @@ fn older_sources_in_a_sibling_checkout_run_their_own_code() -> Result<()> {
         fs::write(checkout.join("tools/xtask/Cargo.toml"), "")?;
         fs::write(
             checkout.join("Cargo.toml"),
-            "[package]\nname='open-geocode'\nversion='0.0.0'\nedition='2024'\n",
+            "[package]\nname='fast-geocode'\nversion='0.0.0'\nedition='2024'\n",
         )?;
         fs::write(
             checkout.join("src/lib.rs"),
