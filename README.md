@@ -13,6 +13,8 @@ fast-geocode is a fork of [open-geocode](https://github.com/open-geocode-rs/open
 
 ## Run your own server
 
+fast-geocode runs on Linux.
+On a Mac or Windows computer, run it in Docker, as [the server guide](docs/guides/serve.md) shows.
 You need Git and [Rust](https://rustup.rs).
 
 ```sh

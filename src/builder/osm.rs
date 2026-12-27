@@ -996,12 +996,6 @@ impl<'a> Run<'a> {
         build: Build,
     ) -> Self {
         let budget = usize::try_from(plan.sorter_bytes).unwrap_or(usize::MAX);
-        scratch.set_cache_bytes(
-            plan.resources
-                .available_memory_bytes
-                .saturating_sub(plan.memory_budget_bytes + plan.untracked_bytes)
-                / 4,
-        );
         let memory = Arc::clone(&build.memory);
         let progress = Progress::new(Arc::clone(&options.observer), Arc::clone(&options.cancel))
             .metered(&scratch, &memory);

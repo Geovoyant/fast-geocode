@@ -923,7 +923,6 @@ dependencies = [
  "ureq",
  "utoipa",
  "uuid",
- "windows-sys 0.61.2",
  "xxhash-rust",
  "zip",
  "zstd 0.14.3",

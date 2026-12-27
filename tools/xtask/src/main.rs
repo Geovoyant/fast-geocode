@@ -47,13 +47,13 @@ fn preview(target: &Path, scope: Scope) -> Result<()> {
     }
     let metadata = target.symlink_metadata()?;
     ensure!(
-        metadata.is_dir() && !redirected(&metadata),
+        metadata.is_dir(),
         "refusing linked or invalid target {}",
         target.display()
     );
     let tag = target.join("CACHEDIR.TAG");
     ensure!(
-        !redirected(&tag.symlink_metadata()?)
+        !tag.symlink_metadata()?.is_symlink()
             && fs::read_to_string(&tag)?.starts_with("Signature: 8a477f597d28d172789f06886806bc55"),
         "unrecognized Cargo target {}",
         target.display()
@@ -114,17 +114,6 @@ struct Audit {
     skipped_links: usize,
 }
 
-fn redirected(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    metadata.is_symlink()
-}
-
 fn identical(left: &Path, right: &Path) -> Result<bool> {
     let mut left = BufReader::new(File::open(left)?);
     let mut right = BufReader::new(File::open(right)?);
@@ -151,7 +140,7 @@ impl Audit {
             let metadata = path
                 .symlink_metadata()
                 .with_context(|| path.display().to_string())?;
-            if redirected(&metadata) {
+            if metadata.is_symlink() {
                 self.skipped_links += 1;
             } else if metadata.is_dir() {
                 for entry in fs::read_dir(&path)? {

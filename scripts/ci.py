@@ -83,10 +83,7 @@ def plan(paths, event, head=""):
         "engine": engine,
         "rust": engine or bench or tooling,
         "tooling": tooling,
-        "tooling_windows": tooling and (pr or release),
         "arm": engine and (not queue or "storage" in components or full),
-        "desktop": engine and (pr or release),
-        "release": release,
         "docs": pr and (full or "docs" in components),
         "deps": (full or "deps" in components) and not queue,
         "bench": bench,
@@ -101,8 +98,6 @@ def expected(flags):
         "changes": True, "lint": True, "docs": flags["docs"], "deny": flags["deps"], "licenses": flags["deps"],
         "minimum-rust": flags["engine"],
         "test-linux": flags["engine"], "test-linux-arm": flags["arm"],
-        "tooling-windows": flags["tooling_windows"],
-        "test-windows": flags["desktop"], "test-macos-release": flags["release"],
     }
 
 

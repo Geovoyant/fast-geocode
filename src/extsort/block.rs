@@ -403,7 +403,7 @@ impl RunWriter {
         if rotate || self.file.is_none() {
             self.file = None;
             let path = scratch.new_file(self.run.owner.label());
-            let file = scratch.create_file(&path);
+            let file = File::create(&path);
             self.run.chunks.push_back(Chunk {
                 path,
                 bytes: 0,

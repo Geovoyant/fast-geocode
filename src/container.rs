@@ -275,7 +275,6 @@ impl Container {
         if fits {
             prefault_ranges(&self.bytes.0, &[(0, self.bytes.len())]);
         }
-        #[cfg(unix)]
         if !fits {
             let _ = self.bytes.0.advise(memmap2::Advice::Random);
         }
@@ -403,7 +402,6 @@ fn parse_toc(bytes: &[u8]) -> Result<BTreeMap<String, SectionInfo>> {
     Ok(sections)
 }
 
-#[cfg(unix)]
 fn prefault_ranges(mmap: &Mmap, ranges: &[(usize, usize)]) {
     use memmap2::Advice;
     for &(offset, len) in ranges {
@@ -412,30 +410,6 @@ fn prefault_ranges(mmap: &Mmap, ranges: &[(usize, usize)]) {
             continue;
         }
         let _ = mmap.advise_range(Advice::WillNeed, offset, len);
-    }
-}
-
-#[cfg(windows)]
-fn prefault_ranges(mmap: &Mmap, ranges: &[(usize, usize)]) {
-    use windows_sys::Win32::System::{
-        Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY},
-        Threading::GetCurrentProcess,
-    };
-    let entries = ranges
-        .iter()
-        .filter(|(offset, len)| *len > 0 && offset + len <= mmap.len())
-        .map(|&(offset, len)| WIN32_MEMORY_RANGE_ENTRY {
-            VirtualAddress: mmap[offset..].as_ptr().cast_mut().cast(),
-            NumberOfBytes: len,
-        })
-        .collect::<Vec<_>>();
-    if entries.is_empty() {
-        return;
-    }
-    // SAFETY: every entry lies inside the live mapping, which the call only
-    // reads in.
-    unsafe {
-        PrefetchVirtualMemory(GetCurrentProcess(), entries.len(), entries.as_ptr(), 0);
     }
 }
 

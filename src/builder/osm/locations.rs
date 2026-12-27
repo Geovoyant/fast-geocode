@@ -616,13 +616,11 @@ impl MappedSlots {
     }
 
     fn advise_random(&self) {
-        #[cfg(unix)]
         if let Some(map) = &self.map {
             let _ = map.advise(memmap2::Advice::Random);
         }
     }
 
-    #[cfg(unix)]
     fn fetch(&self, mut indexes: Vec<usize>) {
         const PER_PAGE: usize = 4096 / LOCATION_BYTES as usize;
         const JOINED_PAGES: usize = 4;
@@ -916,7 +914,6 @@ impl Locations {
         })
     }
 
-    #[cfg(unix)]
     pub(crate) fn fetch(&self, ids: impl Iterator<Item = i64>) {
         if let Slots::Mapped(mapped) = &self.slots {
             mapped.fetch(ids.filter_map(|id| self.set.slot(id)).collect());

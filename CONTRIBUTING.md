@@ -68,13 +68,13 @@ First-time contributors still need approval before their pull request workflows 
 `CI passed` checks that each job selected by [the change planner](scripts/ci.py) succeeded.
 Documentation alone skips the engine matrix.
 Changes to `docs/` or `contract/` run `Docs` on the pull request.
-Changes confined to `tools/xtask/` run the repository Rust lints and tooling checks on Linux, with separate Windows tooling tests on pull requests.
+Changes confined to `tools/xtask/` run the repository Rust lints and tooling checks.
 Changes to `.cargo/config.toml` trigger full validation because Cargo reads it for the entire repository.
 Catalog files embedded in Rust still run it.
-Engine pull requests test Linux x86_64, Linux ARM64 and Windows x86_64, with a separate advisory run on Apple Silicon.
+fast-geocode supports Linux, and other systems through Docker.
+Engine pull requests test Linux x86_64 and Linux ARM64.
 The merge queue checks the combined tree on Linux and adds ARM64 for storage, builder and shared build changes.
-Nightly runs, manual CI runs and release-please pull requests require all four platforms.
-Intel Mac users can build from source, but releases no longer include an Intel Mac archive.
+Nightly runs, manual CI runs and release-please pull requests require both.
 
 Local builds, CI, releases and the Docker image all use the Rust version in [`rust-toolchain.toml`](rust-toolchain.toml).
 Dependabot proposes each new version, and that pull request also fixes the lints it adds.
@@ -94,8 +94,6 @@ Use the [benchmark suites](bench/) for performance claims.
 
 The atom producer tests require `osmium` 1.19.0 with libosmium 2.23.0 on `PATH`.
 On Ubuntu, install `libboost-program-options-dev`, `libbz2-dev`, `libexpat1-dev`, `liblz4-dev`, `nlohmann-json3-dev`, and `zlib1g-dev`.
-On macOS, install `boost` and `nlohmann-json` with Homebrew.
-On Windows, use the x64 vcpkg libraries and CMake options in [the CI workflow](.github/workflows/ci.yml).
 With a C++ compiler, CMake and Python 3.12 or later, run `python3 scripts/install_test_osmium.py /path/to/osmium` and add that directory's `bin` to `PATH` before running the tests.
 
 ## Review

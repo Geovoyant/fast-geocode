@@ -2325,7 +2325,7 @@ Evidence.
 
 Longitude spans 3.6e9 units and latitude 1.8e9 before stretching.
 
-### Scratch ledger degrades by compressing harder, and Windows scratch files are marked temporary only while they fit the cache
+### Scratch ledger degrades by compressing harder
 
 Where. `Scratch` and `raise` in `src/extsort/scratch.rs`.
 
@@ -2333,13 +2333,11 @@ A refused reservation steps zstd through levels 1, 3, 6 and 9.
 Level 1 compresses at several hundred MB/s per core, and past 9 the gain is small and the cost steep.
 Only after that does the build stop.
 Scratch files are synced only once a checkpoint names them.
-On Windows they are marked temporary only while what was spilled fits the page cache the build leaves free, because the lazy writer then keeps them in memory, but past that it would push the Pack and the input out of the cache.
 Retired files give way first, and the checkpoint they belong to is given up, never the build.
 Peak counters read first before fetch_max, because a written block rarely moves a peak and fetch_max takes the cache line exclusive even when it does not.
 
 Rejected.
 
-- **Mark every scratch file temporary on Windows.** Past the free cache size it would push the Pack and the input out of the cache.
 - **Compress above level 9.** The gain is small and the cost steep.
 - **Call fetch_max on every block.** It takes the cache line exclusive even when the peak does not move.
 
@@ -2423,9 +2421,8 @@ Where. `Container::advise_random_reads`, `Container::prefault_sections` and `pre
 
 A reader that looks things up all over the Pack, such as the server or parser training, tells the OS how it will touch the mapping.
 A Pack that fits in half the available memory is read in at once in large reads, so no lookup waits on a fault of its own.
-On Linux that is `MADV_POPULATE_READ`, or `MADV_WILLNEED` before Linux 5.14, and on Windows `PrefetchVirtualMemory`.
+On Linux that is `MADV_POPULATE_READ`, or `MADV_WILLNEED` before Linux 5.14.
 A Pack that does not fit is mapped with `MADV_RANDOM`.
-Windows has no advice against readahead on a mapped view, so there a Pack that does not fit gets no hint.
 A reader that only looks things up in some sections reads in only those, when they fit in half the available memory, so parser training reads `parse/*` without the whole file having to fit.
 The mapping is read-only and never flushed, and a hint the OS refuses changes nothing else.
 
@@ -3258,37 +3255,20 @@ Evidence.
 
 FLUSH_BYTES is 256 << 10.
 
-### Pack generations drop after every file writer inside them
-
-Where. `Generation` and `InGeneration.generation` in `src/pack/mod.rs`.
-
-A generation that no build keeps is removed when dropped.
-Windows keeps a directory while a file in it is open, so every struct holding a generation declares it as its last field and whatever holds a file in it drops first.
-The generation field is declared last in the build state so it drops last.
-A failed build removes its generation's directory as it drops, and Windows keeps a directory while a file in it is still open, as the audit and the sorters' runs are until the fields before it drop.
-
-Rejected.
-
-- **Remove the directory in any drop order.** On Windows the removal fails while a file in the directory is still open.
-
-Evidence.
-
-Windows refuses to remove a directory holding open files.
-
 ### Resource probe reads what the process may use, not installed hardware
 
 Where. `Resources::probe` in `src/resources.rs`.
 
 Resources::probe reads the limits that bind this process.
-For CPUs that is the affinity mask, cgroup quota or Windows Job object cap.
-For memory it is MemAvailable, a cgroup v2 memory.max or v1 memory.limit_in_bytes less what the cgroup uses, RLIMIT_AS and RLIMIT_DATA, and on Windows the commit limit (allocations fail when it runs out however much RAM looks free) and a Job object memory limit.
+For CPUs that is the affinity mask or cgroup quota.
+For memory it is MemAvailable, a cgroup v2 memory.max or v1 memory.limit_in_bytes less what the cgroup uses, RLIMIT_AS and RLIMIT_DATA.
 Installed hardware is the wrong number, and memory in use by others is not free.
 A long build probes again at a stage boundary, since it has by then used memory and page cache a fresh process would not have.
 In tests, available memory is set to total memory, because many small builds run side by side and each would count the others' memory as taken, so a build's plan was refused or warned depending on what its neighbours held at that instant.
 
 Rejected.
 
-- **Use installed CPU and RAM.** A process may be held below that by affinity, a cgroup, a Job object, an rlimit or the commit limit.
+- **Use installed CPU and RAM.** A process may be held below that by affinity, a cgroup or an rlimit.
 - **Probe live free memory in tests.** Parallel test builds see each other's memory as taken, so plans flip between refused, warned and fine.
 
 ### The global allocator is mimalloc version 2, wrapped in a counter
@@ -3301,26 +3281,21 @@ The counter lets the build's memory pool see the heap that no budget tracks.
 
 Rejected.
 
-- **The system allocator.** The Windows process heap serializes a many-threaded build on its lock once the heap has churned.
+- **The system allocator.** Threads of a build wait on one another to allocate.
 - **mimalloc version 3, the crate's default.** It crashed a Germany build with a null read in its arena bitmap (`mi_bitmap_try_find_and_claim`).
 
-### A build runs at full speed but below normal priority
+### A build runs below normal priority
 
-Where. `main` in `src/bin/og/main.rs`; `run` in `src/bin/og/job.rs`; the `pack build` command in `src/main.rs`; `opt_out_of_power_throttling` and `yield_to_interactive_programs` in `src/resources.rs`.
+Where. `main` in `src/bin/og/main.rs`; `run` in `src/bin/og/job.rs`; the `pack build` command in `src/main.rs`; `yield_to_interactive_programs` in `src/resources.rs`.
 
 A build is a long run that no user seems to wait on.
-On Windows it opts out of power throttling.
-It also lowers its own priority, to below normal on Windows and niceness 10 elsewhere, so it does not slow what the user works in meanwhile.
-
-Rejected.
-
-- **Leave the default power policy.** Windows may move a long, unattended process to efficiency cores and lower clocks once it decides no user waits on it, which is what a build looks like.
+It lowers its own priority to niceness 10, so it does not slow what the user works in meanwhile.
 
 ### Batch threads lower their own priority only where the OS keeps it per thread
 
 Where. `lower_this_thread` in `src/resources.rs`; `open` in `src/http/server.rs`.
 
-Each thread of the batch pool lowers its own priority as it starts, to niceness 10 on Linux and the lowest thread priority on Windows.
+Each thread of the batch pool lowers its own priority as it starts, to niceness 10 on Linux.
 On other systems the batch threads keep normal priority.
 
 Rejected.

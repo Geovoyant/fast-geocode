@@ -42,7 +42,7 @@ def main():
         sys.exit("Usage: install_test_osmium.py PREFIX [--check | CMAKE_ARGS ...]")
     prefix = Path(sys.argv[1]).resolve()
     bin_dir = prefix / "bin"
-    binary = bin_dir / ("osmium.exe" if os.name == "nt" else "osmium")
+    binary = bin_dir / "osmium"
     if pinned(version := version_of(binary)):
         print(f"Reusing {binary}")
         print(version, end="")

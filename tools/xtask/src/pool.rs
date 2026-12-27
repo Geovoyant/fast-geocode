@@ -1,4 +1,3 @@
-use crate::redirected;
 use anyhow::{Context, Result, ensure};
 use std::env;
 use std::fs;
@@ -38,7 +37,7 @@ pub(super) fn directory() -> Result<PathBuf> {
     if path.try_exists()? {
         let metadata = path.symlink_metadata()?;
         ensure!(
-            metadata.is_dir() && !redirected(&metadata),
+            metadata.is_dir(),
             "invalid test directory {}",
             path.display()
         );

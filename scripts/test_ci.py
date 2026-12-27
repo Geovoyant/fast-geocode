@@ -22,7 +22,7 @@ class Selection(unittest.TestCase):
 
     def test_contract_change_asks_for_docs_on_the_pull_request(self):
         paths = ["contract/openapi.json"]
-        self.assertEqual(self.selected(paths), {"docs", "engine", "rust", "arm", "desktop"})
+        self.assertEqual(self.selected(paths), {"docs", "engine", "rust", "arm"})
         self.assertEqual(self.selected(paths, "merge_group"), {"engine", "rust"})
         self.assertEqual(self.selected(paths, "push"), {"engine", "rust", "arm"})
 
@@ -30,13 +30,13 @@ class Selection(unittest.TestCase):
         self.assertEqual(self.selected(["catalog/catalog.py"]), {"catalog"})
         self.assertEqual(self.selected(["bench/speed/report.py"]), {"bench", "rust"})
         self.assertEqual(self.selected(["catalog/regions.json", "bench/rideshare/run.sh"]),
-                         {"engine", "rust", "arm", "desktop", "catalog", "bench"})
+                         {"engine", "rust", "arm", "catalog", "bench"})
         self.assertEqual(self.selected(["about.hbs"]), {"deps"})
 
     def test_embedded_license_is_checked_as_code_and_license_metadata(self):
         self.assertEqual(
             self.selected(["LICENSE"]),
-            {"engine", "rust", "arm", "desktop", "deps"},
+            {"engine", "rust", "arm", "deps"},
         )
         self.assertEqual(self.selected(["LICENSE"], "merge_group"), {"engine", "rust"})
         self.assertEqual(self.selected(["LICENSE"], "push"),
@@ -47,7 +47,7 @@ class Selection(unittest.TestCase):
             with self.subTest(file=file):
                 paths = ["catalog/upstream/" + file]
                 self.assertEqual(self.selected(paths),
-                                 {"engine", "rust", "arm", "desktop", "catalog"})
+                                 {"engine", "rust", "arm", "catalog"})
                 self.assertEqual(self.selected(paths, "merge_group"),
                                  {"engine", "rust", "catalog"})
 
@@ -58,23 +58,23 @@ class Selection(unittest.TestCase):
 
     def test_xtask_uses_its_own_suite_without_rebuilding_the_engine(self):
         paths = ["tools/xtask/src/pool.rs"]
-        self.assertEqual(self.selected(paths), {"rust", "tooling", "tooling_windows"})
+        self.assertEqual(self.selected(paths), {"rust", "tooling"})
         self.assertEqual(self.selected(paths, "merge_group"), {"rust", "tooling"})
         self.assertEqual(self.selected(paths + ["src/main.rs"]), {
-            "engine", "rust", "desktop", "arm", "tooling", "tooling_windows",
+            "engine", "rust", "arm", "tooling",
         })
 
     def test_mixed_changes_preserve_every_selected_check_in_either_order(self):
         paths = ["catalog/upstream/openaddresses.json", "LICENSE", "bench/rideshare/src/main.rs"]
-        checks = {"engine", "rust", "arm", "desktop", "catalog", "deps", "bench"}
+        checks = {"engine", "rust", "arm", "catalog", "deps", "bench"}
         self.assertEqual(self.selected(paths), checks)
         self.assertEqual(self.selected(paths[::-1]), checks)
 
-    def test_engine_and_test_changes_run_on_every_platform(self):
+    def test_engine_and_test_changes_run_on_intel_and_arm(self):
         self.assertEqual(self.selected(["src/search/mod.rs"]),
-                         {"engine", "rust", "arm", "desktop"})
+                         {"engine", "rust", "arm"})
         self.assertEqual(self.selected(["tests/og_cli.rs"]),
-                         {"engine", "rust", "arm", "desktop"})
+                         {"engine", "rust", "arm"})
         self.assertEqual(self.selected(["src/http/server.rs"], "push"),
                          {"engine", "rust", "arm"})
 
@@ -86,8 +86,8 @@ class Selection(unittest.TestCase):
         for paths in ([], ["unrecognized"], ["Cargo.lock"], ["rust-toolchain.toml"], [".cargo/config.toml"],
                       ["README.md", "Cargo.toml"], [".github/workflows/ci.yml"]):
             self.assertEqual(self.selected(paths), {
-                "engine", "rust", "arm", "desktop", "package", "deps", "docs",
-                "catalog", "workflows", "bench", "tooling", "tooling_windows",
+                "engine", "rust", "arm", "package", "deps", "docs",
+                "catalog", "workflows", "bench", "tooling",
             })
 
     def test_release_checks_are_mandatory_even_for_changelog_changes(self):
@@ -95,7 +95,7 @@ class Selection(unittest.TestCase):
             flags = plan(["CHANGELOG.md"], event, "release-please--branches--main")
             skipped = {job for job, run in expected(flags).items() if not run}
             self.assertEqual(skipped, set() if event == "pull_request" else {"docs"})
-            self.assertTrue(flags["package"] and flags["desktop"])
+            self.assertTrue(flags["package"] and flags["arm"])
 
 
 class Gate(unittest.TestCase):
@@ -110,7 +110,7 @@ class Gate(unittest.TestCase):
 
     def test_unexpected_outcomes_block_merging(self):
         for result in ("skipped", "failure", "cancelled"):
-            self.needs["test-windows"]["result"] = result
+            self.needs["test-linux-arm"]["result"] = result
             with self.assertRaises(SystemExit):
                 verify(self.needs)
 
