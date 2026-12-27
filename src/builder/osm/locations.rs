@@ -616,6 +616,29 @@ impl MappedSlots {
         })
     }
 
+    fn advise_random(&self) {
+        #[cfg(unix)]
+        if let Some(map) = &self.map {
+            let _ = map.advise(memmap2::Advice::Random);
+        }
+    }
+
+    fn fetch(&self, mut indexes: Vec<usize>) {
+        const PER_PAGE: usize = 4096 / LOCATION_BYTES as usize;
+        const JOINED_PAGES: usize = 4;
+        indexes.iter_mut().for_each(|index| *index /= PER_PAGE);
+        indexes.sort_unstable();
+        indexes.dedup();
+        #[cfg(unix)]
+        if let Some(map) = &self.map {
+            for pages in indexes.chunk_by(|page, next| next - page <= JOINED_PAGES) {
+                let start = pages[0] * 4096;
+                let end = ((pages[pages.len() - 1] + 1) * 4096).min(map.len());
+                let _ = map.advise_range(memmap2::Advice::WillNeed, start, end - start);
+            }
+        }
+    }
+
     fn get(&self, index: usize) -> Location {
         let start = index * LOCATION_BYTES as usize;
         let map = self.map.as_ref().expect("a ranked slot is stored");
@@ -875,7 +898,9 @@ impl Locations {
             let EntranceNode(id, kind) = entrance?;
             entrances.push(id, &kind);
         }
-        let slots = Slots::Mapped(MappedSlots::reopen(scratch, &state.slots, state.len)?);
+        let slots = MappedSlots::reopen(scratch, &state.slots, state.len)?;
+        slots.advise_random();
+        let slots = Slots::Mapped(slots);
         Ok(Self {
             set,
             slots,
@@ -888,6 +913,12 @@ impl Locations {
                 slots: None,
             }),
         })
+    }
+
+    pub(crate) fn fetch(&self, ids: impl Iterator<Item = i64>) {
+        if let Slots::Mapped(mapped) = &self.slots {
+            mapped.fetch(ids.filter_map(|id| self.set.slot(id)).collect());
+        }
     }
 
     pub(crate) fn get(&self, id: i64) -> Option<Location> {
@@ -1035,6 +1066,9 @@ pub(crate) fn load(
         },
     )?;
     set.clear(cleared_to, ID_LIMIT);
+    if let Slots::Mapped(mapped) = &slots {
+        mapped.advise_random();
+    }
     let mapped = matches!(slots, Slots::Mapped(_));
     let set = if mapped {
         RankedNodes::mapped(set)?

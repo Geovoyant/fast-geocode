@@ -2131,6 +2131,7 @@ The node pass keeps only the coordinates of marked nodes, appended in id order, 
 Marked ids the input lacks are unmarked as the pass goes so ranks stay dense.
 This costs 8 B per needed node plus 0.13 B per id of the id space, and og needs about one node in seven.
 Coordinates are memory-mapped from scratch when the budget cannot hold them.
+Before a block of ways is assembled, the pages its nodes need are asked for together in file order, and the system's own read-ahead is off, because it reads 128 KiB around each lookup and pushes out pages still in use.
 After the mapped node pass clears missing ids, sparse bitmap chunks become sorted 16-bit offsets wherever the offsets and their directory use less memory than the bitmap.
 The bitmap serves concurrent marking, so the memory savings begin after the node pass finds the needed coordinates.
 The dense rank path remains in use for dense chunks and for coordinates held in memory.

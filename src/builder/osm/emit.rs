@@ -79,6 +79,10 @@ pub(crate) fn assemble(
     members: &HashSet<i64>,
 ) -> Assembled {
     let mut assembled = Assembled::default();
+    locations.fetch(block.elements().flat_map(|element| match element {
+        Element::Way(way) => Some(way.refs()).into_iter().flatten(),
+        _ => None.into_iter().flatten(),
+    }));
     for element in block.elements() {
         let Element::Way(way) = element else {
             continue;
