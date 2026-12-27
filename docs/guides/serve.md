@@ -39,6 +39,8 @@ To deploy og, copy the binary and the pack.
 There is no database to provision or migrate.
 
 The server memory-maps the pack at startup. The operating system loads its pages as the server reads them.
+A server with less memory than the pack still answers, but more slowly, because it reads from disk more often.
+The server also keeps recent answers in memory, up to 64 MiB, so a repeated search returns at once.
 The server can start on demand on platforms such as Cloud Run or Fly Machines.
 
 To update, build a new pack, swap the file and restart.

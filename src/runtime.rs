@@ -21,6 +21,7 @@ use crate::{
         server::{AppState, native_router},
         shutdown::shutdown_signal,
     },
+    resources,
 };
 
 pub const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
@@ -46,6 +47,7 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
 }
 
 pub async fn serve_on(listener: TcpListener, options: ServeOptions) -> Result<()> {
+    resources::use_small_memory_pages();
     let address = listener.local_addr()?;
     let jobs_dir = options
         .job_dir

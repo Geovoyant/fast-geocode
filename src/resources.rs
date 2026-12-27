@@ -90,6 +90,15 @@ pub fn lower_this_thread() {
     platform::lower_this_thread();
 }
 
+pub fn use_small_memory_pages() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: the call takes these four integers and no pointer. Failure (a
+    // kernel without the setting) leaves the system's default.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use std::{os::windows::ffi::OsStrExt, path::Path};

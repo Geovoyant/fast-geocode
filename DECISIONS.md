@@ -2809,6 +2809,26 @@ The output and the audit carry each input row's own bytes, with the coordinates 
 Only the columns a lookup reads are decoded, and bytes there that are not UTF-8 become replacement characters instead of failing the row.
 Text in an encoding other than UTF-8 therefore comes out as it went in.
 
+### A repeated search returns its kept answer
+
+Where. `Answers` and `reuse` in `src/http/answers.rs`, laid over `/places`, `/autocomplete`, `/geocode` and `/reverse` in `native_router`.
+
+The Pack never changes while the server runs, so the same `GET` always has the same answer.
+The server keeps the finished bytes of successful answers, keyed by the exact path and query.
+It keeps at most 64 MiB, or a thirty-second of the memory available at startup if that is less.
+Kept answers sit in two halves. A full recent half becomes the older half, and an answer found in the older half moves back, so searches nobody repeats fall out.
+Failures are never kept, because a timeout or a full queue passes.
+Batches and jobs are not kept.
+
+Rejected.
+
+- **Keep the ranked records instead of the bytes.** A repeat would still pay to build and serialize the answer.
+- **Clear everything when full.** Popular searches would all run again at once.
+
+Evidence.
+
+On an Argentina Pack, 140 searches repeated four times took 4.23 ms of processor time each before and 0.05 ms after, with every answer the same.
+
 ## Vendor-compatible APIs
 
 ### A cuisine matches a food type only by its whole name
@@ -3305,6 +3325,21 @@ On other systems the batch threads keep normal priority.
 Rejected.
 
 - **Lower the process's niceness where the OS keeps no niceness per thread.** Niceness there belongs to the whole process, so single lookups would slow down too.
+
+### The server turns off 2 MiB memory pages
+
+Where. `use_small_memory_pages` in `src/resources.rs`, called by `serve_on` in `src/runtime.rs`.
+
+The allocator asks Linux for 2 MiB pages, and a server's small allocations leave most of each one empty.
+Only serving turns them off. A build fills its memory and keeps them.
+
+Rejected.
+
+- **Return freed memory to the system at once.** It lowered memory further but took a quarter more processor time per search.
+
+Evidence.
+
+On an Argentina Pack, private memory fell from 122 to 85 MB at startup and from 176 to 125 MB after 140 searches run five times, with every answer the same.
 
 ## Benchmarks and calibration
 
