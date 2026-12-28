@@ -1590,15 +1590,19 @@ Rejected.
 Where. `AtomFiles::open` and `AtomIndex` in `src/builder/osm/areas/reader.rs`.
 
 The builder verifies each cached block and validates its frames one at a time.
-It retains the shared row table and compressed frames, then decodes the requested frame on a cache miss.
+It keeps each area once, leaves the compressed frames in the mapped cache files, and decodes the requested frame on a cache miss.
 Town and street lookups run in frame order within each cache shard to reuse decoded geometry.
-Each shard charges its retained geometry and decoder workspace to the build budget.
+Up to 16 caches of decoded geometry take at most a quarter of the build budget.
+Every cache must hold the largest frame, so a small budget gets fewer of them, down to one, and lookups take longer.
+What the build cannot do without, such as area names and one block at a time, is charged to the budget without asking, and the sorters spill sooner.
 An unavailable interior point supplies no evidence that two overlapping areas are nested.
 An OpenAddresses source is rejected as outside only when a strict majority of its sampled points are known to be outside.
 Unknown coverage stays eligible for row-by-row checks.
 
 Rejected.
 
+- **Stop a build when areas do not fit in the budget.** Denmark needed a budget above 320 MiB, though the start of the build had accepted 64, and it stopped after minutes of work.
+- **Keep the compressed frames in memory.** The worldwide asset has 2 GB of them.
 - **Retain decoded geometry for every downloaded block.** A build may use only a few frames from a block, and planet builds cannot keep all decoded geometry resident.
 - **Read the pinned JSON index a byte at a time from an unbuffered file.** Parsing the verified bytes in memory avoids those reads and authenticates the data used by range selection.
 
@@ -1612,6 +1616,10 @@ The r2 Illinois OSM-only build measured 30.527 s against 23.753 s on main across
 The restored United States context enabled 20,371 typed training rows and parser time rose from 3.776 to 6.107 s.
 Compact structured keys and in-chunk deduplication reduced the observed structured-index scratch traffic from approximately 168 MB to 9 MB.
 Structured indexing took 3.177 s with r2 and 1.387 s on main.
+
+A Denmark build with a 400 MiB budget used to stop after three minutes, 40,928 bytes short.
+With the frames left on disk it finishes on a 64 MiB budget and peaks at 628 MiB.
+Side by side on the default budget the old and new builders took the same time and wrote the same sections, apart from the build time and index names.
 
 ### Dropped imported rows find their file by dataset id
 
@@ -2978,6 +2986,24 @@ Evidence.
 
 A full item is about 1.2 KiB of ASCII, and the item budget is 4096 bytes.
 A test checks 256 copies of the two-byte letter e-acute are accepted and one more is rejected.
+
+### The category words ship as ready-made tables
+
+Where. `src/categories.rs` and `src/categories/compile.rs`.
+
+The binary embeds the category words as two `fst` maps and flat lists, in one zstd file that is unpacked once at startup.
+A test builds the same file from `categories.json`, so the two cannot drift, and another checks that every word answers as the catalog does.
+
+Rejected.
+
+- **Build hash maps from the JSON catalog at startup.** They held about 65 MiB of memory in every server for words that rarely change.
+- **Embed the tables unpacked.** They would grow the binary by 2.3 MB, past the 1% the release check permits.
+
+Evidence.
+
+On a Denmark Pack a server that had answered one request held 88 MiB of private memory with the hash maps and 23 MiB with the tables, and it started in 49 ms instead of 428 ms.
+The binary shrank from 50,411,608 to 50,362,640 bytes.
+Over eight interleaved rounds of 1,000 partly typed addresses, a request took 1.32 ms of CPU with the tables and 1.35 ms with the maps, and all 2,700 compared answers were the same.
 
 ### Startup warms the Pack and category tables before serving
 

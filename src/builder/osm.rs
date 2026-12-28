@@ -695,19 +695,13 @@ struct TownPoint {
     holder: Option<RowIndex>,
 }
 
-impl TownPoint {
-    fn shares_cache_shard(&self, other: &Self) -> bool {
-        self.cache_order.shard == other.cache_order.shard
-    }
-}
-
 fn town_points_by_own_name(
     points: &mut [TownPoint],
     index: &BoundaryIndex,
     area_names: &HashMap<RowIndex, Vec<String>>,
 ) {
     points
-        .par_chunk_by_mut(TownPoint::shares_cache_shard)
+        .par_chunk_by_mut(|one, other| index.share_cache(one.cache_order, other.cache_order))
         .for_each(|shard| {
             for town in shard {
                 let [lon, lat] = town.point;
@@ -772,7 +766,7 @@ impl Contexts {
             .filter_map(|town| town.holder)
             .collect::<HashSet<_>>();
         let mut towns_in = points
-            .par_chunk_by(TownPoint::shares_cache_shard)
+            .par_chunk_by(|one, other| index.share_cache(one.cache_order, other.cache_order))
             .flat_map_iter(|shard| {
                 shard
                     .iter()
@@ -1137,16 +1131,13 @@ impl<'a> Run<'a> {
         let memory = budget_of(&plan);
         let budget = usize::try_from(plan.sorter_bytes).unwrap_or(usize::MAX);
         let mut footprint_memory = Reservation::empty(&memory);
-        areas::reserve(
-            &mut footprint_memory,
+        footprint_memory.force_grow(
             state
                 .footprints
                 .iter()
                 .map(footprint::Footprint::resident_bytes)
                 .sum(),
-            options.force,
-            "tracking occupied map cells",
-        )?;
+        );
 
         if let Some(scanned) = &state.scanned {
             let resources = Resources::probe();
@@ -1189,7 +1180,6 @@ impl<'a> Run<'a> {
             budget,
             stopped: &found.scratch,
             pack: &options.pack,
-            forced: options.force,
             progress: &run.progress,
         }
         .stage(generation.path(), &run.writer_options())?;
@@ -1296,7 +1286,6 @@ impl<'a> Run<'a> {
         self.footprints.push(footprint::Footprint::default());
         let footprint = self.footprints.last_mut().expect("the input footprint");
         let footprint_memory = &mut self.footprint_memory;
-        let force = self.options.force;
         let read = for_each_block(
             input,
             &self.progress,
@@ -1309,7 +1298,7 @@ impl<'a> Run<'a> {
             },
             |(offset, output)| {
                 if !output.cells.is_empty() {
-                    footprint.extend_tracked(output.cells, footprint_memory, force)?;
+                    footprint.extend_tracked(output.cells, footprint_memory);
                     node_blobs.push(offset);
                 }
                 if output.has_ways {
@@ -1615,7 +1604,6 @@ impl<'a> Run<'a> {
             &self.options.admin_areas,
             &self.memory,
             &self.progress,
-            self.options.force,
         );
         drop(footprints);
         self.footprint_memory.release_all();
@@ -1635,12 +1623,7 @@ impl<'a> Run<'a> {
         let after_merge = boundaries.heap_bytes();
         passes.boundary_heap_bytes = after_merge as u64;
         let additional = after_merge.saturating_sub(before_merge);
-        areas::reserve(
-            &mut memory,
-            additional,
-            self.options.force,
-            "reading admin areas",
-        )?;
+        memory.force_grow(additional);
         for (origin, record) in boundaries.place_records(&mut self.build.report) {
             self.build.push(&mut sorters, record, Some(origin))?;
         }
@@ -1741,7 +1724,7 @@ impl<'a> Run<'a> {
                 |[lon, lat]| {
                     let cell = footprint::Footprint::cell(lon, lat);
                     if blocks.insert(areas::atom_block_key(cell)) {
-                        cells.extend_tracked([cell], &mut memory, self.options.force)?;
+                        cells.extend_tracked([cell], &mut memory);
                     }
                     Ok(None)
                 },
@@ -2372,7 +2355,6 @@ impl<'a> Run<'a> {
         let atoms = index.write_reverse_atoms(
             &self.scratch,
             &self.memory,
-            self.options.force,
             &files.atoms,
             &self.options.pack.join(areas::CACHE),
             || self.progress.check(),
@@ -2543,15 +2525,12 @@ impl<'a> Run<'a> {
         report.checkpoints = self.checkpoints.clone();
         let audit = self.build.audit.state()?;
         let mut footprint_memory = Reservation::empty(&self.memory);
-        areas::reserve(
-            &mut footprint_memory,
+        footprint_memory.force_grow(
             self.footprints
                 .iter()
                 .map(footprint::Footprint::checkpoint_bytes)
                 .sum(),
-            self.options.force,
-            "tracking occupied map cells",
-        )?;
+        );
         let state = State {
             step,
             seq: self.build.seq,
@@ -2773,7 +2752,6 @@ struct Restore<'r> {
     budget: usize,
     stopped: &'r Path,
     pack: &'r Path,
-    forced: bool,
     progress: &'r Progress,
 }
 
@@ -2860,20 +2838,12 @@ impl Restore<'_> {
             .atom_blocks
             .as_ref()
             .ok_or_else(|| self.lacks("its atom blocks"))?;
-        let (index, mut memory) = atoms.open(
-            &self.pack.join(areas::CACHE),
-            self.memory,
-            self.forced,
-            || self.progress.check(),
-        )?;
+        let (index, mut memory) = atoms.open(&self.pack.join(areas::CACHE), self.memory, || {
+            self.progress.check()
+        })?;
         let saved = SpoolFile::restore(self.scratch, saved)?;
         let boundaries = BoundarySet::load(&saved, index)?;
-        areas::reserve(
-            &mut memory,
-            boundaries.heap_bytes(),
-            self.forced,
-            "reading admin areas",
-        )?;
+        memory.force_grow(boundaries.heap_bytes());
         Ok((
             boundaries,
             BoundaryFiles {
@@ -3636,7 +3606,7 @@ fn join_streets(
         let mut queries = runs.iter_mut().flatten().collect::<Vec<_>>();
         queries.par_sort_unstable_by_key(|way| way.cache_order);
         queries
-            .par_chunk_by_mut(|left, right| left.cache_order.shard == right.cache_order.shard)
+            .par_chunk_by_mut(|one, other| index.share_cache(one.cache_order, other.cache_order))
             .for_each(|shard| {
                 for way in shard {
                     let [lon, lat] = way.record.representative_point;

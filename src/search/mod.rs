@@ -2242,8 +2242,8 @@ pub(crate) fn category_typo(query: &str) -> Option<Vec<&'static str>> {
     let dfa = typo_automaton(&word)?;
     let mut fewest = None;
     let mut found = Vec::new();
-    for candidate in crate::categories::strong_words_starting(first) {
-        let Some(edits) = typo_distance_with(&dfa, candidate) else {
+    for candidate in crate::categories::strong_words_matching(first, dfa.as_ref()) {
+        let Some(edits) = typo_distance_with(&dfa, &candidate) else {
             continue;
         };
         if fewest.is_none_or(|fewest| edits < fewest) {
@@ -2256,7 +2256,7 @@ pub(crate) fn category_typo(query: &str) -> Option<Vec<&'static str>> {
     }
     let categories = found
         .into_iter()
-        .filter_map(crate::categories::of_query)
+        .filter_map(|word| crate::categories::of_query(&word))
         .flatten()
         .collect::<std::collections::BTreeSet<_>>();
     (!categories.is_empty()).then(|| categories.into_iter().collect())

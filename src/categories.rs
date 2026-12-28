@@ -1,37 +1,28 @@
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::OnceLock,
-};
+use std::{collections::HashSet, sync::OnceLock};
 
-use serde::{Deserialize, de::IgnoredAny};
+use fst::{Automaton, IntoStreamer, Map, Streamer};
 
 use crate::util::fold::search_key;
 
-#[derive(Deserialize)]
-struct Catalog {
-    presets: Vec<(String, String, Vec<usize>)>,
-    groups: Vec<(IgnoredAny, Vec<GroupWord>)>,
-    names: BTreeMap<String, Vec<usize>>,
-    regional: BTreeMap<String, Vec<usize>>,
-    languages: BTreeMap<String, Vec<String>>,
-    titles: Vec<BTreeMap<String, String>>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum GroupWord {
-    Whole(String),
-    Prefix((String, IgnoredAny)),
-}
+#[cfg(test)]
+mod compile;
 
 struct Table {
-    categories: Vec<String>,
-    strong: HashMap<String, Box<[usize]>>,
-    named: HashMap<String, Box<[usize]>>,
-    strong_sorted: Box<[String]>,
-    name_words: HashMap<String, Box<[usize]>>,
-    languages: HashMap<String, BTreeSet<String>>,
-    titles: HashMap<String, BTreeMap<String, String>>,
+    categories: Vec<&'static str>,
+    languages: Vec<&'static str>,
+    words: Map<&'static [u8]>,
+    rows: &'static [u8],
+    lists: &'static [u8],
+    titles: Map<&'static [u8]>,
+    texts: &'static str,
+}
+
+#[derive(Clone, Copy)]
+enum Meaning {
+    Strong,
+    Named,
+    NameWord,
+    Languages,
 }
 
 pub fn load() {
@@ -41,129 +32,82 @@ pub fn load() {
 fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let text = zstd::decode_all(&include_bytes!("../catalog/categories.json.zst")[..])
-            .expect("catalog/categories.json.zst is zstd");
-        let catalog: Catalog =
-            serde_json::from_slice(&text).expect("catalog/categories.json is a category catalog");
-        build(&catalog)
+        let packed = &include_bytes!("../catalog/categories.table.zst")[..];
+        let bytes = zstd::decode_all(packed).expect("catalog/categories.table.zst is zstd");
+        read(bytes.leak()).expect("catalog/categories.table.zst is a category table")
     })
 }
 
-fn build(catalog: &Catalog) -> Table {
-    let categories: Vec<String> = catalog
-        .presets
-        .iter()
-        .map(|(_, category, _)| category.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let position = |category: &str| {
-        categories
-            .binary_search_by(|known| known.as_str().cmp(category))
-            .expect("every preset category is in the list")
+fn read(mut bytes: &'static [u8]) -> Option<Table> {
+    let mut section = || {
+        let (length, rest) = bytes.split_first_chunk()?;
+        let length = usize::try_from(u64::from_le_bytes(*length)).ok()?;
+        let (section, rest) = rest.split_at_checked(length)?;
+        bytes = rest;
+        Some(section)
     };
-    let of_preset: Vec<usize> = catalog
-        .presets
-        .iter()
-        .map(|(_, category, _)| position(category))
-        .collect();
-    let mut members = vec![BTreeSet::new(); catalog.groups.len()];
-    for (preset, (_, _, groups)) in catalog.presets.iter().enumerate() {
-        for &group in groups {
-            members[group].insert(of_preset[preset]);
-        }
+    let text = |section| std::str::from_utf8(section).ok();
+    Some(Table {
+        categories: text(section()?)?.lines().collect(),
+        languages: text(section()?)?.lines().collect(),
+        words: Map::new(section()?).ok()?,
+        rows: section()?,
+        lists: section()?,
+        titles: Map::new(section()?).ok()?,
+        texts: text(section()?)?,
+    })
+}
+
+impl Table {
+    fn list(&self, word: &str, meaning: Meaning) -> impl Iterator<Item = usize> {
+        let row = self.words.get(word);
+        row.into_iter()
+            .flat_map(move |row| self.list_of_row(row, meaning))
     }
 
-    let mut strong = HashMap::<String, BTreeSet<usize>>::new();
-    let mut named = HashMap::<String, BTreeSet<usize>>::new();
-    let mut name_words = HashMap::<String, BTreeSet<usize>>::new();
-    let add = |table: &mut HashMap<String, BTreeSet<usize>>, key: &str, presets: &[usize]| {
-        table
-            .entry(key.to_string())
-            .or_default()
-            .extend(presets.iter().map(|&preset| of_preset[preset]));
-    };
-    for (names, regional) in [(&catalog.names, false), (&catalog.regional, true)] {
-        for (name, presets) in names {
-            let Some(key) = search_key(name) else {
-                continue;
-            };
-            let whole = if regional {
-                &mut name_words
-            } else {
-                &mut strong
-            };
-            add(whole, &key, presets);
-            if !regional {
-                add(&mut named, &key, presets);
-            }
-            for word in key.split(' ') {
-                add(&mut name_words, word, presets);
-            }
-        }
+    fn list_of_row(&self, row: u64, meaning: Meaning) -> impl Iterator<Item = usize> {
+        let at = row as usize + 4 * meaning as usize;
+        let (at, _) = self.rows[at..].split_first_chunk().expect("a whole row");
+        let mut ids = self.lists[2 * u32::from_le_bytes(*at) as usize..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&id| usize::from(u16::from_le_bytes(id)));
+        let length = ids.next().unwrap_or(0);
+        ids.take(length)
     }
-    for ((_, words), members) in catalog.groups.iter().zip(&members) {
-        for GroupWord::Whole(word) | GroupWord::Prefix((word, _)) in words {
-            if let Some(key) = search_key(word) {
-                strong.entry(key).or_default().extend(members);
-            }
-        }
-    }
-    let frozen = |table: HashMap<String, BTreeSet<usize>>| {
-        table
-            .into_iter()
-            .map(|(word, set)| (word, set.into_iter().collect()))
+
+    fn kinds(&self, word: &str, meaning: Meaning) -> Vec<&'static str> {
+        self.list(word, meaning)
+            .map(|kind| self.categories[kind])
             .collect()
-    };
-    let mut titles = HashMap::<String, BTreeMap<String, String>>::new();
-    for ((id, category, _), named) in catalog.presets.iter().zip(&catalog.titles) {
-        let own = id.replace('/', " ") == *category;
-        if own || !titles.contains_key(category) {
-            titles.insert(category.clone(), named.clone());
-        }
     }
-    let mut languages = HashMap::<String, BTreeSet<String>>::new();
-    for (word, spoken) in &catalog.languages {
-        if let Some(key) = search_key(word) {
-            languages
-                .entry(key)
-                .or_default()
-                .extend(spoken.iter().cloned());
-        }
-    }
-    let mut strong_sorted = strong.keys().cloned().collect::<Vec<_>>();
-    strong_sorted.sort_unstable();
-    Table {
-        categories,
-        strong_sorted: strong_sorted.into_boxed_slice(),
-        strong: frozen(strong),
-        named: frozen(named),
-        name_words: frozen(name_words),
-        languages,
-        titles,
-    }
+}
+
+fn title_key(category: &str, language: &str) -> String {
+    format!("{category}\0{language}")
 }
 
 pub fn said_in(query: &str, languages: &[&str]) -> bool {
     let Some(key) = search_key(query) else {
         return false;
     };
-    table().languages.get(&key).is_some_and(|spoken| {
+    let table = table();
+    table.list(&key, Meaning::Languages).any(|spoken| {
         languages.iter().any(|language| {
             language
                 .split(['-', '_', '@'])
                 .next()
-                .is_some_and(|base| spoken.contains(&base.to_ascii_lowercase()))
+                .is_some_and(|base| base.eq_ignore_ascii_case(table.languages[spoken]))
         })
     })
 }
 
 pub fn title(category: &str, language: &str) -> Option<&'static str> {
-    let named = table().titles.get(category)?;
-    named
-        .get(language)
-        .or_else(|| named.get(language.split('-').next()?))
-        .map(String::as_str)
+    let table = table();
+    let at = |language| table.titles.get(title_key(category, language));
+    let at = at(language).or_else(|| at(language.split('-').next()?))?;
+    table.texts[at as usize..].lines().next()
 }
 
 pub fn presets_for_word(word: &str) -> Vec<&'static str> {
@@ -171,28 +115,20 @@ pub fn presets_for_word(word: &str) -> Vec<&'static str> {
     let Some(key) = search_key(word) else {
         return Vec::new();
     };
-    let strong = names(table, table.strong.get(&key).into_iter().flatten().copied());
+    let strong = table.kinds(&key, Meaning::Strong);
     if !strong.is_empty() {
         return strong;
     }
-    names(
-        table,
-        table.name_words.get(&key).into_iter().flatten().copied(),
-    )
+    table.kinds(&key, Meaning::NameWord)
 }
 
 pub fn of_query(query: &str) -> Option<Vec<&'static str>> {
-    let table = table();
-    let key = search_key(query)?;
-    let found = names(table, table.strong.get(&key).into_iter().flatten().copied());
+    let found = table().kinds(&search_key(query)?, Meaning::Strong);
     (!found.is_empty()).then_some(found)
 }
 
 pub fn named_by(query: &str) -> Vec<&'static str> {
-    let table = table();
-    search_key(query).map_or_else(Vec::new, |key| {
-        names(table, table.named.get(&key).into_iter().flatten().copied())
-    })
+    search_key(query).map_or_else(Vec::new, |key| table().kinds(&key, Meaning::Named))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -284,24 +220,27 @@ fn connectors() -> &'static HashSet<String> {
     })
 }
 
-pub fn strong_words_starting(prefix: &str) -> impl Iterator<Item = &'static str> {
-    let sorted = &table().strong_sorted;
-    let from = sorted.partition_point(|word| word.as_str() < prefix);
-    sorted[from..]
-        .iter()
-        .map(String::as_str)
-        .take_while(move |word| word.starts_with(prefix))
+pub fn strong_words_matching(prefix: &str, automaton: impl Automaton) -> Vec<String> {
+    let table = table();
+    let mut words = table.words.search(automaton).ge(prefix);
+    if let Some((last, rest)) = prefix.as_bytes().split_last() {
+        words = words.lt([rest, &[last + 1]].concat());
+    }
+    let mut words = words.into_stream();
+    let mut found = Vec::new();
+    while let Some((word, row)) = words.next() {
+        if table.list_of_row(row, Meaning::Strong).next().is_some() {
+            found.push(String::from_utf8_lossy(word).into_owned());
+        }
+    }
+    found
 }
 
 pub fn keys() -> Vec<&'static str> {
     let mut keys = table()
         .categories
         .iter()
-        .map(|category| {
-            category
-                .split_once(' ')
-                .map_or(category.as_str(), |(key, _)| key)
-        })
+        .map(|category| category.split_once(' ').map_or(*category, |(key, _)| key))
         .collect::<Vec<_>>();
     keys.dedup();
     keys
@@ -311,7 +250,7 @@ pub fn is_known(category: &str) -> bool {
     let table = table();
     table
         .categories
-        .binary_search_by(|known| known.as_str().cmp(category))
+        .binary_search_by(|known| (*known).cmp(category))
         .is_ok()
         || table.categories.iter().any(|known| {
             known
@@ -342,14 +281,6 @@ pub fn holds(categories: &[&str], category: &str) -> bool {
         Some((named_key, named_value)) => named_key == key && named_value == value,
         None => *named == key,
     })
-}
-
-fn names(table: &'static Table, indexes: impl Iterator<Item = usize>) -> Vec<&'static str> {
-    indexes
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|index| table.categories[index].as_str())
-        .collect()
 }
 
 #[cfg(test)]
@@ -486,23 +417,65 @@ mod tests {
     #[test]
     fn the_compressed_catalogs_are_current() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("catalog");
-        for (catalog, compressed) in [
-            ("categories.json", "categories.json.zst"),
-            ("licences.json", "licences.json.zst"),
-            ("upstream/geofabrik-outlines.json", "outlines.json.zst"),
+        let read = |file: &str| std::fs::read(root.join(file)).expect("catalog");
+        let catalog: compile::Catalog =
+            serde_json::from_slice(&read("categories.json")).expect("a category catalog");
+        for (contents, compressed) in [
+            (
+                compile::table(&compile::words(&catalog)),
+                "categories.table.zst",
+            ),
+            (read("licences.json"), "licences.json.zst"),
+            (
+                read("upstream/geofabrik-outlines.json"),
+                "outlines.json.zst",
+            ),
         ] {
-            let text = std::fs::read(root.join(catalog)).expect("catalog");
             let path = root.join(compressed);
             if std::env::var_os("OG_UPDATE_CONTRACT").is_some() {
-                let compressed = zstd::encode_all(&text[..], 19).expect("compress");
+                let compressed = zstd::encode_all(&contents[..], 19).expect("compress");
                 std::fs::write(&path, &compressed).expect("write");
             }
             let current = std::fs::read(&path).unwrap_or_default();
             assert!(
-                zstd::decode_all(&current[..]).is_ok_and(|current| current == text),
+                zstd::decode_all(&current[..]).is_ok_and(|current| current == contents),
                 "{} is stale; run OG_UPDATE_CONTRACT=1 cargo test the_compressed_catalogs_are_current",
                 path.display()
             );
+        }
+    }
+
+    #[test]
+    fn the_table_answers_as_its_catalog() {
+        let catalog = include_bytes!("../catalog/categories.json");
+        let catalog: compile::Catalog = serde_json::from_slice(catalog).expect("a catalog");
+        let words = compile::words(&catalog);
+        let table = table();
+        assert_eq!(table.categories, words.categories);
+        let mut keys = words.name_words.keys().collect::<Vec<_>>();
+        keys.extend(words.strong.keys().chain(words.languages.keys()));
+        for word in keys {
+            for (meaning, held) in [
+                (Meaning::Strong, &words.strong),
+                (Meaning::Named, &words.named),
+                (Meaning::NameWord, &words.name_words),
+            ] {
+                let held = held.get(word).into_iter().flatten().copied();
+                assert!(table.list(word, meaning).eq(held), "{word}");
+            }
+            let spoken = table.list(word, Meaning::Languages);
+            let held = words.languages.get(word).into_iter().flatten();
+            assert!(spoken.map(|code| table.languages[code]).eq(held), "{word}");
+        }
+        assert!(
+            strong_words_matching("", fst::automaton::AlwaysMatch)
+                .iter()
+                .eq(words.strong.keys())
+        );
+        for (category, titles) in &words.titles {
+            for (language, held) in titles {
+                assert_eq!(title(category, language), Some(held.as_str()));
+            }
         }
     }
 }

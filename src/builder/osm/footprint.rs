@@ -3,15 +3,11 @@ use std::{collections::BTreeSet, ops::RangeInclusive};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    error::Result,
     memory::Reservation,
     search::structured::{box_rows, cell},
 };
 
-use super::{
-    areas::{Bounds, reserve},
-    containment::fixed,
-};
+use super::{areas::Bounds, containment::fixed};
 
 const BTREE_BASE_BYTES: usize = 128;
 const BTREE_BYTES_PER_CELL: usize = 32;
@@ -25,17 +21,15 @@ impl Footprint {
         &mut self,
         cells: impl IntoIterator<Item = u32>,
         memory: &mut Reservation,
-        force: bool,
-    ) -> Result<()> {
+    ) {
         for cell in cells {
             if !self.0.contains(&cell) {
                 let bytes =
                     BTREE_BYTES_PER_CELL + usize::from(self.0.is_empty()) * BTREE_BASE_BYTES;
-                reserve(memory, bytes, force, "tracking occupied map cells")?;
+                memory.force_grow(bytes);
                 self.0.insert(cell);
             }
         }
-        Ok(())
     }
 
     pub(super) fn resident_bytes(&self) -> usize {

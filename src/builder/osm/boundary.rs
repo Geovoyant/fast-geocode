@@ -35,7 +35,7 @@ use crate::{
 
 use super::{
     admin_levels::{self, RegionRole, admin_levels},
-    areas::AtomIndex,
+    areas::{AtomIndex, CacheOrder},
     containment::{
         SHAPES_LABEL, ShapeRef, ShapeWriter, Shapes, encode_shape, narrowest_extent,
         repaired_interior_point,
@@ -985,7 +985,6 @@ impl BoundaryIndex {
         &self,
         scratch: &Arc<Scratch>,
         memory: &Arc<Budget>,
-        forced: bool,
         files: &super::areas::AtomFiles,
         cache: &std::path::Path,
         check: impl Fn() -> Result<()>,
@@ -1016,7 +1015,7 @@ impl BoundaryIndex {
                 Ok((source, packed))
             })
             .collect::<Result<_>>()?;
-        super::areas::runtime::write(scratch, memory, forced, files, cache, areas, check)
+        super::areas::runtime::write(scratch, memory, files, cache, areas, check)
     }
 
     pub(super) fn census_codes(
@@ -1092,6 +1091,10 @@ impl BoundaryIndex {
             by_record,
             by_source,
         }
+    }
+
+    pub(super) fn share_cache(&self, one: CacheOrder, other: CacheOrder) -> bool {
+        self.atoms.share_cache(one, other)
     }
 
     pub(crate) fn add_towns(
