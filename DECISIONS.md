@@ -2599,24 +2599,31 @@ The Argentina OSM extract on a file system that takes 0.7 ms over each read, one
 
 Searches unlike those before the restart gain less.
 
-### Where a candidate is and which record it stands for are one row of 18 bytes
+### Where a candidate is and which record it stands for are one row, packed by block
 
 Where. `src/pack/candidates.rs`; `Blocks` in `src/search/near.rs`.
 
 A search looks at many documents and asks each where it is and which record it stands for.
 Tantivy keeps those as five columns in five parts of its file, so a document no search has touched costs five reads.
 The build writes them side by side, once the merged index has its final order, and drops the columns.
-A row holds the west and south sides in full and the width and height in 24 bits each; the few places wider than 1.6 degrees keep their sides in a table of their own.
+Documents are in map order, so the 1,024 of a block lie near each other and stand for records near each other.
+A block states its west and south sides and its first record once, and each row holds what it adds to them, its width, its height and its record, in as many bits as the largest of the block needs.
+Every row of a block has the same size, so a row is found by its number without reading the rows before it.
+The few places wider than 1.6 degrees keep their sides in a table of their own.
 The box around each 1,024 documents is written too, so the server does not read every document to start.
 
 Rejected.
 
 - **Put every ranking value in the row.** At 24 bytes a row it made the Argentina Pack 7 percent larger, and the seven other values caused 6 percent of the waits on those columns.
 - **Keep the columns and store only the boxes.** That gives the faster start, and leaves the five columns behind 74 percent of the waits in a search.
+- **A row of 18 bytes with every side in full.** It took 37.4 MB of an Argentina Pack where the packed rows take 23.6 MB, and 8.0 MB of a Denmark Pack where they take 5.3 MB.
+- **A general compressor over the rows.** It reaches the same size on Denmark and a row could no longer be read without the rows before it.
 
 Evidence.
 
-On Argentina the Pack goes from 317.6 MB to 332.5 MB, because Tantivy packs the four sides into fewer bits than the row does, and reads per search from 83 to 66.
+Against the five columns, the Argentina Pack went from 317.6 MB to 332.5 MB with rows of 18 bytes, and reads per search from 83 to 66.
+Packed by block the rows take 11.4 bytes a document: 23.6 MB in place of 37.4 MB on Argentina and 5.3 MB in place of 8.0 MB on Denmark.
+12,010 Argentina searches and 11,048 Denmark searches answer the same from either.
 
 ### A Pack's checksums are checked on publish and on request, never on open
 

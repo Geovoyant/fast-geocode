@@ -7002,7 +7002,7 @@ mod tests {
         let expected = [
             ("areas/*", 3),
             ("best_first", 1),
-            ("candidates/*", 1),
+            ("candidates/*", 2),
             ("context/*", 1),
             ("context/*", 4),
             ("country_codes", 1),
