@@ -2428,6 +2428,27 @@ Evidence.
 On planet with equal lists shared, the 2,125 MB of `context_text` postings become 435 MB, and the other fields together go from 4,316 MB to 4,142 MB.
 On the Denmark OSM extract of 2026-11-28, built with `RAYON_NUM_THREADS=16`, `.idx` goes from 20.4 MB to 12.4 MB beside 0.8 MB in the two new sections, and the Pack from 121.4 MB to 114.0 MB, with 0 of 13,148 answers different.
 
+### An area word prefix lists its documents when they are few
+
+Where. `ContextPrefixQuery`, `Listed` and `Bits` in `src/search/context.rs`.
+
+A half-typed area word stands for every area word that begins with it, and the search needs the documents of all of them as one set.
+When those lists together name fewer documents than a bitmap of the whole Pack would take as a list, the set is a sorted list of the documents, so its cost follows the matches and not the size of the Pack.
+Otherwise it is a bitmap of one bit per document, grown and cleared in place.
+Both give the same documents, in the same order, with the same `size_hint`.
+
+Rejected.
+
+- **Always a bitmap, allocated already zeroed.** jemalloc zeroes a reused block of that size by handing its pages back to the system, so every search faulted about 1 MB in again and stopped the other processors to do it. With mimalloc, which cleared the block in place, the same code cost nothing extra.
+- **A list only when it is under a sixteenth of the bitmap.** It served the same number of searches.
+- **Change how the allocator zeroes for every caller.** A build asks for large zeroed buffers it may never touch, and clearing them in place would count them against its memory.
+
+Evidence.
+
+On an Argentina Pack with 2 processors and 2 clients, autocomplete went from 380 to 400 searches a second to 490 to 545, and page faults in 6 s from about 610,000 to about 21,000.
+Address searches stayed within the noise, at 327 to 380 a second against 330 to 400.
+All 12,010 searches made of every beginning of the Argentina country searches, on `/autocomplete` and `/geocode`, answered the same bytes.
+
 ### A Pack is read in whole when it fits, and each section by its size when it does not
 
 Where. `Container::advise_random_reads`, `Container::prefault_sections`, `Ahead` and `prefault_ranges` in `src/container.rs`; `PackFile` in `src/pack/text_index.rs`; `Reader::read_ahead` in `src/pack/record_store.rs`.

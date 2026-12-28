@@ -169,25 +169,43 @@ impl Weight for ContextPrefixQuery {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
         check_segment(&self.postings, reader)?;
         let max_doc = self.postings.max_doc();
-        let mut words = vec![0u64; max_doc.div_ceil(64) as usize];
         let until = prefix_end(&self.prefix);
-        let mut expanded = 0;
+        let mut cursors = Vec::new();
         self.postings
             .visit(
                 AlwaysMatch,
                 &self.prefix,
                 until.as_deref(),
                 &mut |_, value| {
-                    if expanded >= self.max_expansions {
+                    if cursors.len() >= self.max_expansions as usize {
                         return Ok(false);
                     }
-                    expanded += 1;
-                    self.postings.cursor(value)?.fill(&mut words);
+                    cursors.push(self.postings.cursor(value)?);
                     Ok(true)
                 },
             )
             .map_err(|error| internal(&error))?;
-        Ok(Box::new(ConstScorer::new(Bits::new(words, max_doc), boost)))
+        let listed: u64 = cursors
+            .iter()
+            .map(|cursor| u64::from(cursor.doc_freq()))
+            .sum();
+        Ok(
+            if listed.saturating_mul(u64::from(DocId::BITS)) < u64::from(max_doc) {
+                Box::new(ConstScorer::new(Listed::new(cursors), boost))
+            } else {
+                #[expect(
+                    clippy::slow_vector_initialization,
+                    reason = "jemalloc zeroes a reused block of this size by returning its pages, \
+                              which every search would fault in again"
+                )]
+                let mut words = Vec::new();
+                words.resize(max_doc.div_ceil(64) as usize, 0u64);
+                for mut cursor in cursors {
+                    cursor.fill(&mut words);
+                }
+                Box::new(ConstScorer::new(Bits::new(words, max_doc), boost))
+            },
+        )
     }
 
     fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
@@ -233,6 +251,46 @@ pub(super) fn explain_match(
         )));
     }
     Ok(Explanation::new(name, scorer.score()))
+}
+
+struct Listed {
+    docs: Vec<DocId>,
+    at: usize,
+}
+
+impl Listed {
+    fn new(cursors: Vec<Cursor>) -> Self {
+        let mut docs = Vec::new();
+        for mut cursor in cursors {
+            while cursor.doc() != TERMINATED {
+                docs.push(cursor.doc());
+                cursor.advance();
+            }
+        }
+        docs.sort_unstable();
+        docs.dedup();
+        Self { docs, at: 0 }
+    }
+}
+
+impl DocSet for Listed {
+    fn advance(&mut self) -> DocId {
+        self.at = self.docs.len().min(self.at + 1);
+        self.doc()
+    }
+
+    fn seek(&mut self, target: DocId) -> DocId {
+        self.at += self.docs[self.at..].partition_point(|&doc| doc < target);
+        self.doc()
+    }
+
+    fn doc(&self) -> DocId {
+        self.docs.get(self.at).copied().unwrap_or(TERMINATED)
+    }
+
+    fn size_hint(&self) -> u32 {
+        self.docs.len() as u32
+    }
 }
 
 struct Bits {
@@ -371,6 +429,12 @@ mod tests {
             if doc == 4_321 {
                 words.extend(["skagen", "skagen", "skagen"]);
             }
+            if (12_340..12_350).contains(&doc) {
+                words.push("skive");
+            }
+            if (12_345..12_355).contains(&doc) {
+                words.push("skanderborg");
+            }
             let mut document = TantivyDocument::default();
             document.add_text(area, words.join(" "));
             document.add_text(layer, if doc % 2 == 0 { "address" } else { "street" });
@@ -490,6 +554,9 @@ mod tests {
             ("j", 50),
             ("z", 50),
             ("", 3),
+            ("sk", 50),
+            ("sk", 2),
+            ("ska", 50),
         ] {
             let pair = || -> [Box<dyn Query>; 2] {
                 let mut theirs = PhrasePrefixQuery::new(vec![fixture.term(prefix)]);
