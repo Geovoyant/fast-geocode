@@ -269,8 +269,8 @@ pub(super) fn walk(
             for &lead in leads.iter().filter(|lead| {
                 **lead >= unwalked[ord]
                     && runs
-                        .iter()
-                        .any(|(start, end)| (*start..*end).contains(*lead))
+                        .get(runs.partition_point(|(_, end)| end <= *lead))
+                        .is_some_and(|(start, _)| start <= *lead)
             }) {
                 if doc < lead {
                     doc = scorer.seek(lead);

@@ -2694,6 +2694,7 @@ Evidence.
 The records go from 42.6 MB to 36.7 MB on Denmark and from 104.5 MB to 95.2 MB on Argentina.
 Of 18,410 Argentina requests, 12,196 answer byte for byte the same and 6,187 differ only in a box or a point that moved less than a metre.
 The other 27 are reverse searches where two streets lay within a metre of the same distance and changed places, or a street lay within a metre of the 30 m limit, and searches where the point halfway along a long street moved by up to 2 m.
+On Denmark 32 of 17,448 differ by more than a metre, and the point a reverse search snaps to moved by up to 14 m along the same street.
 
 ### A Pack's checksums are checked on publish and on request, never on open
 
