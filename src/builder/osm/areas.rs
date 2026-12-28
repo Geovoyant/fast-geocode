@@ -277,7 +277,6 @@ pub(super) fn load(
     pin: &Pin,
     budget: &Arc<Budget>,
     progress: &Progress,
-    forced: bool,
 ) -> Result<Loaded> {
     let intersects = |bounds| {
         footprints
@@ -291,7 +290,7 @@ pub(super) fn load(
         footprint_frames: frame::footprint_frames(footprints),
         blocks,
     };
-    let (atoms, mut memory) = files.open(cache, budget, forced, || progress.check())?;
+    let (atoms, mut memory) = files.open(cache, budget, || progress.check())?;
     let mut candidates = BTreeMap::new();
     for candidate in atoms
         .rows()
@@ -301,18 +300,8 @@ pub(super) fn load(
             .entry(candidate.atom_source())
             .or_insert(candidate);
     }
-    let candidates = candidates
-        .into_values()
-        .map(|candidate| {
-            reserve(
-                &mut memory,
-                candidate.heap_bytes(),
-                forced,
-                "reading admin areas",
-            )?;
-            Ok(candidate.clone())
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let candidates = candidates.into_values().cloned().collect::<Vec<_>>();
+    memory.force_grow(candidates.iter().map(BoundaryCandidate::heap_bytes).sum());
     let boundaries = BoundarySet::from_atoms(candidates, atoms);
     Ok(Loaded {
         boundaries,
@@ -333,24 +322,6 @@ fn offline_asset_help(error: Error, cache: &Path) -> Error {
             cache.display()
         ),
     }
-}
-
-pub(super) fn reserve(
-    memory: &mut Reservation,
-    bytes: usize,
-    forced: bool,
-    action: &str,
-) -> Result<()> {
-    if bytes == 0 || memory.try_grow(bytes) {
-        return Ok(());
-    }
-    if forced {
-        memory.force_grow(bytes);
-        return Ok(());
-    }
-    Err(Error::OutOfResources(format!(
-        "{action} needs {bytes} more bytes. Raise --memory-budget-mb or pass --force"
-    )))
 }
 
 pub fn build_from(

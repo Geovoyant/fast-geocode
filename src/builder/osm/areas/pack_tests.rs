@@ -120,7 +120,6 @@ pub(in super::super) fn load_fixture(
         &options.admin_areas,
         &Budget::unlimited(),
         &Progress::new(options.observer, options.cancel),
-        false,
     )
     .expect("read offline fixture asset");
     assert_eq!(loaded.transferred, 0);
@@ -144,9 +143,7 @@ struct World {
 fn footprint_from_cells(cells: impl IntoIterator<Item = u32>) -> Footprint {
     let mut footprint = Footprint::default();
     let mut memory = Reservation::empty(&Budget::unlimited());
-    footprint
-        .extend_tracked(cells, &mut memory, false)
-        .expect("record fixture cells");
+    footprint.extend_tracked(cells, &mut memory);
     footprint
 }
 
@@ -1003,40 +1000,28 @@ fn an_old_checkpoint_with_incompatible_state_still_reports_its_format() {
 }
 
 #[test]
-fn an_atom_block_loads_with_room_to_decode_and_then_keep_it() {
-    let dir = TempDir::new("admin-areas-decode-budget");
-    let pin = install_asset(&WORLD.asset, &dir.join("pack"));
-    let cache = dir.join("pack").join(CACHE);
-    let footprint = footprint_from_cells([Footprint::cell(-88.0, 40.0)]);
-    let selected = local_blocks(&WORLD.asset, &footprint);
-    let [block] = selected.as_slice() else {
-        panic!("expected a one-block fixture");
+fn a_build_with_almost_no_memory_reads_the_same_areas() {
+    let dir = TempDir::new("admin-areas-small-budget");
+    let build = |name: &str, memory_budget_bytes| {
+        let pack = dir.join(name);
+        let pin = install_asset(&WORLD.asset, &pack);
+        let report = build_osm_pack(&BuildOsmOptions {
+            memory_budget_bytes,
+            ..regional_options(pack.clone(), pin)
+        })
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        (Reader::open(pack).expect("open the Pack"), report)
     };
-    let defaults = BuildOsmOptions::default();
-    let progress = Progress::new(defaults.observer, defaults.cancel);
-    let footprints = [footprint];
-    let reference = load(
-        &cache,
-        &footprints,
-        &Footprint::default(),
-        &pin,
-        &Budget::unlimited(),
-        &progress,
-        false,
-    )
-    .expect("load the reference area geometry");
-    let workspace = usize::try_from(2 * block.decoded_bytes + block.bytes).expect("workspace");
-    let budget = Budget::new(workspace.max(reference.memory.bytes()));
-    load(
-        &cache,
-        &footprints,
-        &Footprint::default(),
-        &pin,
-        &budget,
-        &progress,
-        false,
-    )
-    .expect("workspace and retained geometry fit at their separate stages");
+    let (roomy, _) = build("roomy", None);
+    let (small, report) = build("small", Some(1));
+    assert_eq!(report.scratch.memory_budget_bytes, 1);
+    for section in [runtime::SECTION, "places/ids"] {
+        let bytes = |pack: &Reader| {
+            let section = pack.container().raw_section(section);
+            section.expect("a section").as_slice().to_vec()
+        };
+        assert_eq!(bytes(&small), bytes(&roomy), "{section}");
+    }
 }
 
 #[test]

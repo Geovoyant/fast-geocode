@@ -1,7 +1,8 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs::File,
-    io::{ErrorKind, Read},
+    io::ErrorKind,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
@@ -9,6 +10,7 @@ use std::{
     },
 };
 
+use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -23,11 +25,11 @@ use super::{
     AtomBlock, atom_block_key,
     block::{Cell, CoordinateUse},
     frame::{self, Frame},
-    reserve,
 };
 
 pub(super) const CACHE_SHARDS: usize = 16;
 const MAX_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+const AREA_ENTRY_BYTES: usize = 3 * size_of::<((u8, i64), u32)>();
 const CACHE_ENTRY_BYTES: usize = 3 * std::mem::size_of::<([u32; 2], CachedGeometry, usize)>();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,28 +45,26 @@ pub(in super::super) struct AtomFiles {
 }
 
 impl CachedBlock {
-    pub(super) fn read_admitted(
-        &self,
-        cache: &Path,
-        budget: &Arc<Budget>,
-        forced: bool,
-    ) -> Result<(Reservation, Vec<u8>)> {
+    pub(super) fn workspace(&self, budget: &Arc<Budget>) -> Reservation {
+        Reservation::forced(
+            budget,
+            usize::try_from(self.decoded_bytes).map_or(usize::MAX, |bytes| 2 * bytes),
+        )
+    }
+
+    pub(super) fn map(&self, cache: &Path) -> Result<Mmap> {
         let (path, file) = self.open(cache)?;
-        let file_bytes = file.metadata().at("failed to read", &path)?.len();
-        let workspace = self
-            .decoded_bytes
-            .checked_mul(2)
-            .and_then(|bytes| bytes.checked_add(file_bytes))
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .ok_or(Error::Decode(
-                "admin area atom block exceeds the address space",
-            ))?;
-        let mut working = Reservation::empty(budget);
-        reserve(&mut working, workspace, forced, "reading admin areas")?;
-        let length = usize::try_from(file_bytes)
-            .map_err(|_| Error::Decode("admin area atom block exceeds the address space"))?;
-        let bytes = self.read_from(&path, file, length)?;
-        Ok((working, bytes))
+        // SAFETY: a cached block is named by its checksum and never written
+        // again once it is in place.
+        let bytes = unsafe { Mmap::map(&file) }.at("failed to map", &path)?;
+        if pinned::sha256_hex(&bytes) != self.sha256 {
+            return Err(Error::BadInput(format!(
+                "the admin area atom block at {} no longer matches SHA-256 {}. Restore it to resume, or remove the file and rebuild with --fresh",
+                path.display(),
+                self.sha256,
+            )));
+        }
+        Ok(bytes)
     }
 
     fn open(&self, cache: &Path) -> Result<(PathBuf, File)> {
@@ -84,27 +84,6 @@ impl CachedBlock {
         })?;
         Ok((path, file))
     }
-
-    fn read_from(&self, path: &Path, mut file: File, len: usize) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(|_| {
-            Error::OutOfResources(format!(
-                "could not allocate {len} bytes for the admin area atom block at {}",
-                path.display()
-            ))
-        })?;
-        bytes.resize(len, 0);
-        file.read_exact(&mut bytes).at("failed to read", path)?;
-        let grew = file.read(&mut [0]).at("failed to read", path)? != 0;
-        if grew || pinned::sha256_hex(&bytes) != self.sha256 {
-            return Err(Error::BadInput(format!(
-                "the admin area atom block at {} no longer matches SHA-256 {}. Restore it to resume, or remove the file and rebuild with --fresh",
-                path.display(),
-                self.sha256,
-            )));
-        }
-        Ok(bytes)
-    }
 }
 
 impl AtomFiles {
@@ -112,9 +91,10 @@ impl AtomFiles {
         &self,
         cache: &Path,
         budget: &Arc<Budget>,
-        forced: bool,
         check: impl Fn() -> Result<()>,
     ) -> Result<(AtomIndex, Reservation)> {
+        let mut areas = Vec::new();
+        let mut area_at = HashMap::new();
         let mut blocks = BTreeMap::new();
         let mut cache_sizes = [CacheSize::default(); CACHE_SHARDS];
         let mut memory = Reservation::empty(budget);
@@ -125,13 +105,14 @@ impl AtomFiles {
             .sizeof();
         for block in &self.blocks {
             check()?;
-            let (working, compressed) = block.read_admitted(cache, budget, forced)?;
-            let (rows, frames) = frame::open(&compressed, block.decoded_bytes)?;
+            let _working = block.workspace(budget);
+            let bytes = block.map(cache)?;
+            let (rows, frames) = frame::open(&bytes, block.decoded_bytes)?;
             let key = frame::asset_key(frames[0].key);
             let row_count =
                 u32::try_from(rows.len()).map_err(|_| Error::Decode("too many atom area rows"))?;
             let size = &mut cache_sizes[shard(key)];
-            let packed = frames
+            let frames = frames
                 .iter()
                 .map(|frame| {
                     if frame::asset_key(frame.key) != key {
@@ -149,91 +130,103 @@ impl AtomFiles {
                         return Err(Error::Decode("atom geometry lies outside its frame"));
                     }
                     let resident = geometry_bytes(&shape).saturating_add(CACHE_ENTRY_BYTES);
-                    size.total = size.total.saturating_add(resident);
-                    size.largest = size.largest.max(resident);
-                    size.smallest =
-                        Some(size.smallest.map_or(resident, |bytes| bytes.min(resident)));
-                    size.frames += 1;
-                    size.workspace = size.workspace.max(frame.decoded);
+                    size.add(resident, frame.decoded);
+                    let start = frame.bytes.as_ptr() as usize - bytes.as_ptr() as usize;
                     Ok(Packed {
                         key: frame.key,
                         decoded: frame.decoded,
-                        bytes: frame.bytes.into(),
+                        bytes: start..start + frame.bytes.len(),
                         resident,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let mut grown = 0;
+            let rows = rows
+                .into_iter()
+                .map(|area| {
+                    *area_at.entry(area.atom_source()).or_insert_with(|| {
+                        grown += area.heap_bytes() + AREA_ENTRY_BYTES;
+                        areas.push(area);
+                        areas.len() as u32 - 1
+                    })
+                })
+                .collect();
             let stored = StoredBlock {
-                rows: rows.into_boxed_slice(),
-                frames: packed,
-                row_count,
+                rows,
+                frames,
+                bytes,
             };
-            drop(frames);
-            drop(compressed);
-            drop(working);
-            reserve(
-                &mut memory,
-                stored.heap_bytes(),
-                forced,
-                "reading admin areas",
-            )?;
+            memory.force_grow(grown + stored.heap_bytes());
             if blocks.insert(key, stored).is_some() {
                 return Err(Error::Decode(
                     "duplicate coarse block in the admin area asset",
                 ));
             }
         }
-        let capacity = (budget.limit() / 16).min(MAX_CACHE_BYTES);
-        let total = cache_sizes.iter().map(|size| size.total).sum::<usize>();
-        let share = capacity / CACHE_SHARDS;
-        let mut cache = Vec::with_capacity(CACHE_SHARDS);
-        for size in cache_sizes {
-            let allocated = if total <= capacity {
-                size.total
-            } else {
-                size.total.min(share.max(size.largest))
-            };
-            let queue_len = size
-                .smallest
-                .map_or(0, |bytes| size.frames.min(allocated / bytes));
-            let queue_bytes = queue_len.saturating_mul(std::mem::size_of::<[u32; 2]>());
-            let workspace = if size.total == 0 {
-                0
-            } else {
-                size.workspace.saturating_add(decoder_bytes)
-            };
-            reserve(
-                &mut memory,
-                allocated
-                    .saturating_add(workspace)
-                    .saturating_add(queue_bytes),
-                forced,
-                "reading admin areas",
-            )?;
-            cache.push(RwLock::new(Decoded {
-                capacity: allocated,
-                eviction: VecDeque::with_capacity(queue_len),
-                ..Decoded::default()
-            }));
+        let cache = share_caches(&cache_sizes, decoder_bytes, budget, &mut memory);
+        let index = AtomIndex {
+            areas,
+            blocks,
+            cache,
+        };
+        Ok((index, memory))
+    }
+}
+
+fn share_caches(
+    sizes: &[CacheSize; CACHE_SHARDS],
+    decoder_bytes: usize,
+    budget: &Arc<Budget>,
+    memory: &mut Reservation,
+) -> Vec<RwLock<Decoded>> {
+    let capacity = (budget.limit() / 16).min(MAX_CACHE_BYTES);
+    let total = sizes.iter().map(|size| size.total).sum::<usize>();
+    let mut caches = CACHE_SHARDS;
+    loop {
+        let planned = sizes
+            .chunks(CACHE_SHARDS / caches)
+            .map(|sizes| {
+                let size = sizes.iter().fold(CacheSize::default(), CacheSize::with);
+                let allocated = if total <= capacity {
+                    size.total
+                } else {
+                    size.total.min((capacity / caches).max(size.largest))
+                };
+                (allocated, size.workspace_bytes(allocated, decoder_bytes))
+            })
+            .collect::<Vec<_>>();
+        let bytes = planned.iter().map(|(held, workspace)| held + workspace);
+        let bytes = bytes.sum::<usize>();
+        if caches == 1 || bytes <= budget.limit() / 4 {
+            memory.force_grow(bytes);
+            return planned
+                .into_iter()
+                .map(|(capacity, _)| {
+                    RwLock::new(Decoded {
+                        capacity,
+                        ..Decoded::default()
+                    })
+                })
+                .collect();
         }
-        Ok((AtomIndex { blocks, cache }, memory))
+        caches /= 2;
     }
 }
 
 struct Packed {
     key: [u32; 2],
     decoded: usize,
-    bytes: Box<[u8]>,
+    bytes: Range<usize>,
     resident: usize,
 }
 
-struct StoredBlock<A> {
-    rows: Box<[A]>,
+struct StoredBlock {
+    rows: Box<[u32]>,
     frames: Vec<Packed>,
-    row_count: u32,
+    bytes: Mmap,
 }
 
-impl<A> StoredBlock<A> {
+impl StoredBlock {
     fn frame(&self, key: [u32; 2]) -> Option<&Packed> {
         let at = self
             .frames
@@ -241,22 +234,9 @@ impl<A> StoredBlock<A> {
             .ok()?;
         self.frames.get(at)
     }
-}
 
-impl StoredBlock<BoundaryCandidate> {
     fn heap_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self
-                .rows
-                .iter()
-                .map(BoundaryCandidate::heap_bytes)
-                .sum::<usize>()
-            + self.frames.capacity() * std::mem::size_of::<Packed>()
-            + self
-                .frames
-                .iter()
-                .map(|frame| frame.bytes.len())
-                .sum::<usize>()
+        size_of::<Self>() + size_of_val(&*self.rows) + self.frames.capacity() * size_of::<Packed>()
     }
 }
 
@@ -275,6 +255,36 @@ struct CacheSize {
     smallest: Option<usize>,
     frames: usize,
     workspace: usize,
+}
+
+impl CacheSize {
+    fn add(&mut self, resident: usize, decoded: usize) {
+        *self = self.with(&Self {
+            total: resident,
+            largest: resident,
+            smallest: Some(resident),
+            frames: 1,
+            workspace: decoded,
+        });
+    }
+
+    fn with(self, other: &Self) -> Self {
+        Self {
+            total: self.total.saturating_add(other.total),
+            largest: self.largest.max(other.largest),
+            smallest: self.smallest.into_iter().chain(other.smallest).min(),
+            frames: self.frames + other.frames,
+            workspace: self.workspace.max(other.workspace),
+        }
+    }
+
+    fn workspace_bytes(&self, capacity: usize, decoder_bytes: usize) -> usize {
+        let Some(smallest) = self.smallest else {
+            return 0;
+        };
+        let queue = self.frames.min(capacity / smallest) * size_of::<[u32; 2]>();
+        self.workspace + decoder_bytes + queue
+    }
 }
 
 struct CachedGeometry {
@@ -300,7 +310,7 @@ impl Decoded {
         Some(&entry.block)
     }
 
-    fn load(&mut self, source: &Packed, rows: u32) -> &AtomBlock<u32> {
+    fn load(&mut self, block: &StoredBlock, source: &Packed) -> &AtomBlock<u32> {
         let key = source.key;
         if !self.frames.contains_key(&key) {
             while self.used + source.resident > self.capacity {
@@ -322,9 +332,10 @@ impl Decoded {
             let frame = Frame {
                 key,
                 decoded: source.decoded,
-                bytes: &source.bytes,
+                bytes: &block.bytes[source.bytes.clone()],
             };
-            let block = decode(&frame, rows).expect("validated immutable atom frame");
+            let block =
+                decode(&frame, block.rows.len() as u32).expect("validated immutable atom frame");
             self.used += source.resident;
             self.eviction.push_back(key);
             self.frames.insert(
@@ -351,7 +362,7 @@ pub(super) fn shard([row, column]: [u32; 2]) -> usize {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in super::super) struct CacheOrder {
-    pub(in super::super) shard: usize,
+    shard: usize,
     block: [u32; 2],
     frame: [u32; 2],
 }
@@ -368,13 +379,15 @@ impl CacheOrder {
 }
 
 pub(in super::super) struct AtomIndex<A = BoundaryCandidate> {
-    blocks: BTreeMap<[u32; 2], StoredBlock<A>>,
+    areas: Vec<A>,
+    blocks: BTreeMap<[u32; 2], StoredBlock>,
     cache: Vec<RwLock<Decoded>>,
 }
 
 impl Default for AtomIndex {
     fn default() -> Self {
         Self {
+            areas: Vec::new(),
             blocks: BTreeMap::new(),
             cache: Vec::new(),
         }
@@ -395,48 +408,40 @@ impl AtomIndex {
     }
 
     pub(in super::super) fn rows(&self) -> impl Iterator<Item = &BoundaryCandidate> {
-        self.blocks.values().flat_map(|block| block.rows.iter())
+        self.areas.iter()
     }
 
     pub(in super::super) fn map_rows<B>(
         self,
-        mut map: impl FnMut(BoundaryCandidate) -> B,
+        map: impl FnMut(BoundaryCandidate) -> B,
     ) -> AtomIndex<B> {
-        let blocks = self
-            .blocks
-            .into_iter()
-            .map(|(key, block)| {
-                (
-                    key,
-                    StoredBlock {
-                        rows: block.rows.into_iter().map(&mut map).collect(),
-                        frames: block.frames,
-                        row_count: block.row_count,
-                    },
-                )
-            })
-            .collect();
         AtomIndex {
-            blocks,
+            areas: self.areas.into_iter().map(map).collect(),
+            blocks: self.blocks,
             cache: self.cache,
         }
     }
 }
 
 impl<A> AtomIndex<A> {
+    pub(in super::super) fn share_cache(&self, one: CacheOrder, other: CacheOrder) -> bool {
+        let cache = |order: CacheOrder| order.shard * self.cache.len() / CACHE_SHARDS;
+        cache(one) == cache(other)
+    }
+
     fn with_frame<T>(
         cache: &RwLock<Decoded>,
+        block: &StoredBlock,
         frame: &Packed,
-        rows: u32,
         select: impl FnOnce(&AtomBlock<u32>) -> T,
     ) -> T {
         let read = cache.read().expect("atom geometry cache lock");
-        if let Some(block) = read.get(frame.key) {
-            return select(block);
+        if let Some(shape) = read.get(frame.key) {
+            return select(shape);
         }
         drop(read);
         let mut write = cache.write().expect("atom geometry cache lock");
-        select(write.load(frame, rows))
+        select(write.load(block, frame))
     }
 
     pub(in super::super) fn at<'a, T>(
@@ -460,12 +465,16 @@ impl<A> AtomIndex<A> {
             return Some(select(&mut std::iter::empty()));
         };
         Some(Self::with_frame(
-            &self.cache[shard],
+            &self.cache[shard * self.cache.len() / CACHE_SHARDS],
+            source,
             frame,
-            source.row_count,
             |shape| {
                 let ids = shape.containing_area_ids(lon, lat).unwrap_or_default();
-                select(&mut ids.iter().map(|&id| &source.rows[id as usize]))
+                select(
+                    &mut ids
+                        .iter()
+                        .map(|&id| &self.areas[source.rows[id as usize] as usize]),
+                )
             },
         ))
     }

@@ -1558,15 +1558,19 @@ Rejected.
 Where. `AtomFiles::open` and `AtomIndex` in `src/builder/osm/areas/reader.rs`.
 
 The builder verifies each cached block and validates its frames one at a time.
-It retains the shared row table and compressed frames, then decodes the requested frame on a cache miss.
+It keeps each area once, leaves the compressed frames in the mapped cache files, and decodes the requested frame on a cache miss.
 Town and street lookups run in frame order within each cache shard to reuse decoded geometry.
-Each shard charges its retained geometry and decoder workspace to the build budget.
+Up to 16 caches of decoded geometry take at most a quarter of the build budget.
+Every cache must hold the largest frame, so a small budget gets fewer of them, down to one, and lookups take longer.
+What the build cannot do without, such as area names and one block at a time, is charged to the budget without asking, and the sorters spill sooner.
 An unavailable interior point supplies no evidence that two overlapping areas are nested.
 An OpenAddresses source is rejected as outside only when a strict majority of its sampled points are known to be outside.
 Unknown coverage stays eligible for row-by-row checks.
 
 Rejected.
 
+- **Stop a build when areas do not fit in the budget.** Denmark needed a budget above 320 MiB, though the start of the build had accepted 64, and it stopped after minutes of work.
+- **Keep the compressed frames in memory.** The worldwide asset has 2 GB of them.
 - **Retain decoded geometry for every downloaded block.** A build may use only a few frames from a block, and planet builds cannot keep all decoded geometry resident.
 - **Read the pinned JSON index a byte at a time from an unbuffered file.** Parsing the verified bytes in memory avoids those reads and authenticates the data used by range selection.
 
@@ -1580,6 +1584,10 @@ The r2 Illinois OSM-only build measured 30.527 s against 23.753 s on main across
 The restored United States context enabled 20,371 typed training rows and parser time rose from 3.776 to 6.107 s.
 Compact structured keys and in-chunk deduplication reduced the observed structured-index scratch traffic from approximately 168 MB to 9 MB.
 Structured indexing took 3.177 s with r2 and 1.387 s on main.
+
+A Denmark build with a 400 MiB budget used to stop after three minutes, 40,928 bytes short.
+With the frames left on disk it finishes on a 64 MiB budget and peaks at 628 MiB.
+Side by side on the default budget the old and new builders took the same time and wrote the same sections, apart from the build time and index names.
 
 ### Dropped imported rows find their file by dataset id
 
