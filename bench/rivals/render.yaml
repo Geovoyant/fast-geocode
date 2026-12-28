@@ -1,0 +1,16 @@
+services:
+  - type: worker
+    name: fast-geocode-comparison
+    runtime: docker
+    region: oregon
+    plan: 8c-32g
+    dockerContext: bench/rivals
+    dockerfilePath: bench/rivals/Dockerfile
+    autoDeployTrigger: 'off'
+    envVars:
+      - key: STAY
+        value: '1'
+    disk:
+      name: comparison
+      mountPath: /data
+      sizeGB: 60
