@@ -113,6 +113,7 @@ impl TextSearcher {
             weight.as_ref(),
             None,
             request,
+            top::Leads::of(self.best_first.as_deref(), query.as_ref()),
             |address, score| {
                 docs.offer(score, address);
                 Ok(())

@@ -754,6 +754,38 @@ Rejected.
 - **A 300 ms budget per call.** A loaded machine cut readings an idle one searched, so answers changed with load (7 known-issues verdicts and 12 of 7,983 register tops), and nested calls each started a fresh budget.
 - **One search count shared by the retries.** The main search spends its 16 searches on a query that only a retry reading answers, so the row retry of a number written with its block was lost; it is shared once the retries become readings.
 
+### A walk the budget cut goes on from each word's best documents
+
+Where. `BestFirst` and `add_to` in `src/search/best_first.rs`, `Leads` and `walk` in `src/search/top.rs`, and `query_terms` on the queries in `src/search`.
+
+A walk reads matches in map order, so when the budget stops it the documents it never reached are the ones late in the map, however good they are.
+The Pack therefore keeps, for every word and half-typed beginning of the text index that at least `LISTED_FROM` (4,096) documents hold, the `LIST_LEN` (256) documents that rank best by text and the 256 that rank best by fame, in the `best_first` section.
+Each list is kept best first, so its beginning is the best of both orders.
+A walk the budget cut takes the beginning of the list of each word of its query, `LISTED_LEADS` (2,048) documents shared between the lists, adds every document of the query's words that are too rare to have a list, rarest word first up to `RARE_LEADS` (4,096) documents, and tries each one past where it stopped against the whole query.
+The two limits bound what a cut walk does past its budget, whatever the number of words in the query.
+The query, with its country, area, layer and box filters, still decides what matches, so a list only ever adds candidates.
+A walk that finishes inside the budget never reads the lists, so its answer is the one it gave without them.
+The lists are built from the sealed text index a batch of 1,024 words at a time, so the memory they take does not grow with the Pack.
+A search of several words that are all common can still miss its best document, because that document need not be among the best of any one of its words.
+Area words are served from their own postings and have no lists.
+
+Rejected.
+
+- **Raise the budget.** The time a request may take grows with it, and a planet Pack holds words far past any budget that answers in time.
+- **Lists by reach cell, as the famed place lists have.** They hold records of places, and a walk needs documents of every layer under the words the text index holds.
+- **Stop at the lists when they are full.** A filter can reject every listed document, so the walk stays the source and the lists only add to it.
+- **Try every listed document of every word.** A misspelt word reads as dozens of words, and trying up to 16,384 documents lengthened the slowest address searches on an Argentina Pack by about a fifth for 5 fewer differences in 6,005.
+- **Lists of 64.** With the budget lowered to 5,000 on an Argentina Pack, 14 of 6,005 completions still differed from an unlimited walk, against 8 with 256.
+
+Evidence.
+
+All 12,010 searches made of every beginning of the Argentina country searches, on `/autocomplete` and `/geocode`, were run with the budget lowered to 5,000 and to 20,000 documents and compared with an unlimited walk.
+At 5,000 the first answer differed for 24 of 6,005 completions without the lists and 8 with them, and for 329 of 6,005 address searches without them and 155 with them.
+At 20,000 it differed for 13 and 4 completions, and for 185 and 89 address searches.
+4 address searches at 5,000 answered as the unlimited walk did without the lists and differently with them.
+At the full budget 27 of the 12,010 answers changed, all of them searches the budget cut: the first answer became the unlimited walk's in 6 and left it in none.
+The section takes 1.5 MB of a 334 MB Pack.
+
 ### Search keys use the Latin-ASCII table, and exact keys keep accents
 
 Where. `search_key`, `exact_key`, `split` and `replaced_characters` in `src/util/fold.rs`.

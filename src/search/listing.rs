@@ -90,10 +90,18 @@ impl Listing<'_> {
             };
             let weight = query.weight(scoring)?;
             let mut found = top::Top::new(STREET_DOCUMENTS);
-            top::walk(&searcher, weight.as_ref(), None, request, |doc, score| {
-                found.offer(score, doc);
-                Ok(())
-            })?;
+            let leads = top::Leads::of(self.queries.best_first, query.as_ref());
+            top::walk(
+                &searcher,
+                weight.as_ref(),
+                None,
+                request,
+                leads,
+                |doc, score| {
+                    found.offer(score, doc);
+                    Ok(())
+                },
+            )?;
             Ok(found.into_sorted())
         };
         let mut numbered = on_street();

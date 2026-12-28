@@ -5,6 +5,7 @@ Each og version reads exactly one pack schema.
 
 | og version | Reads pack schema |
 | --- | --- |
+| Unreleased | 15 |
 | 1.2.0 | 13 |
 | 1.1.0 and 1.1.1 | 12 |
 

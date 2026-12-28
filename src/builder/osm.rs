@@ -2674,6 +2674,7 @@ impl<'a> Run<'a> {
         crate::ids::add_to(sealed, &scratch, &self.memory, self.budget)?;
         crate::search::prefix_lists::add_to(sealed, &scratch, &self.memory, self.budget)?;
         crate::search::famed::add_to(sealed, &scratch, &self.memory, self.budget)?;
+        crate::search::best_first::add_to(sealed, &scratch)?;
         if self
             .build
             .report
@@ -7000,6 +7001,7 @@ mod tests {
         let formats = section_formats(&TOWN.pack());
         let expected = [
             ("areas/*", 3),
+            ("best_first", 1),
             ("candidates/*", 1),
             ("context/*", 1),
             ("context/*", 4),
@@ -7031,7 +7033,7 @@ mod tests {
         .map(|(name, version)| (name.to_string(), version));
         assert_eq!(
             (crate::pack::PACK_SCHEMA_VERSION, formats),
-            (14, expected.to_vec())
+            (15, expected.to_vec())
         );
     }
 
