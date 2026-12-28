@@ -2660,6 +2660,29 @@ Evidence.
 The lists go from 3.86 MB to 2.39 MB on Denmark and from 6.41 MB to 3.78 MB on Argentina.
 A reader follows a key to its list as before, so nothing a search reads has changed.
 
+### A street's shape is stored to within a metre
+
+Where. `settle_shape` in `src/builder/osm/street.rs`; `put_line` in `src/pack/record_store.rs`.
+
+A street is drawn, measured against and snapped to, and none of those needs the centimetres a mapper's nodes carry.
+Once its ways are joined, a way that starts where the one before it ends goes on as the same line, each line drops every point that lies within 0.9 m of the line through the points kept, and the points kept are rounded to a millionth of a degree, about 0.1 m.
+The two ends of every line are kept, so streets still meet where they met.
+The record store writes a line in steps of a millionth of a degree when every point of it allows, and in full otherwise, so a line from any other source is stored as it came.
+An interpolation line keeps every point, because house numbers are placed along it.
+
+Rejected.
+
+- **A tolerance over a metre.** The saving grows slowly past a metre and a reverse search would begin to name the wrong side of a narrow junction.
+- **Round the points and keep them all.** Most of the saving is in the points a straight road does not need.
+- **Join every two ways that share an end, in any order.** A street standing in for a house number is placed halfway along its line in stored order, and reordering moved that point by hundreds of metres on a Denmark Pack and changed which namesake streets an answer kept.
+- **Simplify when the record is stored.** The spatial index is built from the stored line, and a shape decided before any of them is the same in every part of the Pack.
+
+Evidence.
+
+The records go from 42.6 MB to 36.7 MB on Denmark and from 104.5 MB to 95.2 MB on Argentina.
+Of 18,410 Argentina requests, 12,196 answer byte for byte the same and 6,187 differ only in a box or a point that moved less than a metre.
+The other 27 are reverse searches where two streets lay within a metre of the same distance and changed places, or a street lay within a metre of the 30 m limit, and searches where the point halfway along a long street moved by up to 2 m.
+
 ### A Pack's checksums are checked on publish and on request, never on open
 
 Where. `Container::verify` in `src/container.rs`; `publish` in `src/pack/publication.rs`; the `pack verify` command in `src/main.rs`.

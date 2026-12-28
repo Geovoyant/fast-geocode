@@ -3666,6 +3666,7 @@ fn join_streets(
                         .into_iter()
                         .map(move |mut street| {
                             street.locality.clone_from(&named);
+                            street::settle_shape(&mut street);
                             street
                         })
                 })
@@ -7023,7 +7024,7 @@ mod tests {
             ("places/*", 1),
             ("plate_codes", 1),
             ("postcode_addresses", 1),
-            ("records/*", 18),
+            ("records/*", 19),
             ("spatial/*", 4),
             ("streets/*", 3),
             ("subdivision_codes", 1),
@@ -7439,9 +7440,9 @@ mod tests {
         assert_eq!(
             streets,
             vec![
-                street("osm:way:6700", "Ponsonby Road, Auckland", "MultiLineString"),
+                street("osm:way:6700", "Ponsonby Road, Auckland", "LineString"),
                 street("osm:way:6703", "Ponsonby Road, Auckland", "LineString"),
-                street("osm:way:6710", "Main Street, Kingston", "MultiLineString"),
+                street("osm:way:6710", "Main Street, Kingston", "LineString"),
             ],
             "a street in a local board is named by its district, one in a town by the town"
         );
@@ -7471,7 +7472,7 @@ mod tests {
         let expected = [
             geometry(
                 "osm:way:6710",
-                serde_json::json!([[[60.7, 0.7], [60.701, 0.7]], [[60.701, 0.7], [60.702, 0.7]],]),
+                serde_json::json!([[60.7, 0.7], [60.702, 0.7]]),
             ),
             geometry(
                 "osm:way:6703",
@@ -7479,11 +7480,7 @@ mod tests {
             ),
             geometry(
                 "osm:way:6700",
-                serde_json::json!([
-                    [[60.2, 0.2], [60.201, 0.2]],
-                    [[60.201, 0.2], [60.202, 0.2]],
-                    [[60.202, 0.2], [60.203, 0.2005]],
-                ]),
+                serde_json::json!([[60.2, 0.2], [60.202, 0.2], [60.203, 0.2005]]),
             ),
         ];
         let streets = reader
