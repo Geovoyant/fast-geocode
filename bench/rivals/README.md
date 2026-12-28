@@ -74,3 +74,17 @@ Every line is in [`results/denmark-1c-2g.jsonl`](results/denmark-1c-2g.jsonl).
 - fast-geocode also built its file there, in 246 seconds with a peak of 746 MiB. The other three served files built on the larger machine.
 - No server failed a search.
 - Nominatim and Pelias were left out, because each used more than 2 GB on the larger machine.
+
+## Denmark on 2 CPUs and 4 GB
+
+The same measurement on a larger machine.
+Every line is in [`results/denmark-2c-4g.jsonl`](results/denmark-2c-4g.jsonl).
+
+| | Address ms | Half-typed ms | Reverse ms | Kept up | Serving MiB |
+| --- | --- | --- | --- | --- | --- |
+| fast-geocode | 2.2 / 3.9 | 2.1 / 5.7 | 0.2 / 1.3 | yes | 328 |
+| open-geocode | 2.4 / 4.2 | 2.2 / 6.2 | 1.2 / 2.0 | yes | 374 |
+| tachyon | 0.6 / 1.3 | 0.4 / 1.0 | 0.4 / 0.8 | yes | 53 |
+| photon | 14.0 / 30.9 | 13.8 / 57.0 | 7.0 / 14.2 | yes | 1,736 |
+
+- fast-geocode built its file there in 167 seconds with a peak of 991 MiB.
