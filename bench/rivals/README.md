@@ -57,3 +57,20 @@ Every line is in [`results/denmark-8c-32g.jsonl`](results/denmark-8c-32g.jsonl).
 - Nominatim's two address rounds differed widely, at 31 and 170 a second.
 - Nominatim was asked 60 of the 140 known places, because the other 80 are half typed.
 - The wrong Pelias address answers that were logged fell back to the town. Pelias assigns some towns to a larger neighbour, which is the likely reason.
+
+## Denmark on 1 CPU and 2 GB
+
+Measured on Render on 2026-12-28, at a steady 100 searches a second, with the clients on the same CPU.
+Each cell is the median and the slowest 5% in milliseconds, as the mean of two rounds.
+Every line is in [`results/denmark-1c-2g.jsonl`](results/denmark-1c-2g.jsonl).
+
+| | Address ms | Half-typed ms | Reverse ms | Kept up | Serving MiB |
+| --- | --- | --- | --- | --- | --- |
+| fast-geocode | 1.8 / 2.6 | 1.7 / 4.4 | 0.2 / 1.1 | yes | 314 |
+| open-geocode | 1.8 / 3.0 | 1.7 / 4.5 | 0.9 / 1.4 | yes | 348 |
+| tachyon | 0.5 / 1.0 | 0.3 / 0.8 | 0.3 / 0.6 | yes | 50 |
+| photon | 221.2 / 358.9 | 1,920.5 / 2,861.5 | 8.2 / 61.9 | 81 half-typed/s | 1,213 |
+
+- fast-geocode also built its file there, in 246 seconds with a peak of 746 MiB. The other three served files built on the larger machine.
+- No server failed a search.
+- Nominatim and Pelias were left out, because each used more than 2 GB on the larger machine.

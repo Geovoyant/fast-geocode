@@ -3,7 +3,7 @@ services:
     name: fast-geocode-comparison
     runtime: docker
     region: oregon
-    plan: 1c-2g
+    plan: 2c-4g
     dockerContext: bench/rivals
     dockerfilePath: bench/rivals/Dockerfile
     autoDeployTrigger: 'off'
