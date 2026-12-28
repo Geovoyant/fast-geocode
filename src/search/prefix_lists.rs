@@ -8,6 +8,7 @@ use std::{
 };
 
 use fst::{Map, MapBuilder};
+use xxhash_rust::xxh3::xxh3_64;
 
 use super::{
     autocomplete_query_tokens,
@@ -33,6 +34,7 @@ const LABEL: &str = "prefix-lists";
 
 pub(crate) const PREFIX_CHARS: usize = 4;
 const LIST_LEN: usize = 32;
+const WRITTEN_KEPT: usize = 1 << 16;
 const CELL_REACHES: f64 = 2.0;
 const WORLD: usize = REACH_BANDS_M.len();
 const TWINS: usize = 8;
@@ -326,6 +328,12 @@ fn block_entries(pack: &pack::Reader, twins: &Twins, block: u64) -> Result<Vec<L
     Ok(entries)
 }
 
+#[derive(Clone)]
+struct Written {
+    at: u64,
+    bytes: Vec<u8>,
+}
+
 fn write(
     scratch: &Arc<Scratch>,
     listed: impl Iterator<Item = Result<Listed>>,
@@ -339,15 +347,26 @@ fn write(
     let mut at = 0u64;
     let mut held: Option<(Key, Vec<RowIndex>)> = None;
     let mut bytes = Vec::new();
+    let mut written = vec![None::<Written>; WRITTEN_KEPT];
     let mut flush = |key: Key, records: &[RowIndex]| -> Result<()> {
-        keys.insert(key, at)?;
         bytes.clear();
         put_u64(&mut bytes, records.len() as u64);
         for record in records {
             put_u64(&mut bytes, *record);
         }
-        lists.write_all(&bytes)?;
-        at += bytes.len() as u64;
+        let slot = &mut written[(xxh3_64(&bytes) % WRITTEN_KEPT as u64) as usize];
+        match slot {
+            Some(same) if same.bytes == bytes => keys.insert(key, same.at)?,
+            _ => {
+                keys.insert(key, at)?;
+                lists.write_all(&bytes)?;
+                *slot = Some(Written {
+                    at,
+                    bytes: bytes.clone(),
+                });
+                at += bytes.len() as u64;
+            }
+        }
         Ok(())
     };
     for entry in listed {

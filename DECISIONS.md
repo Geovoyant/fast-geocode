@@ -2642,6 +2642,24 @@ Evidence.
 
 The cells go from 2.15 MB to 0.58 MB on Denmark and from 3.63 MB to 1.96 MB on Argentina, and the searches of both answer the same.
 
+### Equal prefix lists are stored once
+
+Where. `write` in `src/search/prefix_lists.rs`.
+
+A longer prefix in the same cell often lists the same records as the shorter one, and a prefix lists the same records in the cells of several levels.
+The build remembers the last lists it wrote in a table of 65,536 places, and a key whose list is already there points at it.
+The table is a fixed size, so the build's memory does not grow with the Pack, and a list the table has forgotten is written again.
+
+Rejected.
+
+- **Remember every list written.** The table would grow with the Pack, which a build on a small machine cannot afford.
+- **A general compressor over the lists.** A lookup would unpack a block to read at most 32 records.
+
+Evidence.
+
+The lists go from 3.86 MB to 2.39 MB on Denmark and from 6.41 MB to 3.78 MB on Argentina.
+A reader follows a key to its list as before, so nothing a search reads has changed.
+
 ### A Pack's checksums are checked on publish and on request, never on open
 
 Where. `Container::verify` in `src/container.rs`; `publish` in `src/pack/publication.rs`; the `pack verify` command in `src/main.rs`.
