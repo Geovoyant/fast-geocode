@@ -15,7 +15,6 @@ use crate::{
         progress::Progress,
     },
     error::{Error, IoPathExt, Result},
-    memory::Budget,
     pinned,
     search::structured::cell_box,
 };
@@ -204,11 +203,10 @@ pub(super) fn cover(
 ) -> Result<Cover> {
     let (outlines_sha256, ids, outlines) = outlines(outlines_path)?;
     let (blocks, _) = fetch(cache, pin, progress, |_| true)?;
-    let budget = Budget::unlimited();
     let total = Mutex::new(Counts::default());
     blocks.par_iter().try_for_each(|block| -> Result<()> {
         progress.check()?;
-        let (_working, bytes) = block.read_admitted(cache, &budget, true)?;
+        let bytes = block.map(cache)?;
         let (rows, frames) = frame::open(&bytes, block.decoded_bytes)?;
         let counts = block_counts(&rows, &frames, &outlines, ids.len())?;
         total

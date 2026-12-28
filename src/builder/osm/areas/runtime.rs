@@ -9,7 +9,7 @@ use std::{
 use crate::{
     container::{Bytes, Container},
     error::{Error, IoPathExt, Result},
-    extsort::{Scratch, ScratchFile, flushed},
+    extsort::{Scratch, ScratchFile, flushed, mapped},
     memory::{Budget, Reservation},
     pack::{RowIndex, spatial_index::project_to_segment_m},
     record::PlaceLayer,
@@ -20,13 +20,14 @@ use crate::{
     },
 };
 
-use super::{super::containment::fixed, AtomBlock, AtomFiles, reserve};
+use super::{super::containment::fixed, AtomBlock, AtomFiles};
 
 pub(crate) const SECTION: &str = "areas/atoms";
 pub(crate) const VERSION: u32 = 3;
 pub(crate) const EMPTY: [u8; HEADER_BYTES] = ((HEADER_BYTES as u128) << 64).to_le_bytes();
 pub(in crate::builder::osm) const STAGED: &str = "reverse-atoms.stage";
 pub(in crate::builder::osm) const STAGED_LABEL: &str = "reverse-atoms";
+const DIRECTORY: &str = "reverse-atoms-directory.stage";
 const DIRECTORY_BYTES: usize = 40;
 const AREA_BYTES: usize = 18;
 const HEADER_BYTES: usize = 16;
@@ -82,22 +83,15 @@ struct Frame {
 pub(in crate::builder::osm) fn write(
     scratch: &Arc<Scratch>,
     memory: &Arc<Budget>,
-    forced: bool,
     files: &AtomFiles,
     cache: &Path,
     areas: BTreeMap<Source, Area>,
     check: impl Fn() -> Result<()>,
 ) -> Result<ScratchFile> {
-    let mut working = Reservation::empty(memory);
-    reserve(
-        &mut working,
-        areas
-            .len()
-            .saturating_mul(size_of::<Source>())
-            .saturating_add(WRITE_BUFFER_BYTES),
-        forced,
-        "Exporting reverse atoms",
-    )?;
+    let _ids = Reservation::forced(
+        memory,
+        areas.len() * size_of::<Source>() + 2 * WRITE_BUFFER_BYTES,
+    );
     let stage = ScratchFile::create(scratch, STAGED_LABEL, STAGED)?;
     let path = stage.path().to_path_buf();
     let mut file = BufWriter::with_capacity(WRITE_BUFFER_BYTES, stage);
@@ -115,38 +109,21 @@ pub(in crate::builder::osm) fn write(
         let tiers = area.layer as u8 | (secondary << 4);
         out(file.write_all(&[tiers, area.admin_level.unwrap_or(0)]))?;
     }
-    let mut directory = Reservation::empty(memory);
-    let mut entries = Vec::new();
+    let directory = ScratchFile::create(scratch, "reverse-atoms-directory", DIRECTORY)?;
+    let mut directory = BufWriter::with_capacity(WRITE_BUFFER_BYTES, directory);
+    let mut entries = 0;
     for source in &files.blocks {
         check()?;
-        let (mut working, bytes) = source.read_admitted(cache, memory, forced)?;
+        let mut working = source.workspace(memory);
+        let bytes = source.map(cache)?;
         let (rows, mut frames) = frame::open(&bytes, source.decoded_bytes)?;
         frames.retain(|entry| files.footprint_frames.contains(&entry.key));
         if frames.is_empty() {
             continue;
         }
-        let needed = entries.len() + frames.len() * DIRECTORY_BYTES;
-        if needed > entries.capacity() {
-            let capacity = needed.max(entries.capacity().saturating_mul(2));
-            let mut grown = Reservation::empty(memory);
-            reserve(&mut grown, capacity, forced, "Exporting reverse atoms")?;
-            entries
-                .try_reserve_exact(capacity - entries.len())
-                .map_err(|_| {
-                    Error::OutOfResources(format!(
-                        "could not allocate {capacity} bytes for the Pack atom directory"
-                    ))
-                })?;
-            directory = grown;
-        }
         let mapping = position;
         let mapping_capacity = rows.len().saturating_add(1).saturating_mul(VARINT_BYTES);
-        reserve(
-            &mut working,
-            mapping_capacity,
-            forced,
-            "Exporting reverse atoms",
-        )?;
+        working.force_grow(mapping_capacity);
         let mut row_ids = Vec::with_capacity(mapping_capacity);
         put_u64(&mut row_ids, rows.len() as u64);
         for row in rows {
@@ -159,25 +136,32 @@ pub(in crate::builder::osm) fn write(
         out(file.write_all(&row_ids))?;
         position += row_ids.len() as u64;
         for frame in frames {
+            let mut entry = Vec::with_capacity(DIRECTORY_BYTES);
             for part in frame.key {
-                entries.extend_from_slice(&part.to_le_bytes());
+                entry.extend_from_slice(&part.to_le_bytes());
             }
-            entries.extend_from_slice(&position.to_le_bytes());
-            entries.extend_from_slice(&(frame.bytes.len() as u64).to_le_bytes());
-            entries.extend_from_slice(&(frame.decoded as u64).to_le_bytes());
-            entries.extend_from_slice(&mapping.to_le_bytes());
+            for part in [
+                position,
+                frame.bytes.len() as u64,
+                frame.decoded as u64,
+                mapping,
+            ] {
+                entry.extend_from_slice(&part.to_le_bytes());
+            }
+            out(directory.write_all(&entry))?;
+            entries += 1;
             out(file.write_all(frame.bytes))?;
             position += frame.bytes.len() as u64;
         }
     }
-    out(file.write_all(&entries))?;
+    if let Some(entries) = mapped(&flushed(directory)?)? {
+        out(file.write_all(&entries))?;
+    }
     let mut file = flushed(file)?;
     let mut header = [0; HEADER_BYTES - 4];
-    header[..4].copy_from_slice(&count(entries.len() / DIRECTORY_BYTES)?.to_le_bytes());
+    header[..4].copy_from_slice(&count(entries)?.to_le_bytes());
     header[4..].copy_from_slice(&position.to_le_bytes());
     file.overwrite(4, &header)?;
-    drop(entries);
-    drop(directory);
     Ok(file)
 }
 
