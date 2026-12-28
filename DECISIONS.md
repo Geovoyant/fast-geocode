@@ -2625,6 +2625,23 @@ Against the five columns, the Argentina Pack went from 317.6 MB to 332.5 MB with
 Packed by block the rows take 11.4 bytes a document: 23.6 MB in place of 37.4 MB on Argentina and 5.3 MB in place of 8.0 MB on Denmark.
 12,010 Argentina searches and 11,048 Denmark searches answer the same from either.
 
+### A place's long cell list is stored as runs
+
+Where. `encode_cells` and `Cells` in `src/search/structured/places.rs`.
+
+A place covers a patch of the grid, so the cells of one row follow each other without a gap.
+A list of more than four cells is stored as the first and last cell of each run, and a cell is looked up by halving over the runs.
+A list of four or fewer keeps each cell, since a run costs two.
+
+Rejected.
+
+- **Every cell as its own value, packed by block.** It took 2.1 MB of a Denmark Pack where the runs take 0.6 MB.
+- **A general compressor over the lists.** It reaches a similar size, and a lookup would unpack a list it now reads at a few places.
+
+Evidence.
+
+The cells go from 2.15 MB to 0.58 MB on Denmark and from 3.63 MB to 1.96 MB on Argentina, and the searches of both answer the same.
+
 ### A Pack's checksums are checked on publish and on request, never on open
 
 Where. `Container::verify` in `src/container.rs`; `publish` in `src/pack/publication.rs`; the `pack verify` command in `src/main.rs`.

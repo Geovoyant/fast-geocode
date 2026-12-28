@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{BufWriter, Write},
+    ops::RangeInclusive,
 };
 
 use super::packed::{BLOCK, List, SHORT, bits_at, encode_list, pack_bits, width_of};
@@ -18,9 +19,61 @@ pub(super) fn encode_cells(out: &mut Vec<u8>, cells: &[u32]) -> Result<bool> {
         encode_list(out, cells)?;
         return Ok(false);
     }
-    out.extend_from_slice(&u16::try_from(cells.len())?.to_le_bytes());
-    encode_list(out, cells)?;
+    let mut runs = Vec::<u32>::new();
+    for cell in cells {
+        match runs.last_mut() {
+            Some(last) if last.checked_add(1) == Some(*cell) => *last = *cell,
+            _ => runs.extend([*cell, *cell]),
+        }
+    }
+    out.extend_from_slice(&u16::try_from(runs.len())?.to_le_bytes());
+    encode_list(out, &runs)?;
     Ok(true)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cells {
+    Each(List),
+    Runs(List),
+}
+
+impl Cells {
+    fn spans(self) -> usize {
+        match self {
+            Self::Each(list) => list.len(),
+            Self::Runs(list) => list.len() / 2,
+        }
+    }
+
+    fn span(self, data: &[u8], index: usize) -> RangeInclusive<u32> {
+        match self {
+            Self::Each(list) => {
+                let cell = list.get(data, index);
+                cell..=cell
+            }
+            Self::Runs(list) => list.get(data, index * 2)..=list.get(data, index * 2 + 1),
+        }
+    }
+
+    pub(crate) fn values(self, data: &[u8]) -> impl Iterator<Item = u32> + '_ {
+        (0..self.spans()).flat_map(move |index| self.span(data, index))
+    }
+
+    pub(crate) fn holds(self, data: &[u8], cell: u32) -> bool {
+        let (mut low, mut high) = (0, self.spans());
+        while low < high {
+            let middle = (low + high) / 2;
+            let span = self.span(data, middle);
+            if *span.end() < cell {
+                low = middle + 1;
+            } else if *span.start() > cell {
+                high = middle;
+            } else {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug)]
@@ -102,7 +155,7 @@ pub(super) struct PlaceTable {
 
 pub(super) struct PlaceEntry {
     pub(super) extent: [i32; 4],
-    pub(super) cells: Option<List>,
+    pub(super) cells: Option<Cells>,
 }
 
 impl PlaceTable {
@@ -160,18 +213,20 @@ impl PlaceTable {
         };
         let bytes = usize::try_from(next.checked_sub(start)?).ok()?;
         let start = usize::try_from(start).ok()?;
-        let list = match held & 1 == 1 {
+        let held = match held & 1 == 1 {
             true => {
                 let len =
                     u16::from_le_bytes([*cells.get(start)?, *cells.get(start.checked_add(1)?)?]);
-                List::open(cells, start + 2, usize::from(len))?
+                Cells::Runs(List::open(cells, start + 2, usize::from(len))?)
             }
-            false if bytes % 4 == 0 && bytes / 4 <= SHORT => List::open(cells, start, bytes / 4)?,
+            false if bytes % 4 == 0 && bytes / 4 <= SHORT => {
+                Cells::Each(List::open(cells, start, bytes / 4)?)
+            }
             false => return None,
         };
         Some(PlaceEntry {
             extent,
-            cells: (list.len() > 0).then_some(list),
+            cells: (held.spans() > 0).then_some(held),
         })
     }
 }
@@ -201,6 +256,8 @@ mod tests {
                 .map(|at| {
                     if len > 4 && at + 1 == len {
                         u32::MAX
+                    } else if place % 2 == 0 {
+                        at as u32 + at as u32 / 9 + place
                     } else {
                         at as u32 * 3 + place
                     }
@@ -227,6 +284,16 @@ mod tests {
                 .map(|cells_of| cells_of.values(&cells).collect::<Vec<_>>())
                 .unwrap_or_default();
             assert_eq!(held, *list, "place {place}");
+            for cell in list {
+                let cells_of = entry.cells.expect("cells");
+                assert!(cells_of.holds(&cells, *cell), "place {place} cell {cell}");
+                let after = cell.wrapping_add(1);
+                assert_eq!(
+                    cells_of.holds(&cells, after),
+                    list.contains(&after),
+                    "place {place} after cell {cell}"
+                );
+            }
             assert_eq!(entry.cells.is_none(), list.is_empty());
         }
         assert!(reader.get(&table, &cells, expected.len() as u64).is_none());
