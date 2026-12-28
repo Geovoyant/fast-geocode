@@ -86,6 +86,7 @@ pub struct TextSearcher {
     budget: Budget,
     structured: Option<Arc<StructuredIndex>>,
     prefix_lists: Option<Arc<prefix_lists::PrefixLists>>,
+    best_first: Option<Arc<best_first::BestFirst>>,
     famed: Option<Arc<famed::Famed>>,
     segments: Arc<[(SegmentId, DocId, DocId)]>,
     token_totals: Arc<HashMap<Field, u64>>,
@@ -433,6 +434,8 @@ impl TextSearcher {
                 .map(Arc::new);
         let famed =
             famed::Famed::open(pack.container(), pack.records().record_count())?.map(Arc::new);
+        let best_first =
+            best_first::BestFirst::open(pack.container(), &reader.searcher())?.map(Arc::new);
         Ok(Self {
             spatial,
             pack,
@@ -448,6 +451,7 @@ impl TextSearcher {
             budget: Budget::DEFAULT,
             structured,
             prefix_lists,
+            best_first,
             famed,
             segments: Arc::from(segments),
             blocks: Arc::new(blocks),
@@ -2561,6 +2565,7 @@ mod union;
 
 mod rank_window;
 
+pub mod best_first;
 pub mod famed;
 pub mod prefix_lists;
 mod reach;
@@ -3553,6 +3558,7 @@ impl TextSearcher {
             area_words: &self.area_words,
             token_totals: &self.token_totals,
             place_table: &self.place_table,
+            best_first: self.best_first.as_deref(),
         }
     }
 }

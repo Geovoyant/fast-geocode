@@ -27,6 +27,7 @@ impl crate::pack::InGeneration<crate::pack::Writer> {
         crate::ids::add_to(&mut sealed, &scratch, &memory, sorter_bytes)?;
         crate::search::prefix_lists::add_to(&mut sealed, &scratch, &memory, sorter_bytes)?;
         crate::search::famed::add_to(&mut sealed, &scratch, &memory, sorter_bytes)?;
+        crate::search::best_first::add_to(&mut sealed, &scratch)?;
         sealed.publish()
     }
 }

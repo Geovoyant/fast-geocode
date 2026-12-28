@@ -1,15 +1,44 @@
 use std::{cell::Cell, cmp::Ordering};
 
-use tantivy::{DocAddress, DocId, DocSet, Score, Searcher, TERMINATED, query::Weight};
+use tantivy::{
+    DocAddress, DocId, DocSet, Score, Searcher, SegmentReader, TERMINATED,
+    index::SegmentId,
+    query::{Query, Weight},
+};
 
 use super::{
     Request,
+    best_first::BestFirst,
     near::Ranges,
     rank_window::{RankKey, RankKeys, SegmentFocus, SegmentRankKeys},
 };
 use crate::error::Result;
 
 const CHECK_EVERY: usize = 4_096;
+const LEAD_ROOM: u64 = CHECK_EVERY as u64;
+
+#[derive(Clone, Copy)]
+pub(super) struct Leads<'a> {
+    listed: Option<(&'a BestFirst, &'a dyn Query)>,
+}
+
+impl<'a> Leads<'a> {
+    #[cfg(test)]
+    pub(super) const NONE: Self = Self { listed: None };
+
+    pub(super) fn of(lists: Option<&'a BestFirst>, query: &'a dyn Query) -> Self {
+        Self {
+            listed: lists.map(|lists| (lists, query)),
+        }
+    }
+
+    fn documents(&self, segment: &SegmentReader) -> Result<Vec<DocId>> {
+        match self.listed {
+            Some((lists, query)) if lists.lists(segment) => lists.of_query(query, segment),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
 
 thread_local! {
     static PASSED: Cell<u64> = const { Cell::new(0) };
@@ -152,6 +181,7 @@ pub(super) fn walk(
     weight: &dyn Weight,
     ranges: Option<&Ranges>,
     request: &Request,
+    leads: Leads<'_>,
     mut visit: impl FnMut(DocAddress, Score) -> Result<()>,
 ) -> Result<bool> {
     struct Restore(u64, u64, u64);
@@ -173,15 +203,20 @@ pub(super) fn walk(
         ROOM.set(room(request));
     };
     let every = [(0, TERMINATED)];
+    let runs_of = |segment: &SegmentId| -> &[(DocId, DocId)] {
+        match ranges {
+            Some(ranges) => ranges.runs(segment),
+            None => &every,
+        }
+    };
     let mut outside = false;
     let mut seen = 0usize;
     let mut charged = 0usize;
+    let mut unwalked = vec![0; searcher.segment_readers().len()];
+    let mut cut = false;
     'segments: {
         for (ord, reader) in searcher.segment_readers().iter().enumerate() {
-            let runs: &[(DocId, DocId)] = match ranges {
-                Some(ranges) => ranges.runs(&reader.segment_id()),
-                None => &every,
-            };
+            let runs = runs_of(&reader.segment_id());
             if runs.is_empty() {
                 outside = true;
                 continue;
@@ -200,6 +235,8 @@ pub(super) fn walk(
                         charge(seen - charged);
                         charged = seen;
                         if request.spent() {
+                            unwalked[ord] = doc;
+                            cut = true;
                             break 'segments;
                         }
                     }
@@ -213,9 +250,40 @@ pub(super) fn walk(
             if doc != TERMINATED {
                 outside = true;
             }
+            unwalked[ord] = TERMINATED;
         }
     }
     charge(seen - charged);
+    if cut {
+        for (ord, reader) in searcher.segment_readers().iter().enumerate() {
+            let runs = runs_of(&reader.segment_id());
+            let leads = leads.documents(reader)?;
+            if leads.is_empty() {
+                continue;
+            }
+            PASSED.set(0);
+            ROOM.set(LEAD_ROOM);
+            let alive = reader.alive_bitset();
+            let mut scorer = weight.scorer(reader, 1.0)?;
+            let mut doc = scorer.doc();
+            for &lead in leads.iter().filter(|lead| {
+                **lead >= unwalked[ord]
+                    && runs
+                        .get(runs.partition_point(|(_, end)| end <= *lead))
+                        .is_some_and(|(start, _)| start <= *lead)
+            }) {
+                if doc < lead {
+                    doc = scorer.seek(lead);
+                }
+                if doc == TERMINATED {
+                    break;
+                }
+                if doc == lead && alive.is_none_or(|alive| alive.is_alive(doc)) {
+                    visit(DocAddress::new(ord as u32, doc), scorer.score())?;
+                }
+            }
+        }
+    }
     Ok(outside)
 }
 

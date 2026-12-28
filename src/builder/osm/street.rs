@@ -228,6 +228,103 @@ fn join(mut members: Vec<(StreetRecord, &[[f64; 2]])>) -> StreetRecord {
     street
 }
 
+const SHAPE_WITHIN_M: f64 = 0.9;
+const SHAPE_SCALE: f64 = 1_000_000.0;
+
+pub(crate) fn settle_shape(street: &mut StreetRecord) {
+    let parts = line_parts(&street.geometry)
+        .into_iter()
+        .flatten()
+        .map(|part| {
+            part.iter()
+                .filter_map(|position| match position.as_slice() {
+                    [lon, lat, ..] if lon.is_finite() && lat.is_finite() => Some([*lon, *lat]),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|part| part.len() >= 2)
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return;
+    }
+    let parts = end_to_end(parts);
+    let rounded = |value: f64| (value * SHAPE_SCALE).round() / SHAPE_SCALE;
+    street.geometry = line_geometry(
+        parts
+            .iter()
+            .map(|part| {
+                let mut kept = vec![false; part.len()];
+                kept[0] = true;
+                kept[part.len() - 1] = true;
+                keep_bends(part, &mut kept);
+                let mut points = Vec::<[f64; 2]>::new();
+                for ([lon, lat], _) in part.iter().zip(&kept).filter(|(_, kept)| **kept) {
+                    let point = [rounded(*lon), rounded(*lat)];
+                    if points.last() != Some(&point) {
+                        points.push(point);
+                    }
+                }
+                if points.len() == 1 {
+                    points.push(points[0]);
+                }
+                points
+                    .into_iter()
+                    .map(|point| point.to_vec().into())
+                    .collect()
+            })
+            .collect(),
+    );
+}
+
+fn end_to_end(parts: Vec<Vec<[f64; 2]>>) -> Vec<Vec<[f64; 2]>> {
+    let same =
+        |left: &[f64; 2], right: &[f64; 2]| left.map(f64::to_bits) == right.map(f64::to_bits);
+    let mut joined = Vec::<Vec<[f64; 2]>>::with_capacity(parts.len());
+    for part in parts {
+        match joined.last_mut() {
+            Some(line) if same(&line[line.len() - 1], &part[0]) => {
+                line.extend(part.into_iter().skip(1));
+            }
+            _ => joined.push(part),
+        }
+    }
+    joined
+}
+
+fn keep_bends(part: &[[f64; 2]], kept: &mut [bool]) {
+    let mut spans = vec![(0, part.len() - 1)];
+    while let Some((first, last)) = spans.pop() {
+        let [from, to] = [part[first], part[last]];
+        let east = METRES_PER_DEGREE * from[1].to_radians().cos();
+        let metres = |point: [f64; 2]| {
+            [
+                (point[0] - from[0]) * east,
+                (point[1] - from[1]) * METRES_PER_DEGREE,
+            ]
+        };
+        let along = metres(to);
+        let length = along[0].hypot(along[1]);
+        let off = |point: [f64; 2]| {
+            let [x, y] = metres(point);
+            if length == 0.0 {
+                return x.hypot(y);
+            }
+            let reach = ((x * along[0] + y * along[1]) / (length * length)).clamp(0.0, 1.0);
+            (x - reach * along[0]).hypot(y - reach * along[1])
+        };
+        let furthest = (first + 1..last)
+            .map(|index| (index, off(part[index])))
+            .max_by(|left, right| left.1.total_cmp(&right.1));
+        if let Some((index, distance)) = furthest
+            && distance > SHAPE_WITHIN_M
+        {
+            kept[index] = true;
+            spans.extend([(first, index), (index, last)]);
+        }
+    }
+}
+
 pub(crate) fn is_settlement(place_type: &str) -> bool {
     matches!(
         place_type,
@@ -275,6 +372,59 @@ mod tests {
             other => panic!("expected LineString, got {}", other.type_name()),
         }
         assert_eq!(out.report.accepted.street_segments, 1);
+    }
+
+    #[test]
+    fn a_street_shape_keeps_its_ends_and_every_bend_over_a_metre() {
+        let mut out = Emitted::default();
+        emit_street(
+            99,
+            &street_tags(&tags()),
+            Some(&[(10.0, 50.0), (10.001, 50.0)]),
+            &mut out,
+        );
+        let Some(Record::Street(mut street)) = out.records.pop() else {
+            panic!("expected a street record");
+        };
+        let line = |points: &[[f64; 2]]| points.iter().map(|point| point.to_vec().into()).collect();
+        street.geometry = line_geometry(vec![
+            line(&[
+                [10.0, 50.0],
+                [10.000_5, 50.000_005],
+                [10.001, 50.0],
+                [10.001_5, 50.000_02],
+                [10.002, 50.0],
+            ]),
+            line(&[[10.002, 50.0], [10.002, 50.001]]),
+            line(&[[10.1, 50.1], [10.100_000_04, 50.1]]),
+            line(&[[10.3, 50.1], [10.1, 50.1]]),
+        ]);
+        settle_shape(&mut street);
+        let GeometryValue::MultiLineString { coordinates } = &street.geometry.value else {
+            panic!("expected three parts");
+        };
+        let parts = coordinates
+            .iter()
+            .map(|part| {
+                part.iter()
+                    .map(|position| [position[0], position[1]])
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parts,
+            [
+                vec![
+                    [10.0, 50.0],
+                    [10.001, 50.0],
+                    [10.001_5, 50.000_02],
+                    [10.002, 50.0],
+                    [10.002, 50.001],
+                ],
+                vec![[10.1, 50.1], [10.1, 50.1]],
+                vec![[10.3, 50.1], [10.1, 50.1]],
+            ]
+        );
     }
 
     #[test]

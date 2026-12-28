@@ -115,6 +115,7 @@ impl List {
         min.wrapping_add(bits_at(data, bit, width).unwrap_or_default())
     }
 
+    #[cfg(test)]
     pub(super) fn values(self, data: &[u8]) -> impl Iterator<Item = u32> + '_ {
         (0..self.len).map(move |index| self.get(data, index))
     }

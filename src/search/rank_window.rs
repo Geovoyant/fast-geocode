@@ -85,9 +85,10 @@ impl<'a> super::documents::Documents<'a> {
             &searcher,
         ))?;
         let keys = rank.keys();
+        let leads = top::Leads::of(self.queries.best_first, query);
         if !(ranking.near_first || ranking.fame_first) {
             let top_docs =
-                rank.plain_documents(weight.as_ref(), &keys, window, HELD_SCORES, request)?;
+                rank.plain_documents(weight.as_ref(), &keys, window, HELD_SCORES, request, leads)?;
             return rank.rank_documents(top_docs, limit, accept);
         }
         let mut collect = |ranges: Option<&near::Ranges>| -> Result<_> {
@@ -97,6 +98,7 @@ impl<'a> super::documents::Documents<'a> {
                 weight.as_ref(),
                 ranges,
                 request,
+                leads,
                 |address, score| ranked.offer(address, score),
             )?;
             let hits = rank.rank_documents(ranked.into_sorted(), limit, accept)?;
@@ -134,6 +136,7 @@ impl RankWindow<'_> {
         window: usize,
         held_scores: usize,
         request: &Request,
+        leads: top::Leads<'_>,
     ) -> Result<Vec<(RankKey, DocAddress)>> {
         let tie = |scored: &[(Score, DocAddress)], window: usize| {
             scored.len() >= window && window > 1 && scored[window - 1].0 == scored[window - 2].0
@@ -142,20 +145,27 @@ impl RankWindow<'_> {
         let mut ranked = top::Ranked::new(keys, self.searcher, window);
         let mut held = Vec::new();
         let mut streaming = false;
-        top::walk(self.searcher, weight, None, request, |address, score| {
-            scored.offer(score, address);
-            if streaming {
-                return ranked.offer(address, score);
-            }
-            held.push((score, address));
-            if held.len() >= held_scores {
-                for (score, address) in std::mem::take(&mut held) {
-                    ranked.offer(address, score)?;
+        top::walk(
+            self.searcher,
+            weight,
+            None,
+            request,
+            leads,
+            |address, score| {
+                scored.offer(score, address);
+                if streaming {
+                    return ranked.offer(address, score);
                 }
-                streaming = true;
-            }
-            Ok(())
-        })?;
+                held.push((score, address));
+                if held.len() >= held_scores {
+                    for (score, address) in std::mem::take(&mut held) {
+                        ranked.offer(address, score)?;
+                    }
+                    streaming = true;
+                }
+                Ok(())
+            },
+        )?;
         let mut scored = scored.into_sorted();
         if !tie(&scored, window) {
             scored.truncate(window);
@@ -740,7 +750,7 @@ impl SegmentFocus {
 
 pub(super) struct RankKeys<'a> {
     pub(super) ranking: &'a Ranking,
-    columns: &'a HashMap<SegmentId, SegmentColumns>,
+    pub(super) columns: &'a HashMap<SegmentId, SegmentColumns>,
 }
 
 pub(super) struct SegmentRankKeys {
@@ -1189,6 +1199,7 @@ mod tests {
                 window,
                 held_scores,
                 &Request::new(Budget::UNLIMITED),
+                top::Leads::NONE,
             );
         }
         let mut ranked = top::Ranked::new(&keys, &held, window);
@@ -1197,6 +1208,7 @@ mod tests {
             weight.as_ref(),
             None,
             &Request::new(Budget::UNLIMITED),
+            top::Leads::NONE,
             |address, score| ranked.offer(address, score),
         )?;
         Ok(ranked.into_sorted())

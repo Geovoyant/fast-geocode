@@ -754,6 +754,38 @@ Rejected.
 - **A 300 ms budget per call.** A loaded machine cut readings an idle one searched, so answers changed with load (7 known-issues verdicts and 12 of 7,983 register tops), and nested calls each started a fresh budget.
 - **One search count shared by the retries.** The main search spends its 16 searches on a query that only a retry reading answers, so the row retry of a number written with its block was lost; it is shared once the retries become readings.
 
+### A walk the budget cut goes on from each word's best documents
+
+Where. `BestFirst` and `add_to` in `src/search/best_first.rs`, `Leads` and `walk` in `src/search/top.rs`, and `query_terms` on the queries in `src/search`.
+
+A walk reads matches in map order, so when the budget stops it the documents it never reached are the ones late in the map, however good they are.
+The Pack therefore keeps, for every word and half-typed beginning of the text index that at least `LISTED_FROM` (4,096) documents hold, the `LIST_LEN` (256) documents that rank best by text and the 256 that rank best by fame, in the `best_first` section.
+Each list is kept best first, so its beginning is the best of both orders.
+A walk the budget cut takes the beginning of the list of each word of its query, `LISTED_LEADS` (2,048) documents shared between the lists, adds every document of the query's words that are too rare to have a list, rarest word first up to `RARE_LEADS` (4,096) documents, and tries each one past where it stopped against the whole query.
+The two limits bound what a cut walk does past its budget, whatever the number of words in the query.
+The query, with its country, area, layer and box filters, still decides what matches, so a list only ever adds candidates.
+A walk that finishes inside the budget never reads the lists, so its answer is the one it gave without them.
+The lists are built from the sealed text index a batch of 1,024 words at a time, so the memory they take does not grow with the Pack.
+A search of several words that are all common can still miss its best document, because that document need not be among the best of any one of its words.
+Area words are served from their own postings and have no lists.
+
+Rejected.
+
+- **Raise the budget.** The time a request may take grows with it, and a planet Pack holds words far past any budget that answers in time.
+- **Lists by reach cell, as the famed place lists have.** They hold records of places, and a walk needs documents of every layer under the words the text index holds.
+- **Stop at the lists when they are full.** A filter can reject every listed document, so the walk stays the source and the lists only add to it.
+- **Try every listed document of every word.** A misspelt word reads as dozens of words, and trying up to 16,384 documents lengthened the slowest address searches on an Argentina Pack by about a fifth for 5 fewer differences in 6,005.
+- **Lists of 64.** With the budget lowered to 5,000 on an Argentina Pack, 14 of 6,005 completions still differed from an unlimited walk, against 8 with 256.
+
+Evidence.
+
+All 12,010 searches made of every beginning of the Argentina country searches, on `/autocomplete` and `/geocode`, were run with the budget lowered to 5,000 and to 20,000 documents and compared with an unlimited walk.
+At 5,000 the first answer differed for 24 of 6,005 completions without the lists and 8 with them, and for 329 of 6,005 address searches without them and 155 with them.
+At 20,000 it differed for 13 and 4 completions, and for 185 and 89 address searches.
+4 address searches at 5,000 answered as the unlimited walk did without the lists and differently with them.
+At the full budget 27 of the 12,010 answers changed, all of them searches the budget cut: the first answer became the unlimited walk's in 6 and left it in none.
+The section takes 1.5 MB of a 334 MB Pack.
+
 ### Search keys use the Latin-ASCII table, and exact keys keep accents
 
 Where. `search_key`, `exact_key`, `split` and `replaced_characters` in `src/util/fold.rs`.
@@ -2579,24 +2611,90 @@ The Argentina OSM extract on a file system that takes 0.7 ms over each read, one
 
 Searches unlike those before the restart gain less.
 
-### Where a candidate is and which record it stands for are one row of 18 bytes
+### Where a candidate is and which record it stands for are one row, packed by block
 
 Where. `src/pack/candidates.rs`; `Blocks` in `src/search/near.rs`.
 
 A search looks at many documents and asks each where it is and which record it stands for.
 Tantivy keeps those as five columns in five parts of its file, so a document no search has touched costs five reads.
 The build writes them side by side, once the merged index has its final order, and drops the columns.
-A row holds the west and south sides in full and the width and height in 24 bits each; the few places wider than 1.6 degrees keep their sides in a table of their own.
+Documents are in map order, so the 1,024 of a block lie near each other and stand for records near each other.
+A block states its west and south sides and its first record once, and each row holds what it adds to them, its width, its height and its record, in as many bits as the largest of the block needs.
+Every row of a block has the same size, so a row is found by its number without reading the rows before it.
+The few places wider than 1.6 degrees keep their sides in a table of their own.
 The box around each 1,024 documents is written too, so the server does not read every document to start.
 
 Rejected.
 
 - **Put every ranking value in the row.** At 24 bytes a row it made the Argentina Pack 7 percent larger, and the seven other values caused 6 percent of the waits on those columns.
 - **Keep the columns and store only the boxes.** That gives the faster start, and leaves the five columns behind 74 percent of the waits in a search.
+- **A row of 18 bytes with every side in full.** It took 37.4 MB of an Argentina Pack where the packed rows take 23.6 MB, and 8.0 MB of a Denmark Pack where they take 5.3 MB.
+- **A general compressor over the rows.** It reaches the same size on Denmark and a row could no longer be read without the rows before it.
 
 Evidence.
 
-On Argentina the Pack goes from 317.6 MB to 332.5 MB, because Tantivy packs the four sides into fewer bits than the row does, and reads per search from 83 to 66.
+Against the five columns, the Argentina Pack went from 317.6 MB to 332.5 MB with rows of 18 bytes, and reads per search from 83 to 66.
+Packed by block the rows take 11.4 bytes a document: 23.6 MB in place of 37.4 MB on Argentina and 5.3 MB in place of 8.0 MB on Denmark.
+12,010 Argentina searches and 11,048 Denmark searches answer the same from either.
+
+### A place's long cell list is stored as runs
+
+Where. `encode_cells` and `Cells` in `src/search/structured/places.rs`.
+
+A place covers a patch of the grid, so the cells of one row follow each other without a gap.
+A list of more than four cells is stored as the first and last cell of each run, and a cell is looked up by halving over the runs.
+A list of four or fewer keeps each cell, since a run costs two.
+
+Rejected.
+
+- **Every cell as its own value, packed by block.** It took 2.1 MB of a Denmark Pack where the runs take 0.6 MB.
+- **A general compressor over the lists.** It reaches a similar size, and a lookup would unpack a list it now reads at a few places.
+
+Evidence.
+
+The cells go from 2.15 MB to 0.58 MB on Denmark and from 3.63 MB to 1.96 MB on Argentina, and the searches of both answer the same.
+
+### Equal prefix lists are stored once
+
+Where. `write` in `src/search/prefix_lists.rs`.
+
+A longer prefix in the same cell often lists the same records as the shorter one, and a prefix lists the same records in the cells of several levels.
+The build remembers the last lists it wrote in a table of 65,536 places, and a key whose list is already there points at it.
+The table is a fixed size, so the build's memory does not grow with the Pack, and a list the table has forgotten is written again.
+
+Rejected.
+
+- **Remember every list written.** The table would grow with the Pack, which a build on a small machine cannot afford.
+- **A general compressor over the lists.** A lookup would unpack a block to read at most 32 records.
+
+Evidence.
+
+The lists go from 3.86 MB to 2.39 MB on Denmark and from 6.41 MB to 3.78 MB on Argentina.
+A reader follows a key to its list as before, so nothing a search reads has changed.
+
+### A street's shape is stored to within a metre
+
+Where. `settle_shape` in `src/builder/osm/street.rs`; `put_line` in `src/pack/record_store.rs`.
+
+A street is drawn, measured against and snapped to, and none of those needs the centimetres a mapper's nodes carry.
+Once its ways are joined, a way that starts where the one before it ends goes on as the same line, each line drops every point that lies within 0.9 m of the line through the points kept, and the points kept are rounded to a millionth of a degree, about 0.1 m.
+The two ends of every line are kept, so streets still meet where they met.
+The record store writes a line in steps of a millionth of a degree when every point of it allows, and in full otherwise, so a line from any other source is stored as it came.
+An interpolation line keeps every point, because house numbers are placed along it.
+
+Rejected.
+
+- **A tolerance over a metre.** The saving grows slowly past a metre and a reverse search would begin to name the wrong side of a narrow junction.
+- **Round the points and keep them all.** Most of the saving is in the points a straight road does not need.
+- **Join every two ways that share an end, in any order.** A street standing in for a house number is placed halfway along its line in stored order, and reordering moved that point by hundreds of metres on a Denmark Pack and changed which namesake streets an answer kept.
+- **Simplify when the record is stored.** The spatial index is built from the stored line, and a shape decided before any of them is the same in every part of the Pack.
+
+Evidence.
+
+The records go from 42.6 MB to 36.7 MB on Denmark and from 104.5 MB to 95.2 MB on Argentina.
+Of 18,410 Argentina requests, 12,196 answer byte for byte the same and 6,187 differ only in a box or a point that moved less than a metre.
+The other 27 are reverse searches where two streets lay within a metre of the same distance and changed places, or a street lay within a metre of the 30 m limit, and searches where the point halfway along a long street moved by up to 2 m.
+On Denmark 32 of 17,448 differ by more than a metre, and the point a reverse search snaps to moved by up to 14 m along the same street.
 
 ### A Pack's checksums are checked on publish and on request, never on open
 

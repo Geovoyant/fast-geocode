@@ -145,6 +145,8 @@ mod tests {
             let mut street = street_at("osm:way:31", "Elm Street", [-80.0, 44.0]);
             street.locality = Some("Shelbyville".to_string());
             writer.add(&street.into(), None).expect("street");
+            let last = street_at("osm:way:41", "Main Street", [-70.0, 60.0]);
+            writer.add(&last.into(), None).expect("street");
         })
     });
 
@@ -201,6 +203,53 @@ mod tests {
             "{}",
             unbounded.walked()
         );
+    }
+
+    #[test]
+    fn a_search_cut_by_the_budget_still_finds_the_best_document_late_in_map_order() {
+        let cut = Budget {
+            walked: 10_000,
+            ..Budget::DEFAULT
+        };
+        for budget in [Budget::UNLIMITED, cut] {
+            let searcher = searcher().with_budget(budget);
+            for typed in ["Main Str", "Mai"] {
+                let completed = searcher
+                    .autocomplete_text(&TextAutocompleteOptions::new(typed, 1))
+                    .expect("autocomplete");
+                assert_eq!(hit_ids(&completed), ["osm:way:41"], "{typed} {budget:?}");
+            }
+            let boxed = |min: [f64; 2], max: [f64; 2]| TextAutocompleteOptions {
+                bbox: Some(BoundingBox {
+                    min_lon: min[0],
+                    min_lat: min[1],
+                    max_lon: max[0],
+                    max_lat: max[1],
+                }),
+                ..TextAutocompleteOptions::new("Main Str", 5)
+            };
+            let around_the_street = searcher
+                .autocomplete_text(&boxed([-71.0, 59.0], [-69.0, 61.0]))
+                .expect("autocomplete");
+            assert_eq!(hit_ids(&around_the_street), ["osm:way:41"], "{budget:?}");
+            let houses_only = [
+                boxed([-80.0, 29.0], [-73.0, 45.0]),
+                TextAutocompleteOptions {
+                    layer: Some("address".to_string()),
+                    ..TextAutocompleteOptions::new("Main Str", 5)
+                },
+            ];
+            for options in houses_only {
+                let completed = searcher.autocomplete_text(&options).expect("autocomplete");
+                assert_eq!(completed.len(), 5, "{options:?} {budget:?}");
+                assert!(
+                    hit_ids(&completed)
+                        .iter()
+                        .all(|id| id.starts_with("osm:node:")),
+                    "{options:?} {budget:?}"
+                );
+            }
+        }
     }
 
     const OUTSIDE_HOUSES: usize = 20_000;
@@ -299,10 +348,17 @@ mod tests {
                 ..Budget::DEFAULT
             });
             let mut found = 0;
-            top::walk(&tantivy, weight.as_ref(), None, &request, |_, _| {
-                found += 1;
-                Ok(())
-            })
+            top::walk(
+                &tantivy,
+                weight.as_ref(),
+                None,
+                &request,
+                top::Leads::NONE,
+                |_, _| {
+                    found += 1;
+                    Ok(())
+                },
+            )
             .expect("walk");
             assert!(
                 request.spent() && request.walked() <= 2_000 + 4_096,

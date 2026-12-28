@@ -22,7 +22,7 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 use self::{
     by_cell::{CellStreets, CellStreetsWriter},
     packed::{List, encode_list},
-    places::{PlaceTable, PlaceTableWriter, encode_cells},
+    places::{Cells, PlaceTable, PlaceTableWriter, encode_cells},
 };
 use crate::{
     container::{Bytes, Container},
@@ -60,7 +60,7 @@ pub(crate) const SECTIONS: [(&str, &str); 7] = [
     ("gazetteer/cells", PLACE_CELLS_FILE),
     ("streets/by_cell", CELL_STREET_FILE),
 ];
-const SECTION_VERSION: u32 = 2;
+const SECTION_VERSION: u32 = 3;
 const LENGTH_BITS: u32 = 24;
 pub(crate) const PLACE_CELLS: usize = 4096;
 pub(crate) const AREA_CELLS: usize = 1024;
@@ -207,7 +207,7 @@ impl StreetList {
 pub(crate) struct Place {
     pub(crate) country: String,
     pub(crate) extent: [i32; 4],
-    cells: Option<List>,
+    cells: Option<Cells>,
 }
 
 impl Place {
@@ -322,19 +322,7 @@ impl StructuredIndex {
             let [west, south, east, north] = place.extent;
             return (west..=east).contains(&lon) && (south..=north).contains(&lat);
         };
-        let at = |index: usize| cells.get(&self.place_cells, index);
-        neighbours(cell).any(|near| {
-            let (mut low, mut high) = (0, cells.len());
-            while low < high {
-                let middle = (low + high) / 2;
-                match at(middle).cmp(&near) {
-                    std::cmp::Ordering::Less => low = middle + 1,
-                    std::cmp::Ordering::Greater => high = middle,
-                    std::cmp::Ordering::Equal => return true,
-                }
-            }
-            false
-        })
+        neighbours(cell).any(|near| cells.holds(&self.place_cells, near))
     }
 
     pub(crate) fn streets_in(&self, cells: &[u32], countries: &[String]) -> Vec<String> {

@@ -8,6 +8,7 @@ use std::{
 };
 
 use fst::{Map, MapBuilder};
+use xxhash_rust::xxh3::xxh3_64;
 
 use super::{
     autocomplete_query_tokens,
@@ -33,6 +34,7 @@ const LABEL: &str = "prefix-lists";
 
 pub(crate) const PREFIX_CHARS: usize = 4;
 const LIST_LEN: usize = 32;
+const WRITTEN_KEPT: usize = 1 << 16;
 const CELL_REACHES: f64 = 2.0;
 const WORLD: usize = REACH_BANDS_M.len();
 const TWINS: usize = 8;
@@ -326,6 +328,12 @@ fn block_entries(pack: &pack::Reader, twins: &Twins, block: u64) -> Result<Vec<L
     Ok(entries)
 }
 
+#[derive(Clone)]
+struct Written {
+    at: u64,
+    bytes: Vec<u8>,
+}
+
 fn write(
     scratch: &Arc<Scratch>,
     listed: impl Iterator<Item = Result<Listed>>,
@@ -339,15 +347,26 @@ fn write(
     let mut at = 0u64;
     let mut held: Option<(Key, Vec<RowIndex>)> = None;
     let mut bytes = Vec::new();
+    let mut written = vec![None::<Written>; WRITTEN_KEPT];
     let mut flush = |key: Key, records: &[RowIndex]| -> Result<()> {
-        keys.insert(key, at)?;
         bytes.clear();
         put_u64(&mut bytes, records.len() as u64);
         for record in records {
             put_u64(&mut bytes, *record);
         }
-        lists.write_all(&bytes)?;
-        at += bytes.len() as u64;
+        let slot = &mut written[(xxh3_64(&bytes) % WRITTEN_KEPT as u64) as usize];
+        match slot {
+            Some(same) if same.bytes == bytes => keys.insert(key, same.at)?,
+            _ => {
+                keys.insert(key, at)?;
+                lists.write_all(&bytes)?;
+                *slot = Some(Written {
+                    at,
+                    bytes: bytes.clone(),
+                });
+                at += bytes.len() as u64;
+            }
+        }
         Ok(())
     };
     for entry in listed {
@@ -368,13 +387,51 @@ fn write(
     if let Some((key, records)) = held {
         flush(key, &records)?;
     }
+    keyed_section(
+        scratch,
+        LABEL,
+        "prefix-lists.section",
+        keys,
+        &flushed(lists)?,
+    )
+}
+
+pub(super) fn keyed_section(
+    scratch: &Arc<Scratch>,
+    label: &str,
+    name: &str,
+    keys: MapBuilder<BufWriter<ScratchFile>>,
+    lists: &ScratchFile,
+) -> Result<ScratchFile> {
     let keys = flushed(keys.into_inner()?)?;
-    let lists = flushed(lists)?;
-    let mut section = BufWriter::new(ScratchFile::create(scratch, LABEL, "prefix-lists.section")?);
+    let mut section = BufWriter::new(ScratchFile::create(scratch, label, name)?);
     section.write_all(&keys.bytes().to_le_bytes())?;
     io::copy(&mut File::open(keys.path())?, &mut section)?;
     io::copy(&mut File::open(lists.path())?, &mut section)?;
     flushed(section)
+}
+
+pub(super) fn keyed_parts(bytes: &Bytes, section: &str) -> Result<(Map<Bytes>, Bytes)> {
+    let corrupt = |detail: String| Error::Inconsistent(format!("{section} {detail}"));
+    let keys_len = read_u64_le(bytes, 0).ok_or_else(|| {
+        corrupt(format!(
+            "is {} bytes, too few to hold its size",
+            bytes.len()
+        ))
+    })?;
+    let keys_end = usize::try_from(keys_len)
+        .ok()
+        .and_then(|len| len.checked_add(8))
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(|| {
+            corrupt(format!(
+                "says its keys take {keys_len} bytes, more than its {} bytes can hold",
+                bytes.len()
+            ))
+        })?;
+    let keys = Map::new(bytes.slice(8..keys_end))
+        .map_err(|error| corrupt(format!("has unreadable keys, {error}")))?;
+    Ok((keys, bytes.slice(keys_end..bytes.len())))
 }
 
 pub struct PrefixLists {
@@ -398,28 +455,10 @@ impl PrefixLists {
             return Ok(None);
         }
         let bytes = container.section(SECTION, VERSION)?;
-        let corrupt = |detail: String| Error::Inconsistent(format!("{SECTION} {detail}"));
-        let keys_len = read_u64_le(&bytes, 0).ok_or_else(|| {
-            corrupt(format!(
-                "is {} bytes, too few to hold its size",
-                bytes.len()
-            ))
-        })?;
-        let keys_end = usize::try_from(keys_len)
-            .ok()
-            .and_then(|len| len.checked_add(8))
-            .filter(|end| *end <= bytes.len())
-            .ok_or_else(|| {
-                corrupt(format!(
-                    "says its keys take {keys_len} bytes, more than its {} bytes can hold",
-                    bytes.len()
-                ))
-            })?;
-        let keys = Map::new(bytes.slice(8..keys_end))
-            .map_err(|error| corrupt(format!("has unreadable keys, {error}")))?;
+        let (keys, lists) = keyed_parts(&bytes, SECTION)?;
         Ok(Some(Self {
             keys,
-            lists: bytes.slice(keys_end..bytes.len()),
+            lists,
             records,
         }))
     }

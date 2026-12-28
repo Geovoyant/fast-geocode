@@ -2653,6 +2653,7 @@ impl<'a> Run<'a> {
         crate::ids::add_to(sealed, &scratch, &self.memory, self.budget)?;
         crate::search::prefix_lists::add_to(sealed, &scratch, &self.memory, self.budget)?;
         crate::search::famed::add_to(sealed, &scratch, &self.memory, self.budget)?;
+        crate::search::best_first::add_to(sealed, &scratch)?;
         if self
             .build
             .report
@@ -3635,6 +3636,7 @@ fn join_streets(
                         .into_iter()
                         .map(move |mut street| {
                             street.locality.clone_from(&named);
+                            street::settle_shape(&mut street);
                             street
                         })
                 })
@@ -6970,13 +6972,14 @@ mod tests {
         let formats = section_formats(&TOWN.pack());
         let expected = [
             ("areas/*", 3),
-            ("candidates/*", 1),
+            ("best_first", 1),
+            ("candidates/*", 2),
             ("context/*", 1),
             ("context/*", 4),
             ("country_codes", 1),
             ("default_languages", 1),
             ("extents", 1),
-            ("gazetteer/*", 2),
+            ("gazetteer/*", 3),
             ("language_names", 1),
             ("manifest", 1),
             ("parse/*", 4),
@@ -6991,9 +6994,9 @@ mod tests {
             ("places/*", 1),
             ("plate_codes", 1),
             ("postcode_addresses", 1),
-            ("records/*", 18),
+            ("records/*", 19),
             ("spatial/*", 4),
-            ("streets/*", 2),
+            ("streets/*", 3),
             ("subdivision_codes", 1),
             ("text/*", 18),
             ("text_context/*", 1),
@@ -7001,7 +7004,7 @@ mod tests {
         .map(|(name, version)| (name.to_string(), version));
         assert_eq!(
             (crate::pack::PACK_SCHEMA_VERSION, formats),
-            (14, expected.to_vec())
+            (15, expected.to_vec())
         );
     }
 
@@ -7407,9 +7410,9 @@ mod tests {
         assert_eq!(
             streets,
             vec![
-                street("osm:way:6700", "Ponsonby Road, Auckland", "MultiLineString"),
+                street("osm:way:6700", "Ponsonby Road, Auckland", "LineString"),
                 street("osm:way:6703", "Ponsonby Road, Auckland", "LineString"),
-                street("osm:way:6710", "Main Street, Kingston", "MultiLineString"),
+                street("osm:way:6710", "Main Street, Kingston", "LineString"),
             ],
             "a street in a local board is named by its district, one in a town by the town"
         );
@@ -7439,7 +7442,7 @@ mod tests {
         let expected = [
             geometry(
                 "osm:way:6710",
-                serde_json::json!([[[60.7, 0.7], [60.701, 0.7]], [[60.701, 0.7], [60.702, 0.7]],]),
+                serde_json::json!([[60.7, 0.7], [60.702, 0.7]]),
             ),
             geometry(
                 "osm:way:6703",
@@ -7447,11 +7450,7 @@ mod tests {
             ),
             geometry(
                 "osm:way:6700",
-                serde_json::json!([
-                    [[60.2, 0.2], [60.201, 0.2]],
-                    [[60.201, 0.2], [60.202, 0.2]],
-                    [[60.202, 0.2], [60.203, 0.2005]],
-                ]),
+                serde_json::json!([[60.2, 0.2], [60.202, 0.2], [60.203, 0.2005]]),
             ),
         ];
         let streets = reader

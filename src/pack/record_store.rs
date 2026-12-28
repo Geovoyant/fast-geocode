@@ -64,7 +64,7 @@ pub const SECTION_DATASETS: &str = "records/datasets";
 const SECTION_PARCEL_DATASETS: &str = "records/parcel_datasets";
 const PARCEL_DATASETS_VERSION: u32 = 1;
 pub const SECTION_STRINGS: &str = "records/strings";
-pub const RECORDS_VERSION: u32 = 18;
+pub const RECORDS_VERSION: u32 = 19;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogueId {
@@ -93,6 +93,7 @@ const BLOCK_DISPUTED: u8 = 8;
 const TAG_LAYER_MASK: u8 = 0x0f;
 const TAG_CENTROID: u8 = 0x10;
 const TAG_LINE: u8 = 0x20;
+const LINE_STEP: i32 = 10;
 const TAG_SOURCE_SHIFT: u8 = 6;
 const POI_EXTENT: u8 = 1 << 4;
 const POI_ACCESS: u8 = 1 << 5;
@@ -1265,17 +1266,30 @@ fn read_payload(input: &mut impl Read) -> Result<Vec<u8>> {
 }
 
 fn put_line(out: &mut Vec<u8>, point: (i32, i32), parts: &[Vec<(i32, i32)>]) {
-    put_u64(out, parts.len() as u64);
+    let step = if parts
+        .iter()
+        .flatten()
+        .all(|(lon, lat)| lon % LINE_STEP == 0 && lat % LINE_STEP == 0)
+    {
+        LINE_STEP
+    } else {
+        1
+    };
+    put_u64(
+        out,
+        ((parts.len() as u64) << 1) | u64::from(step == LINE_STEP),
+    );
     for part in parts {
         put_u64(out, part.len() as u64);
     }
     let mut bits = BitWriter::new(out);
-    let mut previous = point;
+    let mut previous = (point.0.div_euclid(step), point.1.div_euclid(step));
     let (mut xs, mut ys) = (Vec::new(), Vec::new());
     for part in parts {
         xs.clear();
         ys.clear();
-        for &position in part {
+        for &(lon, lat) in part {
+            let position = (lon / step, lat / step);
             xs.push(zigzag(i64::from(position.0) - i64::from(previous.0)));
             ys.push(zigzag(i64::from(position.1) - i64::from(previous.1)));
             previous = position;
@@ -2660,7 +2674,9 @@ fn unit_ref(fields: &mut Fields<'_>) -> Result<Option<u32>> {
 
 fn line_points(header: &Header, fields: &mut Fields<'_>) -> Result<Vec<Vec<[i32; 2]>>> {
     let bytes = &mut fields.bytes;
-    let part_count = usize::try_from(get_u64(bytes)?)?;
+    let stated = get_u64(bytes)?;
+    let step = if stated & 1 == 1 { LINE_STEP } else { 1 };
+    let part_count = usize::try_from(stated >> 1)?;
     if part_count == 0 || part_count > bytes.len() {
         return Err(Error::BadGeometry(format!(
             "stored line geometry has an invalid part count {part_count}"
@@ -2679,7 +2695,11 @@ fn line_points(header: &Header, fields: &mut Fields<'_>) -> Result<Vec<Vec<[i32;
         .collect::<Result<Vec<_>>>()?;
     let mut input = BitReader::new(bytes);
     let mut parts = Vec::with_capacity(part_count);
-    let mut previous = [header.lon_e7, header.lat_e7];
+    let mut previous = [header.lon_e7, header.lat_e7].map(|side| side.div_euclid(step));
+    let stepped = |side: i32| {
+        side.checked_mul(step)
+            .ok_or(Error::Decode("coordinate delta is out of range"))
+    };
     for count in counts {
         if count as u64 * 2 > input.remaining() {
             return Err(Error::BadGeometry(format!(
@@ -2694,7 +2714,7 @@ fn line_points(header: &Header, fields: &mut Fields<'_>) -> Result<Vec<Vec<[i32;
                 add_delta(previous[0], unzigzag(x))?,
                 add_delta(previous[1], unzigzag(y))?,
             ];
-            points.push(previous);
+            points.push([stepped(previous[0])?, stepped(previous[1])?]);
         }
         parts.push(points);
     }
