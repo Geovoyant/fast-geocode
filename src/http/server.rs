@@ -1,7 +1,7 @@
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -67,7 +67,7 @@ pub(crate) struct AppState {
     jobs: Arc<JobStore>,
     limits: Limits,
     lookups: Arc<Lookups>,
-    spec: Arc<str>,
+    spec: Arc<OnceLock<String>>,
     hook_hosts: Arc<[String]>,
     public_url: Option<Arc<str>>,
     callers: Arc<CallerCache>,
@@ -131,7 +131,7 @@ impl AppState {
             here_upload_slot: Arc::new(Semaphore::new(1)),
             jobs: Arc::new(JobStore::open(jobs.to_path_buf(), limits.job_retention())?),
             lookups: Arc::new(lookups),
-            spec: openapi::document(&limits)?.into(),
+            spec: Arc::default(),
             limits,
             hook_hosts: Arc::from([]),
             public_url: None,
@@ -194,7 +194,8 @@ impl AppState {
     }
 
     pub(crate) fn spec(&self) -> &str {
-        &self.spec
+        self.spec
+            .get_or_init(|| openapi::document(&self.limits).expect("the spec serializes"))
     }
 
     pub(crate) fn batch_pool(&self) -> &ThreadPool {

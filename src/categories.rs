@@ -2,7 +2,7 @@ use std::{collections::HashSet, sync::OnceLock};
 
 use fst::{Automaton, IntoStreamer, Map, Streamer};
 
-use crate::util::fold::search_key;
+use crate::util::{fold::search_key, unpacked};
 
 #[cfg(test)]
 mod compile;
@@ -32,9 +32,9 @@ pub fn load() {
 fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
     TABLE.get_or_init(|| {
-        let packed = &include_bytes!("../catalog/categories.table.zst")[..];
-        let bytes = zstd::decode_all(packed).expect("catalog/categories.table.zst is zstd");
-        read(bytes.leak()).expect("catalog/categories.table.zst is a category table")
+        let packed = include_bytes!("../catalog/categories.table.zst");
+        let bytes = unpacked(packed).expect("catalog/categories.table.zst is one sized zstd frame");
+        read(Vec::leak(bytes)).expect("catalog/categories.table.zst is a category table")
     })
 }
 
@@ -433,12 +433,12 @@ mod tests {
         ] {
             let path = root.join(compressed);
             if std::env::var_os("OG_UPDATE_CONTRACT").is_some() {
-                let compressed = zstd::encode_all(&contents[..], 19).expect("compress");
+                let compressed = zstd::bulk::compress(&contents, 19).expect("compress");
                 std::fs::write(&path, &compressed).expect("write");
             }
             let current = std::fs::read(&path).unwrap_or_default();
             assert!(
-                zstd::decode_all(&current[..]).is_ok_and(|current| current == contents),
+                unpacked(&current).is_some_and(|current| current == contents),
                 "{} is stale; run OG_UPDATE_CONTRACT=1 cargo test the_compressed_catalogs_are_current",
                 path.display()
             );

@@ -3106,6 +3106,22 @@ The output and the audit carry each input row's own bytes, with the coordinates 
 Only the columns a lookup reads are decoded, and bytes there that are not UTF-8 become replacement characters instead of failing the row.
 Text in an encoding other than UTF-8 therefore comes out as it went in.
 
+### A server holds only what it reads
+
+Where. `unpacked` in `src/util/mod.rs`, used by `src/categories.rs`, `src/regions.rs` and `src/licences.rs`, and `spec` on `AppState` in `src/http/server.rs`.
+
+The embedded catalogs are zstd frames that state their size, so each is unpacked in one step into a buffer of that size.
+The OpenAPI document is built the first time `/openapi.json` is asked, because few servers are ever asked for it.
+
+Rejected.
+
+- **A streaming decoder.** It keeps a window of its own and grows its output by doubling, and the memory it frees stays with the process.
+- **Embed the category table unpacked.** It would add 1.3 MB, or 2.6%, to the program.
+
+Evidence.
+
+With the postcode automaton in place, a server on a Denmark Pack started with 9.7 MiB of private memory against 12.8.
+
 ### A repeated search returns its kept answer
 
 Where. `Answers` and `reuse` in `src/http/answers.rs`, laid over `/places`, `/autocomplete`, `/geocode` and `/reverse` in `native_router`.
