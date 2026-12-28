@@ -559,6 +559,10 @@ impl TextSearcher {
         other_type: bool,
         request: &Request,
     ) -> Result<Vec<TextSearchHit>> {
+        let asking = format!("{:?}", (key, filters, focus, within, other_type));
+        if let Some(named) = request.named.borrow().get(&asking) {
+            return Ok(named.clone());
+        }
         let mut named = Vec::new();
         for asked in self.asked_keys(key) {
             for (hit, _) in self.place_search(request).by_name(
@@ -580,6 +584,7 @@ impl TextSearcher {
                 }
             }
         }
+        request.named.borrow_mut().insert(asking, named.clone());
         Ok(named)
     }
 
