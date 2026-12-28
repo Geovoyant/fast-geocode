@@ -46,6 +46,9 @@ On a server where it does not fit, up to eight searches run at once per CPU, bec
 A search may run for 30 seconds, and may wait up to 10 seconds for its turn on a busy server.
 Set `--lookup-timeout-ms` to end slow searches sooner, with a [`timeout`](../responses.md) error.
 
+A server whose pack doesn't fit in memory also remembers which parts of it were in use, in a small `.hot` file beside the pack, and loads them again after a restart.
+The file holds no searches. To use it, run the server as a user that can write to the pack file and its directory.
+
 The server also keeps recent answers in memory, up to 64 MiB, so a repeated search returns at once.
 The server can start on demand on platforms such as Cloud Run or Fly Machines.
 
