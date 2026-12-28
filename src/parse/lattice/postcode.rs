@@ -1,17 +1,21 @@
-use std::sync::OnceLock;
+use std::{borrow::Cow, sync::OnceLock};
 
-use regex::{RegexSet, RegexSetBuilder};
+use icu_properties::{CodePointMapData, props::GeneralCategory};
+use regex_automata::{
+    Anchored, Input, MatchKind, PatternSet,
+    dfa::{Automaton, StartKind, dense, sparse},
+    util::syntax,
+};
 
 use super::CountryCode;
 
 const POSTCODES: &str = include_str!("data/postcodes.tsv");
 pub const MAX_TOKENS: usize = 3;
-const DFA_CACHE_BYTES: usize = 8 << 20;
 
 #[derive(Debug)]
 pub struct Table {
     countries: Vec<CountryCode>,
-    patterns: RegexSet,
+    patterns: sparse::DFA<Vec<u8>>,
 }
 
 impl Table {
@@ -27,29 +31,62 @@ impl Table {
                 let (code, pattern) = line.split_once('\t')?;
                 Some((
                     CountryCode::parse(code)?,
-                    format!("^(?i:{})$", pattern.trim()),
+                    format!("(?i:{})$", pattern.trim()),
                 ))
             })
             .unzip();
+        let patterns = dense::Builder::new()
+            .configure(
+                dense::Config::new()
+                    .match_kind(MatchKind::All)
+                    .start_kind(StartKind::Anchored),
+            )
+            .syntax(syntax::Config::new().unicode(false).utf8(false))
+            .build_many(&patterns)
+            .expect("vendored postcode patterns compile")
+            .to_sparse()
+            .expect("vendored postcode patterns fit a sparse automaton");
         Self {
             countries,
-            patterns: RegexSetBuilder::new(patterns)
-                .dfa_size_limit(DFA_CACHE_BYTES)
-                .build()
-                .expect("vendored postcode patterns compile"),
+            patterns,
         }
     }
 
     pub fn matches(&self, text: &str) -> Vec<CountryCode> {
-        let mut countries = self
-            .patterns
-            .matches(text)
-            .into_iter()
-            .map(|index| self.countries[index])
+        let text = ascii_digits(text);
+        let mut matched = PatternSet::new(self.countries.len());
+        self.patterns
+            .try_which_overlapping_matches(
+                &Input::new(&*text).anchored(Anchored::Yes),
+                &mut matched,
+            )
+            .expect("the patterns quit on no byte and start anchored");
+        let mut countries = matched
+            .iter()
+            .map(|pattern| self.countries[pattern])
             .collect::<Vec<_>>();
         countries.sort_unstable();
         countries
     }
+}
+
+fn ascii_digits(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let is_digit = |code: &u32| categories.get32(*code) == GeneralCategory::DecimalNumber;
+    text.chars()
+        .map(|character| {
+            let code = u32::from(character);
+            if character.is_ascii() || !is_digit(&code) {
+                return character;
+            }
+            let below = (0..code).rev().take_while(is_digit).count();
+            char::from_digit((below % 10) as u32, 10).unwrap_or(character)
+        })
+        .collect::<String>()
+        .into()
 }
 
 #[cfg(test)]
@@ -85,6 +122,11 @@ mod tests {
         }
         assert!(!five.contains(&"CA".to_string()));
         assert!(table.matches("toronto").is_empty());
+        assert!(matches_country(table, "EG", "١٢٣٤٥"));
+        assert!(matches_country(table, "ES", "２８０１３"));
+        assert!(matches_country(table, "CY", "१२३४"));
+        assert!(!matches_country(table, "BL", "١٢٣٤٥"));
+        assert!(matches_country(table, "BL", "٩٧٠٠١"));
     }
 
     #[test]

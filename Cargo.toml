@@ -163,8 +163,10 @@ osmpbf = "0.3"
 # The interactive `og` interface, drawn inline below the prompt.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"], optional = true }
 rayon = "1.12"
-# Per-country postcode patterns in the parser.
 regex = "1.12"
+# Per-country postcode patterns in the parser, as one table that needs no cache
+# a thread. Already in the tree through regex, whose own sets are lazy.
+regex-automata = { version = "0.4", features = ["dfa-build", "dfa-search"] }
 # Verifies the pinned Japan chiban download using the TLS backend already in the tree.
 ring = "0.17"
 rstar = "0.13"
