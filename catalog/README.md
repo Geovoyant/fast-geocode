@@ -21,10 +21,11 @@ Each region's OpenAddresses areas come from `upstream/extract-areas.json`, never
 `update geofabrik` pins Geofabrik's extract outlines and runs `fast-geocode areas cover` to list the countries and subdivisions each outline holds in the admin areas asset.
 That step needs cargo and fetches the asset, about 2 GB, into `target/admin-areas`, or into `$OG_AREAS_CACHE` when set.
 
-`generate` and `update` also refresh `licences.json.zst`, `categories.json.zst` and `outlines.json.zst`, the compressed copies `og` embeds, so both need cargo.
+`generate` and `update` also refresh `licences.json.zst`, `categories.table.zst` and `outlines.json.zst`, the compressed files `og` embeds, so both need cargo.
+`categories.table.zst` holds the words of `categories.json` as ready-made lookup tables, which `src/categories/compile.rs` builds.
 
 Manual decisions (names, ISO codes, parents, groups) live in `curation.toml`, each with a `why`.
-After an update, resolve what it reports there, run `generate`, and commit the snapshots, `sources.lock.json`, `curation.toml`, `upstream/extract-areas.json`, the `.zst` copies and the generated files together.
+After an update, resolve what it reports there, run `generate`, and commit the snapshots, `sources.lock.json`, `curation.toml`, `upstream/extract-areas.json`, the `.zst` files and the generated files together.
 
 ## Category sources
 
