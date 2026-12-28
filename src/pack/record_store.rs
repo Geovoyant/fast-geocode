@@ -1277,7 +1277,7 @@ fn put_line(out: &mut Vec<u8>, point: (i32, i32), parts: &[Vec<(i32, i32)>]) {
     };
     put_u64(
         out,
-        (parts.len() as u64) << 1 | u64::from(step == LINE_STEP),
+        ((parts.len() as u64) << 1) | u64::from(step == LINE_STEP),
     );
     for part in parts {
         put_u64(out, part.len() as u64);

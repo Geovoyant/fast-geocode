@@ -73,7 +73,7 @@ impl Head {
         let four = |at: usize| [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
         let [low, high] = [four(0), four(4)].map(u32::from_le_bytes);
         Self {
-            at: u64::from(high) << 32 | u64::from(low),
+            at: (u64::from(high) << 32) | u64::from(low),
             lon: i32::from_le_bytes(four(8)),
             lat: i32::from_le_bytes(four(12)),
             record: u32::from_le_bytes(four(16)),
@@ -376,7 +376,7 @@ impl Columns {
             };
             places.push((place, u32::try_from(record)?));
         }
-        Block::pack(&places, held)
+        Ok(Block::pack(&places, held))
     }
 }
 
@@ -404,7 +404,7 @@ fn bits_for(largest: u64) -> u8 {
 }
 
 impl Block {
-    fn pack(places: &[(Place, u32)], held: [i32; 4]) -> Result<Self> {
+    fn pack(places: &[(Place, u32)], held: [i32; 4]) -> Self {
         let narrow = || {
             places.iter().filter_map(|(place, _)| match *place {
                 Place::Narrow {
@@ -499,7 +499,7 @@ impl Block {
         if filled > 0 {
             block.rows.push(word as u8);
         }
-        Ok(block)
+        block
     }
 }
 
