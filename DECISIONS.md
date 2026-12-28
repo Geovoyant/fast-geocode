@@ -3112,6 +3112,8 @@ Where. `Answers` and `reuse` in `src/http/answers.rs`, laid over `/places`, `/au
 
 The Pack never changes while the server runs, so the same `GET` always has the same answer.
 The server keeps the finished bytes of successful answers, keyed by the exact path and query.
+An answer is kept the second time its search is asked, because most searches are never asked again and their answers took most of the memory a busy server added.
+Which searches were asked is a fixed 256 KiB table of 32-bit marks. A search that loses its mark to another is kept one repeat later.
 It keeps at most 64 MiB, or a thirty-second of the memory available at startup if that is less.
 Kept answers sit in two halves. A full recent half becomes the older half, and an answer found in the older half moves back, so searches nobody repeats fall out.
 Failures are never kept, because a timeout or a full queue passes.
@@ -3121,11 +3123,13 @@ Rejected.
 
 - **Round `focus` so nearby callers share an answer.** At three decimals, about 100 m, the first result changed for 8 percent of 180 autocompletes of a kind of place in Argentina, and a simulation of 20,000 people searching one city shared 2 percent of answers. At four decimals it shared none.
 - **Keep the ranked records instead of the bytes.** A repeat would still pay to build and serialize the answer.
+- **Keep every answer the first time.** A server kept up to 64 MiB of answers nobody asked for again.
 - **Clear everything when full.** Popular searches would all run again at once.
 
 Evidence.
 
 On an Argentina Pack, 140 searches repeated four times took 4.23 ms of processor time each before and 0.05 ms after, with every answer the same.
+After 10 s of different searches on a Denmark Pack and 2 CPUs, the server's private memory was 40 MiB against 67 MiB with 2 clients, and 46 against 89 with 64.
 
 ## Vendor-compatible APIs
 

@@ -53,7 +53,7 @@ Requests without `session` are never dropped this way.
 A server whose pack doesn't fit in memory also remembers which parts of it were in use, in a small `.hot` file beside the pack, and loads them again after a restart.
 The file holds no searches. To use it, run the server as a user that can write to the pack file and its directory.
 
-The server also keeps recent answers in memory, up to 64 MiB, so a repeated search returns at once.
+The server also keeps the answers of repeated searches in memory, up to 64 MiB, so from its third time a search returns at once.
 The server can start on demand on platforms such as Cloud Run or Fly Machines.
 
 To update, build a new pack, swap the file and restart.
