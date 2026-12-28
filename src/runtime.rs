@@ -74,12 +74,12 @@ pub async fn serve_on(listener: TcpListener, options: ServeOptions) -> Result<()
 }
 
 async fn sweep_forever(state: AppState) {
-    let mut every = tokio::time::interval(Duration::from_secs(600));
     loop {
-        every.tick().await;
         state.jobs().sweep();
         compat::here::sweep(&state).await;
         compat::precisely::sweep(&state);
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        state.save_hot_pages().await;
     }
 }
 
@@ -102,6 +102,7 @@ pub(crate) async fn run(
     eprintln!("Shutting down, for at most {} s", budget.as_secs());
     state.jobs().cancel_running();
     stopping.cancel();
+    state.save_hot_pages().await;
     let stopped = tokio::time::timeout(budget, async {
         let served = (&mut server).await;
         state.jobs().stopped().await;

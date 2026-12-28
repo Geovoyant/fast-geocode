@@ -2460,6 +2460,37 @@ The Argentina OSM extract on a file system that takes 0.7 ms over each read, 121
 
 With 150 MB, of which the server itself holds 90 MB, neither is reliably faster.
 
+### A server whose Pack does not fit starts with the pages it last held
+
+Where. `src/pack/hot.rs`; `Container::resident_pages` in `src/container.rs`; `AppState::save_hot_pages` in `src/http/server.rs`.
+
+A restart empties the memory of a server that reads from disk, so the first searches after it wait on every page again.
+The server asks the OS which pages of the Pack are in memory with `mincore`, and writes the list beside the Pack as `pack.ogp.hot`, every 10 minutes and as it stops.
+The next start reads those pages in the background, four reads at once, up to half the available memory, and answers searches meanwhile.
+The list holds page numbers only, never what anyone searched for.
+It carries the Pack's fingerprint and its own checksum, so a list of another Pack or a damaged one is ignored.
+A list is not written while the last one is still being read, since it would then be short.
+Where the list cannot be written the server says so once and carries on.
+The kernel tells a user who neither owns nor can write the Pack that every page is in memory, and the server then writes nothing.
+
+Rejected.
+
+- **Ask for the pages with `MADV_WILLNEED`.** It is a hint, and a file system may drop it when many arrive at once. The test file system loaded 43 MB of 105 MB, and searches after a restart were no faster.
+- **Keep the searches and run them again.** That would write what people searched for to disk.
+
+Evidence.
+
+The Argentina OSM extract on a file system that takes 0.7 ms over each read, one CPU, eight addresses typed letter by letter, the same ones before and after the restart.
+
+| Memory | | Mean | Slowest 5% take over |
+|---|---|---|---|
+| 240 MB | before | 49 ms | 240 ms |
+| 240 MB | after | 6 ms | 9 ms |
+| 500 MB | before | 40 ms | 270 ms |
+| 500 MB | after | 6 ms | 10 ms |
+
+Searches unlike those before the restart gain less.
+
 ### Where a candidate is and which record it stands for are one row of 18 bytes
 
 Where. `src/pack/candidates.rs`; `Blocks` in `src/search/near.rs`.
@@ -2884,6 +2915,7 @@ Batches and jobs are not kept.
 
 Rejected.
 
+- **Round `focus` so nearby callers share an answer.** At three decimals, about 100 m, the first result changed for 8 percent of 180 autocompletes of a kind of place in Argentina, and a simulation of 20,000 people searching one city shared 2 percent of answers. At four decimals it shared none.
 - **Keep the ranked records instead of the bytes.** A repeat would still pay to build and serialize the answer.
 - **Clear everything when full.** Popular searches would all run again at once.
 

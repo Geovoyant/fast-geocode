@@ -42,6 +42,7 @@ pub mod context_postings;
 pub mod enclosing;
 #[cfg(test)]
 pub(crate) mod fixture;
+pub(crate) mod hot;
 pub mod ids;
 pub mod places;
 mod publication;

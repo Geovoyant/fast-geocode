@@ -27,7 +27,9 @@ const HEADER_BYTES: u64 = 16;
 const TRAILER_BYTES: usize = 24;
 const SECTION_ALIGN: u64 = 64;
 const WRITE_BUFFER_BYTES: usize = 4 << 20;
-const PAGE_BYTES: usize = 4096;
+pub(crate) const PAGE_BYTES: usize = 4096;
+const PAGES_PER_LOOK: usize = 65_536;
+pub(crate) const PAGES_PER_READ: u32 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SectionInfo {
@@ -241,6 +243,12 @@ impl Write for Writer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pages {
+    pub(crate) first: u32,
+    pub(crate) count: u32,
+}
+
 #[derive(Clone)]
 pub struct Container {
     ahead: Ahead,
@@ -304,6 +312,45 @@ impl Container {
                 info.len as usize,
             );
         }
+    }
+
+    pub(crate) fn resident_pages(&self) -> Result<Option<Vec<Pages>>> {
+        let mut runs = Vec::<Pages>::new();
+        let mut resident = vec![0u8; PAGES_PER_LOOK];
+        let mut page = 0u32;
+        let mut all = true;
+        for part in self.bytes.chunks(PAGES_PER_LOOK * PAGE_BYTES) {
+            let pages = part.len().div_ceil(PAGE_BYTES);
+            // SAFETY: `part` starts on a page of the live mapping, and
+            // `resident` has a byte for each of its pages.
+            let looked = unsafe {
+                libc::mincore(
+                    part.as_ptr().cast_mut().cast(),
+                    part.len(),
+                    resident.as_mut_ptr(),
+                )
+            };
+            if looked != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            for held in &resident[..pages] {
+                if held & 1 == 0 {
+                    all = false;
+                } else if let Some(run) = runs
+                    .last_mut()
+                    .filter(|run| run.first + run.count == page && run.count < PAGES_PER_READ)
+                {
+                    run.count += 1;
+                } else {
+                    runs.push(Pages {
+                        first: page,
+                        count: 1,
+                    });
+                }
+                page += 1;
+            }
+        }
+        Ok((!all).then_some(runs))
     }
 
     pub(crate) fn ahead(&self) -> Ahead {
@@ -553,6 +600,20 @@ mod tests {
             "{container_older}"
         );
         assert!(container.section("missing", 1).is_err());
+    }
+
+    #[test]
+    fn a_pack_held_whole_has_no_pages_worth_naming() {
+        let dir = TempDir::new("container-resident");
+        let path = dir.join("pack");
+        let mut writer = Writer::create(&path).expect("writer");
+        writer
+            .add("alpha", 1, &vec![7; 40 * PAGE_BYTES])
+            .expect("alpha");
+        writer.finish().expect("finish");
+        let container = Container::open(&path).expect("open");
+        prefault_ranges(&container.bytes.0, &[(0, container.bytes.len())]);
+        assert_eq!(container.resident_pages().expect("resident"), None);
     }
 
     #[test]
