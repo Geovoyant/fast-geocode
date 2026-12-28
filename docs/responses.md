@@ -159,6 +159,7 @@ Branch on `error_code`, which is one of a fixed set.
 | `unsupported_media_type` | 415 | The body was sent with the wrong `Content-Type`. | Send the type `detail` names. |
 | `busy` | 503 | The server is answering as many requests as it can, and the lookup waited 10 seconds for its turn. | Retry after the seconds in the `Retry-After` header. |
 | `timeout` | 503 | The lookup took longer than the server allows, 30 seconds unless `--lookup-timeout-ms` sets another limit. | Retry. If it keeps failing, report it with `request_id`. |
+| `superseded` | 409 | A newer `/autocomplete` request with the same `session` arrived before this one was answered. | Drop it and use the newer request's answer. |
 | `pack_outdated` | 501 | The pack was built before this feature, such as looking places up by id. | Rebuild the pack with the current og. |
 | `internal_error` | 500 | Something failed on the server. | Report it with `request_id`. |
 

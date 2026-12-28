@@ -248,6 +248,7 @@ pub(crate) struct AutocompleteParams {
     focus: Param,
     bbox: Param,
     lang: Param,
+    session: Param,
 }
 
 fn parse_layer(layer: &Param) -> Result<Option<Layer>, Problem> {
@@ -897,6 +898,15 @@ impl Scope {
                         exists. Repeats count once. A malformed code, or more \
                         than 20 distinct codes, returns `400`.",
          example = "fr,de"),
+        ("session" = Option<String>, Query,
+         description = "Any text that is the same for every request of one \
+                        search box while a user types in it, such as a random \
+                        id made when the box opens. A request still waiting \
+                        or running when the next one of its session arrives \
+                        is answered `409` instead of being searched. Without \
+                        it every request is answered.",
+         example = "b7c1f0e2",
+         max_length = 64),
     ),
     responses(
         (status = 200, description = "Suggested results, best first.",
@@ -904,6 +914,9 @@ impl Scope {
         (status = 400, description = "`q` is too long, `limit` is too large, \
                                       `focus` or `bbox` is out of range, or a \
                                       parameter is malformed.",
+         body = openapi::Problem, content_type = openapi::PROBLEM_JSON),
+        (status = 409, description = "A newer request with the same `session` \
+                                      arrived first (`superseded`).",
          body = openapi::Problem, content_type = openapi::PROBLEM_JSON),
         (status = 500, description = "Internal server error.",
          body = openapi::Problem, content_type = openapi::PROBLEM_JSON),
@@ -922,7 +935,16 @@ pub(crate) async fn autocomplete_lookup(
     state: AppState,
     params: Result<Query<AutocompleteParams>, QueryRejection>,
 ) -> Result<ForwardCollection, Problem> {
-    answered(&state, AUTOCOMPLETE, Class::Interactive, params).await
+    let Query(params) = params.map_err(malformed_parameters)?;
+    let session = bounds::parse_session(&params.session)?;
+    let request = (AUTOCOMPLETE.prepare)(&state, params)?;
+    let worker = state.clone();
+    state
+        .lookups
+        .run_latest(Class::Interactive, session, move || {
+            (AUTOCOMPLETE.answer)(&worker, request)
+        })
+        .await
 }
 
 pub(crate) type AutocompleteRequest = Named<(TextAutocompleteOptions, Option<Layer>)>;
@@ -6973,9 +6995,10 @@ pub(crate) mod router_tests {
                     ("focus", "-79,43"),
                     ("bbox", "-80,42,-78,44"),
                     ("lang", "fr,de"),
+                    ("session", "b7c1f0e2"),
                 ],
                 outcome_classes: &[&["q"]],
-                empty_is_missing: &["q", "country", "layer", "focus", "bbox", "lang"],
+                empty_is_missing: &["q", "country", "layer", "focus", "bbox", "lang", "session"],
                 expect: |_| Expect::Answer,
             },
             Rules {

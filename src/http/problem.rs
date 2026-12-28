@@ -38,6 +38,7 @@ pub(crate) enum ErrorCode {
     InternalError,
     Busy,
     Timeout,
+    Superseded,
     PackOutdated,
 }
 
@@ -57,6 +58,7 @@ impl ErrorCode {
             Self::InternalError => "internal_error",
             Self::Busy => "busy",
             Self::Timeout => "timeout",
+            Self::Superseded => "superseded",
             Self::PackOutdated => "pack_outdated",
         }
     }
@@ -225,6 +227,11 @@ impl Problem {
             "the lookup took longer than the server allows, {} ms",
             after.as_millis()
         ))
+    }
+
+    pub(crate) fn superseded() -> Self {
+        Self::new(StatusCode::CONFLICT, ErrorCode::Superseded)
+            .with_detail("a newer request of the same session replaced this one")
     }
 
     pub(crate) fn pack_outdated(detail: impl Into<String>) -> Self {

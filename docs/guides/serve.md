@@ -46,6 +46,10 @@ On a server where it does not fit, up to eight searches run at once per CPU, bec
 A search may run for 30 seconds, and may wait up to 10 seconds for its turn on a busy server.
 Set `--lookup-timeout-ms` to end slow searches sooner, with a [`timeout`](../responses.md) error.
 
+A search box that sends `/autocomplete` on every keystroke can add `session=` with an id of its own to each request.
+The server then drops a request of that session that is still waiting or running when the next one arrives, with a [`superseded`](../responses.md) error, and searches only the newest.
+Requests without `session` are never dropped this way.
+
 A server whose pack doesn't fit in memory also remembers which parts of it were in use, in a small `.hot` file beside the pack, and loads them again after a restart.
 The file holds no searches. To use it, run the server as a user that can write to the pack file and its directory.
 
