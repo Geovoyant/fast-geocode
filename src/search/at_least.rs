@@ -41,6 +41,12 @@ impl Query for AtLeast {
             required: self.required,
         }))
     }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a tantivy::Term, bool)) {
+        for clause in &self.clauses {
+            clause.query_terms(visitor);
+        }
+    }
 }
 
 struct AtLeastWeight {

@@ -20,7 +20,27 @@ pub(super) struct PhrasePrefix {
     prefix: Term,
     max_expansions: u32,
     expanded_in: Option<Field>,
-    grams: Option<Field>,
+    gram: Option<Gram>,
+}
+
+#[derive(Clone, Debug)]
+struct Gram {
+    term: Term,
+    whole: bool,
+}
+
+impl Gram {
+    fn of(grams: Field, prefix: &Term) -> Option<Self> {
+        let written = std::str::from_utf8(prefix.serialized_value_bytes()).ok()?;
+        let end = written
+            .char_indices()
+            .nth(crate::text_index::PREFIX_GRAM_CHARS)
+            .map_or(written.len(), |(at, _)| at);
+        Some(Self {
+            term: Term::from_field_text(grams, &written[..end]),
+            whole: end == written.len(),
+        })
+    }
 }
 
 impl PhrasePrefix {
@@ -35,13 +55,21 @@ impl PhrasePrefix {
             head.iter().all(|term| term.field() == prefix.field()),
             "a phrase prefix reads one field"
         );
+        let gram = grams.and_then(|grams| Gram::of(grams, &prefix));
         Self {
             head,
             prefix,
             max_expansions,
             expanded_in,
-            grams,
+            gram,
         }
+    }
+
+    fn whole_gram(&self) -> Option<&Term> {
+        self.gram
+            .as_ref()
+            .filter(|gram| gram.whole)
+            .map(|gram| &gram.term)
     }
 
     fn suffixes(
@@ -50,14 +78,10 @@ impl PhrasePrefix {
         index: &InvertedIndexReader,
         option: IndexRecordOption,
     ) -> tantivy::Result<Vec<SegmentPostings>> {
-        let prefix = self.prefix.serialized_value_bytes();
-        if let Some(grams) = self.grams
-            && std::str::from_utf8(prefix)
-                .is_ok_and(|prefix| prefix.chars().count() <= crate::text_index::PREFIX_GRAM_CHARS)
-        {
+        if let Some(gram) = self.whole_gram() {
             return Ok(reader
-                .inverted_index(grams)?
-                .read_postings(&Term::from_field_bytes(grams, prefix), option)?
+                .inverted_index(gram.field())?
+                .read_postings(gram, option)?
                 .into_iter()
                 .collect());
         }
@@ -80,19 +104,13 @@ impl PhrasePrefix {
         reader: &SegmentReader,
         index: &InvertedIndexReader,
     ) -> tantivy::Result<Option<bool>> {
-        let prefix = self.prefix.serialized_value_bytes();
-        let Some(grams) = self.grams else {
+        let Some(gram) = self.whole_gram() else {
             return Ok(None);
         };
-        if !std::str::from_utf8(prefix)
-            .is_ok_and(|prefix| prefix.chars().count() <= crate::text_index::PREFIX_GRAM_CHARS)
-        {
-            return Ok(None);
-        }
         let option = IndexRecordOption::WithFreqsAndPositions;
         let Some(mut gram) = reader
-            .inverted_index(grams)?
-            .read_postings(&Term::from_field_bytes(grams, prefix), option)?
+            .inverted_index(gram.field())?
+            .read_postings(gram, option)?
         else {
             return Ok(Some(false));
         };
@@ -202,6 +220,16 @@ impl Query for PhrasePrefix {
             query: self.clone(),
             bm25,
         }))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a Term, bool)) {
+        for term in &self.head {
+            visitor(term, true);
+        }
+        visitor(
+            self.gram.as_ref().map_or(&self.prefix, |gram| &gram.term),
+            true,
+        );
     }
 }
 

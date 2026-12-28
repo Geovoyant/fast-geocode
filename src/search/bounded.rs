@@ -67,6 +67,10 @@ impl Query for Bounded {
             ranges: self.ranges.clone(),
         }))
     }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a tantivy::Term, bool)) {
+        self.query.query_terms(visitor);
+    }
 }
 
 struct BoundedWeight {
@@ -443,6 +447,10 @@ impl Query for InScope {
             scope: self.scope.clone(),
             columns: Arc::clone(&self.columns),
         }))
+    }
+
+    fn query_terms<'a>(&'a self, visitor: &mut dyn FnMut(&'a tantivy::Term, bool)) {
+        self.query.query_terms(visitor);
     }
 }
 
