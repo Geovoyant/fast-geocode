@@ -294,4 +294,80 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn tantivy_top_docs_misses_the_best_hit_of_a_term_on_a_field_without_fieldnorms() {
+        use tantivy::{
+            Index, IndexWriter, Term,
+            collector::TopDocs,
+            doc,
+            query::{BooleanQuery, EnableScoring, Occur, Query, TermQuery},
+            schema::{IndexRecordOption, Schema, TextFieldIndexing, TextOptions},
+        };
+
+        const DOCUMENTS: u32 = 1_000;
+        const BEST: u32 = 700;
+        let mut schema = Schema::builder();
+        let text = schema.add_text_field(
+            "text",
+            TextOptions::default().set_indexing_options(
+                TextFieldIndexing::default()
+                    .set_tokenizer("default")
+                    .set_index_option(IndexRecordOption::WithFreqs)
+                    .set_fieldnorms(false),
+            ),
+        );
+        let index = Index::create_in_ram(schema.build());
+        let mut writer: IndexWriter = index
+            .writer_with_num_threads(1, 20_000_000)
+            .expect("writer");
+        for at in 0..DOCUMENTS {
+            let words = if at == BEST {
+                "main main main north"
+            } else {
+                "main north"
+            };
+            writer.add_document(doc!(text => words)).expect("document");
+        }
+        writer.commit().expect("commit");
+        let searcher = index.reader().expect("reader").searcher();
+        assert_eq!(searcher.segment_readers().len(), 1);
+
+        let term = |word: &str| -> Box<dyn Query> {
+            Box::new(TermQuery::new(
+                Term::from_field_text(text, word),
+                IndexRecordOption::WithFreqs,
+            ))
+        };
+        let either = BooleanQuery::new(vec![
+            (Occur::Should, term("main")),
+            (Occur::Should, term("north")),
+        ]);
+        let walked = |query: &dyn Query| {
+            let weight = query
+                .weight(EnableScoring::enabled_from_searcher(&searcher))
+                .expect("weight");
+            let mut best = (0.0, 0);
+            weight
+                .for_each(&searcher.segment_readers()[0], &mut |doc, score| {
+                    if score > best.0 {
+                        best = (score, doc);
+                    }
+                })
+                .expect("walk");
+            best.1
+        };
+        let pruned = |query: &dyn Query| {
+            searcher
+                .search(query, &TopDocs::with_limit(1))
+                .expect("search")[0]
+                .1
+                .doc_id
+        };
+
+        assert_eq!(walked(&*term("main")), BEST);
+        assert_eq!(walked(&either), BEST);
+        assert_eq!(pruned(&*term("main")), 0);
+        assert_eq!(pruned(&either), 0);
+    }
 }
