@@ -35,3 +35,24 @@ On [Render](https://render.com), `render.yaml` runs the same image.
 - Pelias also uses Who's On First areas, and runs here without its optional interpolation service.
 - Many of the `../countries` searches outside the United States were sampled from Photon's data, which favors Photon.
 - One country does not show how a server copes with the whole planet.
+
+## Denmark on 8 CPUs and 32 GB
+
+Measured on Render on 2026-12-28, with 4 CPUs serving and 64 clients.
+Speeds are the mean of two rounds, and accuracy counts the first answer.
+Every line is in [`results/denmark-8c-32g.jsonl`](results/denmark-8c-32g.jsonl).
+
+| | Addresses/s | Half-typed/s | Reverse/s | Serving MiB | Disk MiB | Build s | Build peak MiB | Address | Typo | Reverse | Known places |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| fast-geocode | 2,845 | 2,405 | 7,967 | 486 | 118 | 68 | 1,077 | 1000/1000 | 995/1000 | 999/1000 | 127/140 |
+| open-geocode | 2,651 | 2,311 | 7,195 | 442 | 115 | 58 | 2,141 | 1000/1000 | 995/1000 | 999/1000 | 127/140 |
+| tachyon | 15,008 | 18,375 | 39,877 | 56 | 45 | 2,124 | 5,149 | 1000/1000 | 784/1000 | 993/1000 | 135/140 |
+| photon | 763 | 639 | 845 | 2,635 | 900 | 2,222 | 7,525 | 999/1000 | 767/1000 | 999/1000 | 131/140 |
+| pelias | 579 | 1,219 | 1,026 | 10,009 | 660 | 403 | 6,785 | 547/1000 | 50/1000 | 999/1000 | 80/140 |
+| nominatim | 100 | none | 290 | 2,780 | 9,046 | 1,905 | 5,149 | 995/1000 | 13/1000 | 995/1000 | 59/60 |
+
+- Serving memory includes the mapped files.
+- The build times of Photon and Tachyon include Nominatim's import and export, which they need, and their peaks include its import.
+- Nominatim's two address rounds differed widely, at 31 and 170 a second.
+- Nominatim was asked 60 of the 140 known places, because the other 80 are half typed.
+- The wrong Pelias address answers that were logged fell back to the town. Pelias assigns some towns to a larger neighbour, which is the likely reason.
