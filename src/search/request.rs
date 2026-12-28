@@ -37,6 +37,7 @@ pub(super) struct Request {
     pub(super) chains: RefCell<HashMap<u32, Rc<Chain>>>,
     pub(super) homes: RefCell<HashMap<String, Rc<[RowIndex]>>>,
     pub(super) details: RefCell<HashMap<Vec<RowIndex>, bool>>,
+    pub(super) named: RefCell<HashMap<String, Vec<TextSearchHit>>>,
 }
 
 impl Request {
@@ -53,6 +54,7 @@ impl Request {
             chains: RefCell::default(),
             homes: RefCell::default(),
             details: RefCell::default(),
+            named: RefCell::default(),
         }
     }
 

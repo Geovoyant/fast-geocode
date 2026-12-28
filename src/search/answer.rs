@@ -519,31 +519,27 @@ impl TextSearcher {
             let judging = self.judging();
             let placer = judging.placer();
             let stand_ins = StandIns::new(plans.iter());
-            let mut area_words = HashMap::new();
             for candidate in &mut ranked {
                 let hit = &candidate.hit;
                 if !Precision::of(hit, true).is_coarse() {
                     continue;
                 }
                 let carried = carried_words(&self.pack, hit)?;
-                let holding = self.areas_holding(hit.record_id)?;
-                for &area in &holding {
-                    if let std::collections::hash_map::Entry::Vacant(slot) = area_words.entry(area)
-                    {
-                        slot.insert(
-                            name_words(&self.pack, area)?
-                                .into_iter()
-                                .collect::<HashSet<_>>(),
-                        );
-                    }
-                }
+                let holding = self
+                    .areas_holding(hit.record_id)?
+                    .into_iter()
+                    .map(|area| self.name_keys(area))
+                    .collect::<Result<Vec<_>>>()?;
                 let beyond = stand_ins.beyond(
                     &placer,
                     &[usize::from(hit.signals.reading)],
                     hit,
                     |word| {
                         carried.contains(word)
-                            || holding.iter().any(|area| area_words[area].contains(word))
+                            || holding
+                                .iter()
+                                .flat_map(|names| names.iter())
+                                .any(|name| name.split_whitespace().any(|own| own == word))
                     },
                 )?;
                 if !beyond.is_empty()
@@ -878,13 +874,7 @@ fn mark_place(hit: &mut TextSearchHit) {
 
 fn carried_words(pack: &pack::Reader, hit: &TextSearchHit) -> Result<Vec<String>> {
     let mut words = search_words(&hit.record.label);
-    words.extend(name_words(pack, hit.record_id)?);
-    Ok(words)
-}
-
-fn name_words(pack: &pack::Reader, record: RowIndex) -> Result<Vec<String>> {
-    let mut words = Vec::new();
-    for name in pack.records().names(record)? {
+    for name in pack.records().names(hit.record_id)? {
         words.extend(search_words(&name));
     }
     Ok(words)

@@ -559,6 +559,10 @@ impl TextSearcher {
         other_type: bool,
         request: &Request,
     ) -> Result<Vec<TextSearchHit>> {
+        let asking = format!("{:?}", (key, filters, focus, within, other_type));
+        if let Some(named) = request.named.borrow().get(&asking) {
+            return Ok(named.clone());
+        }
         let mut named = Vec::new();
         for asked in self.asked_keys(key) {
             for (hit, _) in self.place_search(request).by_name(
@@ -580,6 +584,7 @@ impl TextSearcher {
                 }
             }
         }
+        request.named.borrow_mut().insert(asking, named.clone());
         Ok(named)
     }
 
@@ -883,16 +888,17 @@ impl TextSearcher {
 
     fn longer_name(&self, key: &str, area: RowIndex) -> Result<bool> {
         let words = key.split_whitespace().collect::<Vec<_>>();
-        for name in self.pack.records().names(area)? {
-            let Some(name) = search_key(&name) else {
-                continue;
-            };
+        Ok(self.name_keys(area)?.iter().any(|name| {
             let own = name.split_whitespace().collect::<Vec<_>>();
-            if own.len() > words.len() && words.iter().all(|word| own.contains(word)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+            own.len() > words.len() && words.iter().all(|word| own.contains(word))
+        }))
+    }
+
+    pub(super) fn name_keys(&self, area: RowIndex) -> Result<Arc<[String]>> {
+        self.name_keys.get_or(area, || {
+            let names = self.pack.records().names(area)?;
+            Ok(names.iter().filter_map(|name| search_key(name)).collect())
+        })
     }
 
     fn writes_a_name(&self, key: &str, hit: &TextSearchHit) -> Result<bool> {
