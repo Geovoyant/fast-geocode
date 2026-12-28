@@ -978,22 +978,26 @@ Evidence.
 
 The cases in `fixtures/ranking/` (`local_town.tsv`, `namesake.tsv`, `city_prefix.tsv`, `landmark_town.tsv`) and the tests in `src/search/reach.rs` and `src/http/server.rs` record each rule.
 
-### Typo automata cache is bounded in states
+### Typo automata are cached as small tables
 
-Where. `MAX_CACHED_AUTOMATON_STATES` and `TypoAutomata` in `src/search/mod.rs`.
+Where. `TypoTable` and `typo_table` in `src/search/typo.rs`.
 
-Each thread caches Levenshtein automata for the query words it saw last, limited to 16 KiB states (16 MiB a thread).
-That still holds every word of a query and those of the queries just before.
+Each thread caches the Levenshtein automata of the query words it saw last, limited to 1 MiB a thread.
+An automaton from `levenshtein_automata` holds a 1 KiB row for each state, one entry for each byte value.
+A state can tell apart only the bytes of its word, so the cached table keeps one column for each of those and one for the other bytes of each UTF-8 length.
 Ranking asks every query word against every word of every hit and building a two-edit automaton costs far more than running one, so the cache stays.
 
 Rejected.
 
-- **Cache up to 4,096 automata per thread.** A state is a 1 KiB table and a ten-letter two-edit automaton has about 250, so that came to a gigabyte a thread.
+- **Cache the automata as built.** A ten-letter two-edit automaton has about 250 states, so 4,096 of them came to a gigabyte a thread.
   Lookups run on blocking threads that come and go, so each new thread filled one more.
+- **Bound the automata to 16 MiB a thread.** That still held about 100 MiB on a busy server with 4 CPUs, and more with every thread.
 
 Evidence.
 
 On 16 CPUs under load the server ran out of memory and refused nearly every request until it was restarted.
+After 48 s of misspelt addresses on 4 CPUs with a Denmark Pack, a server held 205 MiB of private memory with 16 MiB of automata a thread and 107 MiB with the tables.
+Over six interleaved rounds each of misspelt, half-typed and whole addresses, CPU per request was within 2% and 3,000 compared answers were the same.
 
 ### Typo handling scores a corrected word between written and neighbour
 

@@ -1,8 +1,8 @@
 use std::cell::OnceCell;
 
-use levenshtein_automata::{DFA, Distance};
+use levenshtein_automata::DFA;
 
-use super::{Completion, allowed_edits, first_chars, stands_for, typo_distance};
+use super::{Completion, allowed_edits, exact_edits, first_chars, stands_for, typo_distance};
 use crate::{
     feature_properties::Highlight,
     parse::lattice::{automaton_builder, forms_both_ways},
@@ -131,9 +131,7 @@ impl<'a> Highlighter<'a> {
             return;
         };
         for span in spans {
-            if span.key.starts_with(first_chars(word))
-                && matches!(dfa.eval(&span.key), Distance::Exact(_))
-            {
+            if span.key.starts_with(first_chars(word)) && exact_edits(dfa, &span.key).is_some() {
                 marks.push((span.start, self.typed_end(at, span)));
             }
         }
