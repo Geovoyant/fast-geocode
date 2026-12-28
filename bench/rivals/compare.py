@@ -17,7 +17,7 @@ from urllib.request import urlopen
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("DATA_DIR", "/data"))
 EXTRACT = DATA / "extract.osm.pbf"
-EXTRACT_URL = os.environ.get("EXTRACT_URL", "https://download.geofabrik.de/europe/denmark-261226.osm.pbf")
+EXTRACT_URL = os.environ.get("EXTRACT_URL", "https://download.openstreetmap.fr/extracts/europe/denmark-latest.osm.pbf")
 COUNTRY = os.environ.get("COUNTRY", "dk")
 LANGUAGE = os.environ.get("LANGUAGE", "da")
 SEARCHES = os.environ.get("SEARCHES", "Denmark")
@@ -39,7 +39,33 @@ def cpu_limit():
     return len(VISIBLE_CPUS) if quota in ("max", "-1") else max(1, int(quota) // int(period))
 
 
-CPUS = VISIBLE_CPUS[: int(os.environ.get("CPUS", cpu_limit()))]
+def cpu_work():
+    lines = Path("/proc/stat").read_text().splitlines()
+    counts = {int(name[3:]): list(map(int, times)) for name, *times in map(str.split, lines) if re.fullmatch(r"cpu\d+", name)}
+    return {cpu: sum(times) - times[3] - times[4] for cpu, times in counts.items()}
+
+
+def quietest(cpus, wanted):
+    if wanted >= len(cpus):
+        return cpus
+    before = cpu_work()
+    time.sleep(5)
+    after = cpu_work()
+    cores, spare = {}, []
+    for cpu in sorted(cpus, key=lambda cpu: after.get(cpu, 0) - before.get(cpu, 0)):
+        topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
+        try:
+            core = tuple((topology / name).read_text() for name in ("physical_package_id", "core_id"))
+        except OSError:
+            core = cpu
+        if core in cores:
+            spare.append(cpu)
+        else:
+            cores[core] = cpu
+    return [*cores.values(), *spare][:wanted]
+
+
+CPUS = quietest(VISIBLE_CPUS, int(os.environ.get("CPUS", cpu_limit())))
 SPLIT = len(CPUS) >= 4
 SAMPLES = int(os.environ.get("SAMPLES", "500000" if SPLIT else "20000"))
 SERVE = CPUS[: len(CPUS) // 2] if SPLIT else CPUS
@@ -153,7 +179,7 @@ def stop(children):
 def download(url, path):
     if not path.exists():
         part = path.with_suffix(".part")
-        subprocess.run(["curl", "-fsSL", "--retry", "5", "-o", part, url], check=True)
+        subprocess.run(["curl", "-fsSL", "--retry", "8", "--retry-all-errors", "-o", part, url], check=True)
         part.rename(path)
 
 
@@ -609,6 +635,9 @@ def main():
         download(IMPORTANCE_URL, DATA / "importance.csv.gz")
     except subprocess.CalledProcessError:
         report("note", text="Nominatim, Photon and Tachyon ran without Wikipedia importance")
+    data = subprocess.run(["osmium", "fileinfo", "-g", "header.option.osmosis_replication_timestamp", EXTRACT],
+                          capture_output=True, text=True).stdout.strip()
+    report("extract", data_until=data, mib=size_mib(EXTRACT), chosen_cpus=CPUS)
     asked, scored = questions()
     only = [name for name in os.environ.get("ENGINES", "").split(",") if name]
     engines = [engine for engine in ENGINES if not only or engine.name in only]

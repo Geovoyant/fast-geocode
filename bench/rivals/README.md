@@ -24,6 +24,7 @@ On [Render](https://render.com), `render.yaml` runs the same image.
 
 - Nominatim imports the extract, and Photon and Tachyon build from Nominatim's export of it, as their documentation describes.
 - Searches are drawn from up to 500,000 different addresses, so a server that remembers its last answers can reuse few of them.
+- On a shared host, the run uses the CPUs that were least busy when it started, each on its own core where it can.
 - Every server warms up on the same searches before it is timed, and the order is reversed in the second round.
 - fast-geocode and open-geocode use QRank popularity, and Nominatim, Photon and Tachyon use Nominatim's Wikipedia importance.
 - Photon and Elasticsearch get half of the memory as heap, up to 4 GB.
