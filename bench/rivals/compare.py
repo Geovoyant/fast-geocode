@@ -179,7 +179,7 @@ def stop(children):
 def download(url, path):
     if not path.exists():
         part = path.with_suffix(".part")
-        subprocess.run(["curl", "-fsSL", "--retry", "8", "--retry-all-errors", "-o", part, url], check=True)
+        subprocess.run(["curl", "-fsSL", "-A", "fast-geocode-benchmark/1.0", "--retry", "8", "--retry-all-errors", "-o", part, url], check=True)
         part.rename(path)
 
 
@@ -266,7 +266,6 @@ class Nominatim:
     paths = [DATA / "postgres"]
 
     def settings(self):
-        importance = DATA / "importance.csv.gz"
         return {
             "PBF_PATH": str(EXTRACT),
             "FREEZE": "true",
@@ -277,7 +276,7 @@ class Nominatim:
             "POSTGRES_MAINTENANCE_WORK_MEM": f"{min(4096, MEMORY // 8)}MB",
             "POSTGRES_AUTOVACUUM_WORK_MEM": f"{min(1024, MEMORY // 16)}MB",
             "POSTGRES_EFFECTIVE_CACHE_SIZE": f"{MEMORY * 3 // 4}MB",
-            **({"IMPORT_WIKIPEDIA": str(importance)} if importance.exists() else {}),
+            "IMPORT_WIKIPEDIA": str(DATA / "importance.csv.gz"),
         }
 
     def link(self):
@@ -631,10 +630,7 @@ def main():
            model=next((line.split(":")[1].strip() for line in open("/proc/cpuinfo") if line.startswith("model name")), ""))
     download(EXTRACT_URL, EXTRACT)
     download(QRANK_URL, DATA / "qrank.csv.gz")
-    try:
-        download(IMPORTANCE_URL, DATA / "importance.csv.gz")
-    except subprocess.CalledProcessError:
-        report("note", text="Nominatim, Photon and Tachyon ran without Wikipedia importance")
+    download(IMPORTANCE_URL, DATA / "importance.csv.gz")
     data = subprocess.run(["osmium", "fileinfo", "-g", "header.option.osmosis_replication_timestamp", EXTRACT],
                           capture_output=True, text=True).stdout.strip()
     report("extract", data_until=data, mib=size_mib(EXTRACT), chosen_cpus=CPUS)
