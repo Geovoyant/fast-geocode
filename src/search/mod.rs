@@ -2364,9 +2364,10 @@ pub(crate) fn name_words(name: &str) -> Option<String> {
 }
 
 pub(crate) fn name_starts_as(name: &str, words: &[String], typos: bool) -> bool {
-    let Some(name) = name_words(name) else {
-        return false;
-    };
+    name_words(name).is_some_and(|name| words_start_as(&name, words, typos))
+}
+
+fn words_start_as(name: &str, words: &[String], typos: bool) -> bool {
     let name = name.split_whitespace().collect::<Vec<_>>();
     !words.is_empty()
         && words.len() <= name.len()

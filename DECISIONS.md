@@ -1170,6 +1170,23 @@ Rejected.
 
 - **Use the word's own BM25 in the where-a-record-is field.** "road" is rare among area names and common among streets, so "47 Mill Road" would find a Millton Park Road in a locality named Mill Road before Mill Road itself.
 
+### Ranking suggestions folds each name once
+
+Where. `Folded` in `src/search/reach.rs`, used by `rank`.
+
+Ranking the suggestions of one search compares what was typed with every name of every candidate, its translations included, in several rules.
+Each rule folded the name to its search key again.
+`rank` now keeps the folded key and words of each name it meets and reads them back for the next rule.
+The memo lives for one call, so nothing is kept between searches.
+
+Rejected.
+
+- **Keep folded names between searches.** It would need a size limit and a rule for what to drop, for names the next search may never meet.
+
+Evidence.
+
+On an Argentina Pack the 80 autocomplete searches of the country set, asked one after another 25 times each, took 261.6 and 264.2 ms in total against 281.3 and 276.6 ms, with all 12,010 beginnings of the country searches answering the same bytes.
+
 ## Building a Pack
 
 ### A label node's Wikidata item is not trusted to name the boundary
