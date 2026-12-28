@@ -4,7 +4,6 @@ import os
 import random
 import re
 import shutil
-import signal
 import subprocess
 import threading
 import time
@@ -99,6 +98,9 @@ def processes():
     return {int(entry) for entry in os.listdir("/proc") if entry.isdigit()}
 
 
+AT_START = processes()
+
+
 class Memory:
     def __init__(self):
         self.before = processes()
@@ -164,16 +166,51 @@ def wait_for(url, seconds=600):
     raise TimeoutError(url)
 
 
+def owner(pid):
+    status = Path(f"/proc/{pid}/status").read_text()
+    if re.search(r"^State:\s+Z", status, re.M):
+        raise ProcessLookupError(pid)
+    return [re.search(rf"^{field}:\s+(\d+)", status, re.M)[1] for field in ("Uid", "Gid")]
+
+
+def send(name, pid, group=False):
+    try:
+        user, group_id = owner(pid)
+    except OSError:
+        return
+    subprocess.run(["setpriv", f"--reuid={user}", f"--regid={group_id}", "--clear-groups", "kill", f"-{name}", "--",
+                    f"-{pid}" if group else str(pid)], stderr=subprocess.DEVNULL)
+
+
+def left_running():
+    found = []
+    for pid in processes() - AT_START:
+        try:
+            owner(pid)
+            found.append(pid)
+        except OSError:
+            continue
+    return found
+
+
 def stop(children):
     for child in reversed(children):
         if child.poll() is None:
-            os.killpg(child.pid, signal.SIGTERM)
+            send("TERM", child.pid, group=True)
     for child in reversed(children):
         try:
             child.wait(60)
         except subprocess.TimeoutExpired:
-            os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
+            send("KILL", child.pid, group=True)
+            child.wait(60)
+    for name in ("TERM", "KILL"):
+        for pid in left_running():
+            send(name, pid)
+        for _ in range(60):
+            if not left_running():
+                return
+            time.sleep(1)
+    raise TimeoutError("some programs did not stop")
 
 
 def download(url, path):
@@ -305,20 +342,9 @@ class Nominatim:
 
     def start(self):
         self.link()
-        self.clear()
+        Path("/tmp/gunicorn.pid").unlink(missing_ok=True)
         child = start("/app/start.sh", log=self.name, env=self.settings())
         return [child], "http://127.0.0.1:8080/status"
-
-    def clear(self):
-        pid_file = Path("/tmp/gunicorn.pid")
-        for _ in range(60):
-            if not pid_file.exists():
-                return
-            if not Path(f"/proc/{pid_file.read_text().strip()}").exists():
-                pid_file.unlink()
-                return
-            time.sleep(1)
-        raise TimeoutError("Nominatim did not stop")
 
     def export(self):
         children, ready = self.start()
@@ -539,6 +565,10 @@ def score(engine, asked):
             ranks = list(pool.map(ask, pairs))
         report("accuracy", engine=engine.name, set=name, asked=len(pairs), first=ranks.count(0),
                top_five=sum(rank is not None and rank >= 0 for rank in ranks), failed=ranks.count(None))
+        missed = [pair for pair, rank in zip(pairs, ranks) if rank == -1][:5]
+        for kind, item in missed:
+            found = get(engine.url(kind, item)).get("features") or [{}]
+            report("missed", engine=engine.name, set=name, item=item, answered=found[0].get("properties"))
 
 
 def load(engine, kind, connections, seconds, rate=None):
@@ -623,6 +653,8 @@ def attempt(what, engine, action):
 
 
 def main():
+    if not Path("/app/start.sh").exists():
+        raise SystemExit("run this in its container: it stops every program started after it")
     for name in ("logs", "urls"):
         (DATA / name).mkdir(parents=True, exist_ok=True)
     os.sched_setaffinity(0, CPUS)
