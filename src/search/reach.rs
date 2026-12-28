@@ -1,4 +1,8 @@
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
+    rc::Rc,
+};
 
 use crate::{error::Result, record::Layer, util::geo::haversine_m};
 
@@ -10,8 +14,8 @@ use crate::{
 
 use super::{
     BIAS_BANDS, TextAutocompleteOptions, TextSearchHit, TextSearcher, autocomplete_number,
-    autocomplete_query_tokens, name_starts_as, names_of, rank_window::band, search_key,
-    search_words,
+    autocomplete_query_tokens, names_of, rank_window::band, search_key, search_words,
+    words_start_as,
 };
 
 pub(super) const REACH_BANDS_M: [f64; 7] = [
@@ -116,6 +120,7 @@ pub(crate) fn rank(
     let tokens = autocomplete_query_tokens(&key);
     let typed = tokens.join(" ");
     let width = super::typed_width(&typed);
+    let folded = Folded::default();
     let mut around = Vec::new();
     let mut home_names = Vec::new();
     for &id in &caller.areas {
@@ -123,10 +128,10 @@ pub(crate) fn rank(
         let names = std::iter::once(summary.name.as_str())
             .chain(pack.language_names(id))
             .collect::<Vec<_>>();
-        home_names.extend(names.iter().filter_map(|name| super::name_words(name)));
+        home_names.extend(names.iter().filter_map(|name| folded.of(name).words));
         let own = names
             .iter()
-            .any(|name| name_starts_as(name, &tokens, false));
+            .any(|name| folded.starts_as(name, &tokens, false));
         if own {
             let hit = TextSearchHit::of_record(id, summary);
             if searcher.in_scope(options, &hit)? {
@@ -153,7 +158,7 @@ pub(crate) fn rank(
             hit.record.layer == Layer::Poi.as_str()
                 && distance_of(hit).is_some_and(|distance| distance <= REACH_BANDS_M[0])
         })
-        .filter_map(|hit| search_key(&hit.record.name))
+        .filter_map(|hit| folded.of(&hit.record.name).key)
         .collect::<HashSet<_>>();
     let mut ranked = Vec::with_capacity(hits.len());
     for hit in hits {
@@ -169,10 +174,10 @@ pub(crate) fn rank(
             .collect::<Vec<_>>();
         let local_names = own_names
             .iter()
-            .filter_map(|name| super::name_words(name))
+            .filter_map(|name| folded.of(name).words)
             .filter_map(|name| {
                 home_names.iter().find_map(|home| {
-                    name.strip_prefix(home.as_str())
+                    name.strip_prefix(&**home)
                         .and_then(|rest| rest.strip_prefix(' '))
                         .map(str::to_string)
                 })
@@ -187,7 +192,7 @@ pub(crate) fn rank(
         let mut areas = Vec::new();
         let first_named = || {
             names.iter().any(|name| {
-                search_key(name).is_some_and(|name| {
+                folded.of(name).key.is_some_and(|name| {
                     name.split_whitespace()
                         .any(|word| super::types_word(&tokens[0], word, false))
                 })
@@ -196,7 +201,7 @@ pub(crate) fn rank(
         if tokens.len() > 1
             && is_famed(&hit.record.layer)
             && first_named()
-            && !named_then_placed(&names, &hit.record.label, &[], &tokens)
+            && !named_then_placed(&folded, &names, &hit.record.label, &[], &tokens)
             && let Some(context) = pack.boundary_context(hit.record_id)?
         {
             for entry in context.admin_context.entries() {
@@ -208,12 +213,12 @@ pub(crate) fn rank(
                 || distance.is_some_and(|distance| distance > REACH_BANDS_M[0])
                     && names
                         .iter()
-                        .filter_map(|name| search_key(name))
+                        .filter_map(|name| folded.of(name).key)
                         .any(|name| {
                             near.iter().any(|near| {
                                 name == *near
                                     || name
-                                        .strip_prefix(near.as_str())
+                                        .strip_prefix(&**near)
                                         .is_some_and(|rest| rest.starts_with(' '))
                             })
                         }));
@@ -226,7 +231,10 @@ pub(crate) fn rank(
         };
         let rest = super::without_words_of_kind(&tokens, &hit);
         let is_typed = |name: &str| name == typed || rest.as_deref() == Some(name);
-        let own_whole = super::name_words(&hit.record.name).is_some_and(|name| is_typed(&name));
+        let own_whole = folded
+            .of(&hit.record.name)
+            .words
+            .is_some_and(|name| is_typed(&name));
         let mut weak = None;
         let mut strong = false;
         let mut yields = false;
@@ -241,12 +249,12 @@ pub(crate) fn rank(
             ),
             known => {
                 let starts = |at: usize, name: &str| {
-                    (at == 0 || width >= OTHER_NAME_WIDTH) && name_starts_as(name, &tokens, false)
-                        || width >= TYPO_WIDTH && name_starts_as(name, &tokens, true)
+                    (at == 0 || width >= OTHER_NAME_WIDTH) && folded.starts_as(name, &tokens, false)
+                        || width >= TYPO_WIDTH && folded.starts_as(name, &tokens, true)
                 };
                 let whole_at = names
                     .iter()
-                    .position(|name| super::name_words(name).is_some_and(|name| is_typed(&name)));
+                    .position(|name| folded.of(name).words.is_some_and(|name| is_typed(&name)));
                 let whole = whole_at.is_some();
                 let translated = names.len() - alt_names.len();
                 let own_whole = whole_at.is_some_and(|at| at < translated);
@@ -254,11 +262,11 @@ pub(crate) fn rank(
                     .iter()
                     .enumerate()
                     .filter(|(at, name)| starts(*at, name))
-                    .filter_map(|(_, name)| search_key(name))
+                    .filter_map(|(_, name)| folded.of(name).key)
                     .any(|name| 2 * width >= super::typed_width(&name));
                 let ends = width >= OTHER_NAME_WIDTH
                     && names[..translated].iter().any(|name| {
-                        search_key(name).is_some_and(|name| {
+                        folded.of(name).key.is_some_and(|name| {
                             name.strip_suffix(typed.as_str())
                                 .is_some_and(|head| head.ends_with(' '))
                         })
@@ -267,15 +275,21 @@ pub(crate) fn rank(
                     || ends
                     || names[..translated]
                         .iter()
-                        .any(|name| names_in_order(name, &tokens))
+                        .any(|name| folded.in_order(name, &tokens))
                     || names.iter().enumerate().any(|(at, name)| starts(at, name))
-                    || named_then_placed(&names, &hit.record.label, &areas, &tokens);
+                    || named_then_placed(&folded, &names, &hit.record.label, &areas, &tokens);
                 let begins_own = own_whole
                     || names[..translated]
                         .iter()
                         .enumerate()
                         .any(|(at, name)| starts(at, name))
-                    || named_then_placed(&names[..translated], &hit.record.label, &areas, &tokens);
+                    || named_then_placed(
+                        &folded,
+                        &names[..translated],
+                        &hit.record.label,
+                        &areas,
+                        &tokens,
+                    );
                 let home =
                     caller.country.is_some() && country_of(pack, hit.record_id)? == caller.country;
                 let known_for = if whole || known > PART_TYPED_WORLDWIDE {
@@ -450,13 +464,52 @@ fn fame_ordered(mut famed: Vec<Ranked>) -> impl Iterator<Item = Ranked> {
     grouped.into_iter().map(|(_, entry)| entry)
 }
 
-pub(super) fn names_in_order(name: &str, tokens: &[String]) -> bool {
-    if tokens.len() < 2 {
-        return false;
+#[derive(Default)]
+struct Folded(RefCell<HashMap<String, Fold>>);
+
+#[derive(Clone)]
+struct Fold {
+    key: Option<Rc<str>>,
+    words: Option<Rc<str>>,
+}
+
+impl Folded {
+    fn of(&self, name: &str) -> Fold {
+        if let Some(fold) = self.0.borrow().get(name) {
+            return fold.clone();
+        }
+        let key = search_key(name);
+        let words = key
+            .as_deref()
+            .map(|key| autocomplete_query_tokens(key).join(" "));
+        let fold = Fold {
+            key: key.map(Rc::from),
+            words: words.map(Rc::from),
+        };
+        self.0.borrow_mut().insert(name.to_string(), fold.clone());
+        fold
     }
-    let Some(name) = super::name_words(name) else {
-        return false;
-    };
+
+    fn starts_as(&self, name: &str, tokens: &[String], typos: bool) -> bool {
+        self.of(name)
+            .words
+            .is_some_and(|name| words_start_as(&name, tokens, typos))
+    }
+
+    fn in_order(&self, name: &str, tokens: &[String]) -> bool {
+        tokens.len() >= 2
+            && self
+                .of(name)
+                .words
+                .is_some_and(|name| words_in_order(&name, tokens))
+    }
+}
+
+pub(super) fn names_in_order(name: &str, tokens: &[String]) -> bool {
+    tokens.len() >= 2 && super::name_words(name).is_some_and(|name| words_in_order(&name, tokens))
+}
+
+fn words_in_order(name: &str, tokens: &[String]) -> bool {
     let mut words = name.split_whitespace();
     let last = tokens.len() - 1;
     tokens
@@ -465,13 +518,23 @@ pub(super) fn names_in_order(name: &str, tokens: &[String]) -> bool {
         .all(|(at, typed)| words.any(|word| super::types_word(typed, word, at == last)))
 }
 
-fn named_then_placed(names: &[&str], label: &str, areas: &[String], tokens: &[String]) -> bool {
+fn named_then_placed(
+    folded: &Folded,
+    names: &[&str],
+    label: &str,
+    areas: &[String],
+    tokens: &[String],
+) -> bool {
     if tokens.len() < 2 {
         return false;
     }
     let named = names
         .iter()
-        .flat_map(|name| search_words(name))
+        .filter_map(|name| folded.of(name).key)
+        .collect::<Vec<_>>();
+    let named = named
+        .iter()
+        .flat_map(|key| key.split_whitespace())
         .collect::<Vec<_>>();
     let mut placed = search_words(label);
     placed.extend(areas.iter().flat_map(|area| search_words(area)));
@@ -482,7 +545,8 @@ fn named_then_placed(names: &[&str], label: &str, areas: &[String], tokens: &[St
         && tokens.iter().enumerate().all(|(at, typed)| {
             named
                 .iter()
-                .chain(&placed)
+                .copied()
+                .chain(placed.iter().map(String::as_str))
                 .any(|word| super::types_word(typed, word, at == last))
         })
 }
