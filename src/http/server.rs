@@ -37,7 +37,7 @@ use crate::{
     },
     ids::{self, Catalogue, RecordId},
     limits::Limits,
-    pack::{Reader, candidates::ROWS_SECTION},
+    pack::{Reader, candidates::ROWS_SECTION, hot::Hot},
     record::Layer,
     resources::Resources,
     reverse::{GeocodeOptions, PackReverseGeocoder},
@@ -72,6 +72,7 @@ pub(crate) struct AppState {
     public_url: Option<Arc<str>>,
     callers: Arc<CallerCache>,
     answers: Arc<Answers>,
+    hot: Option<Arc<Hot>>,
 }
 
 const LOOKUPS_PER_CPU_ON_DISK: usize = 8;
@@ -91,6 +92,15 @@ impl AppState {
         let fits = pack
             .container()
             .advise_random_reads(resources.available_memory_bytes, ROWS_SECTION);
+        let hot = (!fits)
+            .then(|| {
+                Hot::load(
+                    pack.container(),
+                    pack.path(),
+                    resources.available_memory_bytes / 2,
+                )
+            })
+            .transpose()?;
         crate::categories::load();
         crate::parse::lattice::postcode::Table::global();
         let searcher = TextSearcher::from_pack(Arc::clone(&pack))?;
@@ -127,7 +137,14 @@ impl AppState {
             public_url: None,
             callers: Arc::default(),
             answers: Answers::within(resources.available_memory_bytes),
+            hot,
         })
+    }
+
+    pub(crate) async fn save_hot_pages(&self) {
+        if let Some(hot) = self.hot.clone() {
+            let _ = tokio::task::spawn_blocking(move || hot.save()).await;
+        }
     }
 
     pub(crate) fn with_hook_hosts(mut self, hosts: Vec<String>) -> Self {
