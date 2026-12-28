@@ -1016,12 +1016,16 @@ fn exact_term(field: Field, text: &str) -> Box<dyn Query> {
     ))
 }
 
-fn keep_fewest_edits(terms: &mut Vec<String>, dfa: &DFA) {
-    let edits = |term: &String| match dfa.eval(term) {
-        Distance::Exact(edits) | Distance::AtLeast(edits) => edits,
-    };
-    if let Some(fewest) = terms.iter().map(edits).min() {
-        terms.retain(|term| edits(term) == fewest);
+fn keep_fewest_edits(terms: &mut Vec<String>, edits: impl Fn(&str) -> Option<u8>) {
+    if let Some(fewest) = terms.iter().filter_map(|term| edits(term)).min() {
+        terms.retain(|term| edits(term) == Some(fewest));
+    }
+}
+
+fn exact_edits(dfa: &DFA, term: impl AsRef<[u8]>) -> Option<u8> {
+    match dfa.eval(term) {
+        Distance::Exact(edits) => Some(edits),
+        Distance::AtLeast(_) => None,
     }
 }
 
@@ -1620,51 +1624,6 @@ fn allowed_edits(word: &str) -> Option<u8> {
     Some((base + replaced_characters(word)).min(2) as u8)
 }
 
-fn typo_distance(word: &str, other: &str) -> Option<u8> {
-    if !other.starts_with(first_chars(word)) {
-        return None;
-    }
-    typo_distance_with(typo_automaton(word)?.as_ref(), other)
-}
-
-fn typo_distance_with(dfa: &DFA, other: &str) -> Option<u8> {
-    match dfa.eval(other) {
-        Distance::Exact(distance) => Some(distance),
-        Distance::AtLeast(_) => None,
-    }
-}
-
-fn typo_automaton(word: &str) -> Option<Rc<DFA>> {
-    thread_local! {
-        static AUTOMATA: RefCell<TypoAutomata> = RefCell::default();
-    }
-    AUTOMATA.with(|cache| {
-        let TypoAutomata { automata, states } = &mut *cache.borrow_mut();
-        if let Some(dfa) = automata.get(word) {
-            return dfa.clone();
-        }
-        let dfa = allowed_edits(word).map(|most| Rc::new(automaton_builder(most).build_dfa(word)));
-        let added = dfa.as_ref().map_or(0, |dfa| dfa.num_states());
-        if automata.len() >= MAX_CACHED_AUTOMATA || *states + added > MAX_CACHED_AUTOMATON_STATES {
-            automata.clear();
-            *states = 0;
-        }
-        automata.insert(word.to_string(), dfa.clone());
-        *states += added;
-        dfa
-    })
-}
-
-#[derive(Default)]
-struct TypoAutomata {
-    automata: HashMap<String, Option<Rc<DFA>>>,
-    states: usize,
-}
-
-const MAX_CACHED_AUTOMATA: usize = 4_096;
-
-const MAX_CACHED_AUTOMATON_STATES: usize = 16 * 1024;
-
 fn first_chars(word: &str) -> &str {
     if word.starts_with(char::REPLACEMENT_CHARACTER) {
         return "";
@@ -2239,11 +2198,11 @@ pub(crate) fn category_typo(query: &str) -> Option<Vec<&'static str>> {
         return None;
     }
     let first = first_chars(&word);
-    let dfa = typo_automaton(&word)?;
+    let typos = typo_table(&word)?;
     let mut fewest = None;
     let mut found = Vec::new();
-    for candidate in crate::categories::strong_words_matching(first, dfa.as_ref()) {
-        let Some(edits) = typo_distance_with(&dfa, &candidate) else {
+    for candidate in crate::categories::strong_words_matching(first, &*typos) {
+        let Some(edits) = typos.edits(&candidate) else {
             continue;
         };
         if fewest.is_none_or(|fewest| edits < fewest) {
@@ -2601,6 +2560,7 @@ mod bounded;
 mod near;
 mod phrase_prefix;
 mod top;
+mod typo;
 mod union;
 
 mod rank_window;
@@ -2619,6 +2579,7 @@ use rank_window::{
     FOCUS_BANDS_M, FameKeys, RankKey, document_country, document_records, focus_band,
     focus_band_of, segment_columns,
 };
+use typo::{typo_distance, typo_table};
 use union::Union;
 
 fn token_totals(

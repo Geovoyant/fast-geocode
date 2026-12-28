@@ -806,7 +806,7 @@ impl<'a> Queries<'a> {
                 if term == word.as_bytes() || Some(term) == corrected.map(str::as_bytes) {
                     return Ok(true);
                 }
-                let Distance::Exact(distance) = dfa.eval(term) else {
+                let Some(distance) = exact_edits(dfa, term) else {
                     return Ok(true);
                 };
                 found.entry(term.to_vec()).or_insert((distance, 0)).1 += documents;
@@ -1052,17 +1052,17 @@ impl<'a> Queries<'a> {
             let searcher = self.reader.searcher();
             for field in [subject, self.fields.context_text] {
                 for (at, typed) in words.iter().enumerate() {
-                    let Some((most, dfa)) = allowed_edits(typed).zip(typo_automaton(typed)) else {
+                    let Some((most, typos)) = allowed_edits(typed).zip(typo_table(typed)) else {
                         continue;
                     };
                     let mut terms =
                         self.near_terms(&searcher, field, typed, Edits::Whole(most), None)?;
-                    keep_fewest_edits(&mut terms, &dfa);
+                    keep_fewest_edits(&mut terms, |term| typos.edits(term));
                     if terms.is_empty() && at == last && typing {
                         let dfa = automaton_builder(most).build_prefix_dfa(typed);
                         terms =
                             self.near_terms(&searcher, field, typed, Edits::Prefix(most), None)?;
-                        keep_fewest_edits(&mut terms, &dfa);
+                        keep_fewest_edits(&mut terms, |term| exact_edits(&dfa, term));
                     }
                     if !terms.is_empty() {
                         near.insert((field, at), terms);
