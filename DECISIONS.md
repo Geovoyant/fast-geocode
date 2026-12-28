@@ -1170,6 +1170,25 @@ Rejected.
 
 - **Use the word's own BM25 in the where-a-record-is field.** "road" is rare among area names and common among streets, so "47 Mill Road" would find a Millton Park Road in a locality named Mill Road before Mill Road itself.
 
+### A search does not stop early on Tantivy's block bounds
+
+Where. `walk` in `src/search/top.rs`; the text field options in `src/pack/text_index.rs`.
+
+The text fields keep how often a word occurs and no field lengths.
+For such a field Tantivy 0.25 writes a best possible score of zero for every block of 128 documents, so a collector that skips blocks below its current worst kept score skips blocks that hold better documents.
+Every search here walks its matches itself, or asks Tantivy only for searches whose every word must match or whose score is replaced, which do not read those bounds.
+
+Rejected.
+
+- **`TopDocs::with_limit` on a search for one word or for any of several.** It returns the first document, not the best.
+- **Keep field lengths so the bound is right.** A byte a document for each field, to rank by a length the ranking does not use.
+- **A newer Tantivy.** The fault is reported open there, and scoring through a replaced score is reported slower.
+
+Evidence.
+
+`tantivy_top_docs_misses_the_best_hit_of_a_term_on_a_field_without_fieldnorms` in `src/search/top.rs`: of 1,000 documents the one that holds the word three times is found by walking and missed by `TopDocs`, for one word and for either of two.
+On an Argentina Pack no search of the country set spent its walk limit; of 1,793 beginnings of address searches 11 did, and the kept window ended in a tie in 48% of them, so a stop on score alone would rarely apply.
+
 ### Ranking suggestions folds each name once
 
 Where. `Folded` in `src/search/reach.rs`, used by `rank`.
