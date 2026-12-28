@@ -2647,28 +2647,44 @@ Rejected.
 
 - **One shared jobs directory.** Two servers would fail each other's running jobs on startup.
 
-### Lookups queue by class, refuse past a queue cap, and a timeout has no Retry-After
+### A slow lookup is answered late, not refused, and lookups queue by class
 
-Where. `Lookups`, `QueueCaps` and `reap` in `src/http/admission.rs`; `timed_out` in `src/http/problem.rs`.
+Where. `Limits` in `src/http/limits.rs`; `Lookups` and `reap` in `src/http/admission.rs`; `timed_out` in `src/http/problem.rs`.
 
 Autocomplete and reverse are interactive, every other single lookup is standard.
 A free worker takes the oldest interactive lookup before any standard one, so a burst of forward geocodes cannot hold the workers away from a keystroke.
-A lookup still waiting 50 ms (interactive) or 300 ms (standard) after it arrived is refused 503 busy with Retry-After 1, before any work, so a client never holds a connection longer than that for a refusal.
-Every standard lookup is either taken or refused by its cap, so none waits forever.
+How much a lookup may read is already bounded, so on a machine with little memory a lookup past one second is waiting on the disk and still going to answer.
+A lookup may therefore run for 30 seconds, which only stops one that is stuck, and wait 10 seconds for a worker.
+A lookup no worker took in that time is refused 503 busy with Retry-After 1, before any work, so none waits forever.
 Each lookup also puts one token on the rayon lookup pool, and a token runs whichever waiting lookup comes first by class, so the pool keeps its own wake and idle handling and priority is decided at the moment a worker frees.
 The work deadline is the lookup timeout for both classes and starts when a worker takes the lookup.
+A Pack that fits in memory gets one worker per CPU, and one that does not gets eight, because its lookups mostly wait on the disk.
 A lookup past the timeout is answered 503 timeout with no Retry-After because the same lookup takes as long the next time.
-The queue is bounded by time, so it holds at most one cap window of arrivals and needs no count limit.
+The queue is bounded by time, so it holds at most ten seconds of arrivals and needs no count limit, and one whose client has left is dropped without running.
 
 Rejected.
 
 - **A fixed count of lookup slots shared by every endpoint.** A burst of slow lookups took every slot and cheap lookups were refused at once.
-- **Class work deadlines of 50 and 300 ms.** About 0.1 to 1 percent of autocomplete and forward answers on US+CA take longer and would become timeouts.
+- **One lookup per CPU when the Pack does not fit in memory.** The CPU stands idle while a lookup waits on the disk.
+- **Sixteen lookups per CPU.** Twice the threads for a tenth less time.
+- **Stop a lookup after one second.** With 150 MB for the Argentina Pack on a disk that takes 0.7 ms over each read, 5 to 7 of 121 new searches failed, and 4 or 5 failed again when repeated. With 30 seconds none did.
+- **Refuse a lookup that waited 50 ms (interactive) or 300 ms (standard).** One slow lookup on a machine with one CPU made the server refuse whatever came next.
 - **Start the work deadline at arrival.** Time in the queue would cut the time to answer and change answers under load.
 - **Own worker threads that park on the queue.** At 16 concurrent reverse lookups they answered 7 to 11 percent fewer a second than the same queue served by tokens on the rayon pool.
 - **A timer per waiting lookup.** It cost about 3 percent of the CPU of a reverse lookup, where one reaper thread wakes only while every worker is busy.
 - **Refuse at once instead of queueing.** A worker frees about every millisecond under load, so a short queue answers requests a refusal would lose.
 - **Send Retry-After on a timeout.** Retrying would take as long again.
+
+Evidence.
+
+The Argentina Pack with one CPU and 240 MB on a disk that takes 0.7 ms over each read, 140 new searches from 32 clients.
+
+| Lookups at once | Time for all | Median | Slowest 5% |
+|---|---|---|---|
+| 1 | 7.1 s | 1,021 ms | 3,829 ms |
+| 4 | 2.3 s | 302 ms | 1,138 ms |
+| 8 | 1.6 s | 166 ms | 758 ms |
+| 16 | 1.4 s | 118 ms | 699 ms |
 
 ### Missing, empty and valued parameters are told apart once
 

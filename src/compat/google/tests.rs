@@ -43,7 +43,7 @@ struct Fixture {
 
 fn fixture_over(pack: &Path) -> Fixture {
     let jobs = TempDir::new("compat-google-jobs");
-    let state = AppState::open(pack, &jobs, Limits::PATIENT).expect("pack");
+    let state = AppState::open(pack, &jobs, Limits::DEFAULT).expect("pack");
     Fixture {
         _jobs: jobs,
         router: build_router(state, None, None),

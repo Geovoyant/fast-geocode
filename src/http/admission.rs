@@ -25,36 +25,10 @@ pub(crate) enum Class {
     Standard,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct QueueCaps {
-    pub(crate) interactive_ms: u32,
-    pub(crate) standard_ms: u32,
-}
-
-impl QueueCaps {
-    pub(crate) const DEFAULT: Self = Self {
-        interactive_ms: 50,
-        standard_ms: 300,
-    };
-
-    #[cfg(test)]
-    pub(crate) const PATIENT: Self = Self {
-        interactive_ms: 10_000,
-        standard_ms: 10_000,
-    };
-
-    fn of(self, class: Class) -> Duration {
-        Duration::from_millis(u64::from(match class {
-            Class::Interactive => self.interactive_ms,
-            Class::Standard => self.standard_ms,
-        }))
-    }
-}
-
 pub(crate) struct Lookups {
     pool: ThreadPool,
     queue: Arc<Queue>,
-    caps: QueueCaps,
+    queue_wait: Duration,
     work_timeout: Duration,
 }
 
@@ -98,7 +72,7 @@ enum Reply<T> {
 impl Lookups {
     pub(crate) fn new(
         workers: usize,
-        caps: QueueCaps,
+        queue_wait: Duration,
         work_timeout: Duration,
     ) -> std::io::Result<Self> {
         let workers = workers.max(1);
@@ -120,7 +94,7 @@ impl Lookups {
         Ok(Self {
             pool,
             queue,
-            caps,
+            queue_wait,
             work_timeout,
         })
     }
@@ -147,7 +121,7 @@ impl Lookups {
         });
         let drain = self
             .queue
-            .push(class, self.caps.of(class), Ticket { cancel, job });
+            .push(class, self.queue_wait, Ticket { cancel, job });
         if drain {
             let queue = Arc::clone(&self.queue);
             self.pool.spawn(move || queue.drain());
@@ -182,10 +156,10 @@ impl Queue {
         self.lines.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn push(&self, class: Class, cap: Duration, ticket: Ticket) -> bool {
+    fn push(&self, class: Class, wait: Duration, ticket: Ticket) -> bool {
         let mut lines = self.lock();
         let waiting = Waiting {
-            admit_by: Instant::now() + cap,
+            admit_by: Instant::now() + wait,
             ticket,
         };
         match class {
@@ -317,8 +291,10 @@ mod tests {
     use super::*;
     use crate::http::problem::ErrorCode;
 
-    fn lookups(caps: QueueCaps, work_timeout: Duration) -> Arc<Lookups> {
-        Arc::new(Lookups::new(1, caps, work_timeout).expect("spawn workers"))
+    const PATIENT: Duration = Duration::from_secs(10);
+
+    fn lookups(queue_wait: Duration, work_timeout: Duration) -> Arc<Lookups> {
+        Arc::new(Lookups::new(1, queue_wait, work_timeout).expect("spawn workers"))
     }
 
     async fn hold(lookups: &Arc<Lookups>) -> (mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
@@ -376,7 +352,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_free_worker_takes_interactive_lookups_before_standard_ones() {
-        let lookups = lookups(QueueCaps::PATIENT, Duration::from_secs(10));
+        let lookups = lookups(PATIENT, Duration::from_secs(10));
         let (release, held) = hold(&lookups).await;
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut tasks = Vec::new();
@@ -401,7 +377,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn waiting_lookups_schedule_no_more_drainers_than_workers() {
-        let lookups = lookups(QueueCaps::PATIENT, Duration::from_secs(10));
+        let lookups = lookups(PATIENT, Duration::from_secs(10));
         let (release, held) = hold(&lookups).await;
         let order = Arc::new(Mutex::new(Vec::new()));
         let tasks = (0..20)
@@ -424,77 +400,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_lookup_waiting_past_its_class_cap_is_refused_busy_before_it_runs() {
-        let cap = Duration::from_millis(20);
-        let lookups = lookups(
-            QueueCaps {
-                interactive_ms: 20,
-                standard_ms: 10_000,
-            },
-            Duration::from_secs(10),
-        );
+    async fn a_lookup_no_worker_takes_in_time_is_refused_busy_before_it_runs() {
+        let wait = Duration::from_millis(20);
+        let lookups = lookups(wait, Duration::from_secs(10));
         let (release, held) = hold(&lookups).await;
-        let ran = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&ran);
-        let started = Instant::now();
-        let problem = lookups
-            .run(Class::Interactive, move || {
-                flag.store(true, Ordering::Relaxed);
-                Ok(())
-            })
-            .await
-            .expect_err("the lookup waited past its cap");
-        let waited = started.elapsed();
-        assert_eq!(problem.status(), 503);
-        assert_eq!(problem.error_code(), ErrorCode::Busy);
-        assert_eq!(problem.retry_after(), Some(1));
-        assert!(waited >= cap, "{waited:?}");
-        assert!(waited < cap + Duration::from_secs(2), "{waited:?}");
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for class in [Class::Interactive, Class::Standard] {
+            let started = Instant::now();
+            let problem = submit(&lookups, class, "waiting", &order)
+                .await
+                .expect("joined")
+                .expect_err("no worker took the lookup in time");
+            let waited = started.elapsed();
+            assert_eq!(problem.status(), 503);
+            assert_eq!(problem.error_code(), ErrorCode::Busy);
+            assert_eq!(problem.retry_after(), Some(1));
+            assert!(waited >= wait, "{waited:?}");
+            assert!(waited < wait + Duration::from_secs(2), "{waited:?}");
+        }
         release.send(()).expect("release");
         held.await.expect("held");
         probe(&lookups).await;
-        assert!(!ran.load(Ordering::Relaxed));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_standard_lookup_behind_endless_interactive_lookups_is_answered_within_its_cap() {
-        let cap = Duration::from_millis(100);
-        let lookups = lookups(
-            QueueCaps {
-                interactive_ms: 10_000,
-                standard_ms: 100,
-            },
-            Duration::from_secs(10),
-        );
-        let (release, held) = hold(&lookups).await;
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let started = Instant::now();
-        let standard = submit(&lookups, Class::Standard, "s", &order);
-        queued(&lookups, 1).await;
-        let interactive = (0..50)
-            .map(|_| submit(&lookups, Class::Interactive, "i", &order))
-            .collect::<Vec<_>>();
-        let problem = standard
-            .await
-            .expect("joined")
-            .expect_err("the standard lookup waited past its cap");
-        let waited = started.elapsed();
-        assert_eq!(problem.error_code(), ErrorCode::Busy);
-        assert!(waited >= cap, "{waited:?}");
-        assert!(waited < cap + Duration::from_secs(2), "{waited:?}");
         assert!(order.lock().expect("order").is_empty());
-        release.send(()).expect("release");
-        held.await.expect("held");
-        for task in interactive {
-            assert!(task.await.expect("joined").is_ok());
-        }
-        assert_eq!(order.lock().expect("order").len(), 50);
-        assert!(!order.lock().expect("order").contains(&"s"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queued_lookup_whose_client_left_never_runs() {
-        let lookups = lookups(QueueCaps::PATIENT, Duration::from_secs(10));
+        let lookups = lookups(PATIENT, Duration::from_secs(10));
         let (release, held) = hold(&lookups).await;
         let order = Arc::new(Mutex::new(Vec::new()));
         let left = submit(&lookups, Class::Interactive, "left", &order);
@@ -509,7 +441,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_running_lookup_whose_client_left_stops_at_its_next_check() {
-        let lookups = lookups(QueueCaps::PATIENT, Duration::from_secs(60));
+        let lookups = lookups(PATIENT, Duration::from_secs(60));
         let (started, start) = oneshot::channel();
         let stopped = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stopped);
@@ -543,7 +475,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_work_deadline_starts_when_a_worker_takes_the_lookup() {
         let work = Duration::from_millis(500);
-        let lookups = lookups(QueueCaps::PATIENT, work);
+        let lookups = lookups(PATIENT, work);
         let (release, held) = hold(&lookups).await;
         let started = Instant::now();
         let waiting = Arc::clone(&lookups);
@@ -566,7 +498,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_lookup_past_its_work_deadline_answers_timeout() {
-        let lookups = lookups(QueueCaps::PATIENT, Duration::from_millis(5));
+        let lookups = lookups(PATIENT, Duration::from_millis(5));
         let problem = lookups
             .run(Class::Standard, || -> Result<()> {
                 std::thread::sleep(Duration::from_millis(20));
@@ -581,8 +513,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn dropping_the_lookups_stops_their_workers() {
-        let lookups =
-            Lookups::new(2, QueueCaps::PATIENT, Duration::from_secs(10)).expect("spawn workers");
+        let lookups = Lookups::new(2, PATIENT, Duration::from_secs(10)).expect("spawn workers");
         probe(&lookups).await;
         let queue: Weak<Queue> = Arc::downgrade(&lookups.queue);
         drop(lookups);
