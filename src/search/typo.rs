@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::HashMap, ops::RangeInclusive, rc::Rc};
 
-use levenshtein_automata::{DFA, Distance};
+use levenshtein_automata::{DFA, Distance, SINK_STATE};
 
 use super::{allowed_edits, first_chars};
 use crate::parse::lattice::automaton_builder;
@@ -67,15 +67,39 @@ impl TypoTable {
     }
 
     pub(super) fn edits(&self, other: &str) -> Option<u8> {
-        let state = other.bytes().fold(self.start, |state, byte| {
-            let column = usize::from(self.columns[usize::from(byte)]);
-            self.next[usize::from(state) * self.width + column]
-        });
+        let state = other
+            .bytes()
+            .fold(self.start, |state, byte| self.step(state, byte));
         self.edits[usize::from(state)]
+    }
+
+    fn step(&self, state: u16, byte: u8) -> u16 {
+        let column = usize::from(self.columns[usize::from(byte)]);
+        self.next[usize::from(state) * self.width + column]
     }
 
     fn bytes(&self) -> usize {
         size_of::<Self>() + size_of_val(&*self.next) + size_of_val(&*self.edits)
+    }
+}
+
+impl fst::Automaton for TypoTable {
+    type State = u16;
+
+    fn start(&self) -> u16 {
+        self.start
+    }
+
+    fn is_match(&self, state: &u16) -> bool {
+        self.edits[usize::from(*state)].is_some()
+    }
+
+    fn can_match(&self, state: &u16) -> bool {
+        u32::from(*state) != SINK_STATE
+    }
+
+    fn accept(&self, state: &u16, byte: u8) -> u16 {
+        self.step(*state, byte)
     }
 }
 

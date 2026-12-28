@@ -208,7 +208,7 @@ def refresh_extract_areas():
 
 
 def refresh_compressed_catalogs():
-    """Refreshes the .zst copies og embeds from the JSON files beside them."""
+    """Refreshes the .zst files og embeds from the JSON files beside them."""
     subprocess.run(["cargo", "test", "--release", "--locked", "--lib", "the_compressed_catalogs_are_current"],
                    cwd=ROOT, check=True, env={**os.environ, "OG_UPDATE_CONTRACT": "1"}, stdout=sys.stderr)
 

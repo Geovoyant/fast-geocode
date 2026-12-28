@@ -97,6 +97,7 @@ These flags change what it may use.
 
 Sets the memory, in MiB, for the build's buffers.
 When it is not set, og sizes the budget to what the machine can spare.
+A smaller budget takes longer and writes more to scratch disk.
 
 ```sh
 og build --region germany --memory-budget-mb 8192
