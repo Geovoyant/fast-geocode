@@ -93,39 +93,16 @@ pub struct TextSearcher {
     blocks: Arc<near::Blocks>,
     near_words: Arc<Memo<NearWords, Arc<[String]>>>,
     area_words: Arc<Memo<RowIndex, Arc<[String]>>>,
+    postal_towns: Arc<PostalTowns>,
+    postcode_areas: Arc<PostcodeAreas>,
     name_keys: Arc<Memo<RowIndex, Arc<[String]>, 16_384>>,
     place_table: Arc<pack::places::Reader>,
 }
 
-pub(crate) struct Memo<K, V, const ENTRIES: usize = { 1 << 16 }>(std::sync::Mutex<HashMap<K, V>>);
+pub(crate) use crate::util::memo::Memo;
 
-impl<K, V, const ENTRIES: usize> Default for Memo<K, V, ENTRIES> {
-    fn default() -> Self {
-        Self(std::sync::Mutex::default())
-    }
-}
-
-impl<K: Eq + std::hash::Hash, V: Clone, const ENTRIES: usize> Memo<K, V, ENTRIES> {
-    pub(crate) fn get_or(&self, key: K, make: impl FnOnce() -> Result<V>) -> Result<V> {
-        if let Some(held) = self.held().get(&key) {
-            return Ok(held.clone());
-        }
-        let made = make()?;
-        let mut held = self.held();
-        if held.len() >= ENTRIES {
-            held.clear();
-        }
-        held.insert(key, made.clone());
-        Ok(made)
-    }
-
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<K, V>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
+type PostalTowns = Memo<(Box<[Vec<String>]>, Box<str>), bool, 4_096>;
+type PostcodeAreas = Memo<Box<str>, Arc<[PostcodeArea]>, 4_096>;
 type NearWords = (Field, Box<str>, Option<Box<str>>, Edits);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -457,6 +434,8 @@ impl TextSearcher {
             blocks: Arc::new(blocks),
             near_words: Arc::default(),
             area_words: Arc::default(),
+            postal_towns: Arc::default(),
+            postcode_areas: Arc::default(),
             name_keys: Arc::default(),
             token_totals: Arc::new(token_totals),
             place_table,
@@ -1746,7 +1725,7 @@ struct QueryPostcode {
     explicit: bool,
     forms: Vec<String>,
     exact: String,
-    areas: Vec<PostcodeArea>,
+    areas: Arc<[PostcodeArea]>,
 }
 
 #[derive(Debug, Clone)]
@@ -1756,14 +1735,14 @@ struct PostcodeArea {
 }
 
 impl PostcodeArea {
-    fn new(points: Vec<[f64; 2]>, neighbour_m: f64) -> Self {
+    fn new(points: Vec<[f64; 2]>) -> Self {
         let count = points.len() as f64;
         let lon = points.iter().map(|[lon, _]| lon).sum::<f64>() / count;
         let lat = points.iter().map(|[_, lat]| lat).sum::<f64>() / count;
         let reach_m = points
             .iter()
             .map(|[point_lon, point_lat]| haversine_m(lon, lat, *point_lon, *point_lat))
-            .fold(neighbour_m.max(POSTCODE_AREA_REACH_FLOOR_M), f64::max);
+            .fold(POSTCODE_AREA_REACH_FLOOR_M, f64::max);
         Self { points, reach_m }
     }
 
@@ -1787,7 +1766,7 @@ impl QueryPostcode {
         Self {
             forms: unique_parts(vec![words.concat(), words[first_digit..].concat()]),
             exact: words.join(" "),
-            areas: Vec::new(),
+            areas: Arc::default(),
             explicit: false,
         }
     }
@@ -3556,6 +3535,8 @@ impl TextSearcher {
             blocks: &self.blocks,
             near_words: &self.near_words,
             area_words: &self.area_words,
+            postal_towns: &self.postal_towns,
+            postcode_areas: &self.postcode_areas,
             token_totals: &self.token_totals,
             place_table: &self.place_table,
             best_first: self.best_first.as_deref(),

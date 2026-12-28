@@ -270,11 +270,13 @@ impl Postcodes<'_> {
         lat: f64,
         postcode: &QueryPostcode,
     ) -> Result<bool> {
-        let Some(candidate) = self
-            .spatial
-            .context_candidates(lon, lat, POSTCODE_AREA_RADIUS_M, POSTCODE_NEIGHBOURS)?
-            .into_iter()
-            .find(|candidate| candidate.layer == Layer::Postcode)
+        let Some(candidate) = self.spatial.nearest_context_point(
+            lon,
+            lat,
+            POSTCODE_AREA_RADIUS_M,
+            POSTCODE_NEIGHBOURS,
+            |candidate| candidate.layer == Layer::Postcode,
+        )?
         else {
             return Ok(false);
         };
@@ -314,7 +316,13 @@ impl Postcodes<'_> {
         Ok(postcode)
     }
 
-    pub(super) fn postcode_areas(&self, exact: &str) -> Result<Vec<PostcodeArea>> {
+    pub(super) fn postcode_areas(&self, exact: &str) -> Result<Arc<[PostcodeArea]>> {
+        self.queries.postcode_areas.get_or(exact.into(), || {
+            self.read_postcode_areas(exact).map(Arc::from)
+        })
+    }
+
+    fn read_postcode_areas(&self, exact: &str) -> Result<Vec<PostcodeArea>> {
         let searcher = self.queries.reader.searcher();
         let ends = exact
             .char_indices()
@@ -370,33 +378,40 @@ impl Postcodes<'_> {
         areas
             .into_iter()
             .map(|members| {
-                let neighbour_m = self.nearest_other_postcode_m(&members)?;
-                Ok(PostcodeArea::new(
-                    members.into_iter().map(|(_, point)| point).collect(),
-                    neighbour_m,
-                ))
+                let mut area = PostcodeArea::new(members.iter().map(|(_, point)| *point).collect());
+                area.reach_m = self.reach_to_other_postcode_m(&members, area.reach_m)?;
+                Ok(area)
             })
             .collect()
     }
 
-    pub(super) fn nearest_other_postcode_m(&self, members: &[(RowIndex, [f64; 2])]) -> Result<f64> {
+    fn reach_to_other_postcode_m(
+        &self,
+        members: &[(RowIndex, [f64; 2])],
+        spread_m: f64,
+    ) -> Result<f64> {
         let mut nearest = POSTCODE_AREA_REACH_LIMIT_M;
         for (_, [lon, lat]) in members {
-            let other = self
-                .spatial
-                .context_candidates(*lon, *lat, POSTCODE_AREA_REACH_LIMIT_M, POSTCODE_NEIGHBOURS)?
-                .into_iter()
-                .find(|candidate| {
+            if nearest <= spread_m {
+                break;
+            }
+            let other = self.spatial.nearest_context_point(
+                *lon,
+                *lat,
+                nearest,
+                POSTCODE_NEIGHBOURS,
+                |candidate| {
                     candidate.layer == Layer::Postcode
                         && !members
                             .iter()
                             .any(|(member, _)| *member == candidate.record_id)
-                });
+                },
+            )?;
             if let Some(other) = other {
                 nearest = nearest.min(other.distance_m);
             }
         }
-        Ok(nearest)
+        Ok(nearest.max(spread_m))
     }
 
     pub(super) fn terms_with_prefix(

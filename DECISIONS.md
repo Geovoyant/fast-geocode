@@ -1242,6 +1242,29 @@ Evidence.
 
 On an Argentina Pack the 80 autocomplete searches of the country set, asked one after another 25 times each, took 261.6 and 264.2 ms in total against 281.3 and 276.6 ms, with all 12,010 beginnings of the country searches answering the same bytes.
 
+### What every search asks again is kept
+
+Where. `Memo` in `src/util/memo.rs`, `goes_by` in `src/pack/mod.rs`, `postcode_areas` and `reach_to_other_postcode_m` in `src/search/postcodes.rs`, `postal_town` in `src/search/queries.rs`, and `read_as` on `Request` in `src/search/request.rs`.
+
+Most searches in a country meet the same few answers.
+A result compares a stated name that no area carries, such as a postal town, with every name of every area around it, and a country has hundreds.
+The keys of an area's names are kept as sorted 64-bit hashes, so one comparison is a binary search and a country takes a few kilobytes.
+The area a postcode stands for, and whether a town and a postcode are written together on an address, depend only on the Pack, so they are kept too.
+Each store holds 4,096 entries and starts again when it is full.
+The distance to the next postcode counts only when it is more than the postcodes' own spread, so looking for it stops at the first one nearer than that.
+The check for a bare place reads the text the same way the search after it does, so the search takes that reading instead of parsing again.
+
+Rejected.
+
+- **Compare the names as written before folding them.** A postal town matches no area, so every name was still folded.
+- **Keep the folded names.** They take several times the memory of their hashes, and only equality is asked.
+
+Evidence.
+
+On a Denmark Pack with 2 clients, CPU a request over three rounds of 1,500 searches: 0.85 to 0.94 ms against 1.70 to 1.81 ms for full addresses, 0.73 to 1.02 against 1.25 to 1.52 for half-typed ones and 2.05 to 2.29 against 2.92 to 3.22 for misspelt ones.
+All 4,500 answers were the same bytes, and so were those of 3,881 searches and beginnings of the country set.
+On an Argentina Pack the full addresses of the country set took 5.68 to 5.82 ms against 6.10 to 6.33, and half-typed ones did not gain, because a common name spends its time walking matches.
+
 ### A search box's newer request replaces its older one, when it says so
 
 Where. `Lookups::run_latest` and `Turn` in `src/http/admission.rs`; `session` on `/autocomplete` in `src/http/server.rs`.

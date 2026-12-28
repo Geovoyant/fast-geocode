@@ -64,7 +64,14 @@ impl TextSearcher {
         #[cfg(test)]
         PIPELINE_ENTRIES.with(|entries| entries.set(entries.get() + 1));
         request.begin_pipeline();
-        let mut parsed_query = readings(&self.queries(), query_text, context, parses)?;
+        let read_as = (parses == Parses::All && context.is_empty())
+            .then(|| request.read_as.take())
+            .flatten()
+            .filter(|(text, _)| text == query_text);
+        let mut parsed_query = match read_as {
+            Some((_, read)) => read,
+            None => readings(&self.queries(), query_text, context, parses)?,
+        };
         let text_count = parsed_query.text_count;
         let explanation = parsed_query.explanation.take();
         let mut readings = parsed_query.into_readings();

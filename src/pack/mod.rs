@@ -12,6 +12,7 @@ use crate::error::{Error, IoPathExt, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::country::CountryCode;
 use crate::geo::Extent;
@@ -26,6 +27,7 @@ use crate::{
     record::{InterpolationRecord, Layer, Record, RejectedRecord, StreetRecord},
     records,
     text_index::PostcodeAreas,
+    util::{fold::search_key, memo::Memo},
 };
 use record_store::ContextRef;
 
@@ -1439,6 +1441,7 @@ pub struct Reader {
     census_codes: HashMap<RowIndex, String>,
     default_languages: HashMap<RowIndex, String>,
     language_names: HashMap<RowIndex, LanguageNames>,
+    name_keys: Memo<RowIndex, Arc<[u64]>, 4_096>,
     extents: Extents,
     timezones: Timezones,
     pub(crate) tiger_ranges: tiger::Ranges,
@@ -1537,6 +1540,7 @@ impl Reader {
             census_codes,
             default_languages,
             language_names,
+            name_keys: Memo::default(),
             extents,
             timezones,
             tiger_ranges,
@@ -1606,6 +1610,25 @@ impl Reader {
         self.language_names
             .get(&record_id)
             .map_or(&[][..], Vec::as_slice)
+    }
+
+    pub(crate) fn goes_by(&self, record_id: RowIndex, key: &str) -> Result<bool> {
+        let hash = |key: &str| xxh3_64(key.as_bytes());
+        let keys = self.name_keys.get_or(record_id, || {
+            let mut keys = self
+                .records()
+                .names(record_id)?
+                .iter()
+                .map(String::as_str)
+                .chain(self.language_names(record_id))
+                .filter_map(search_key)
+                .map(|key| hash(&key))
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            keys.dedup();
+            Ok(keys.into())
+        })?;
+        Ok(keys.binary_search(&hash(key)).is_ok())
     }
 
     pub fn language_names(&self, record_id: RowIndex) -> impl Iterator<Item = &str> {

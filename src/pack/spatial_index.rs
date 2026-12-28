@@ -1087,32 +1087,61 @@ impl Reader {
         self.nearest_context_points(lon, lat, radius_m, limit, |layer, _| Ok(layer.is_context()))
     }
 
+    pub fn nearest_context_point(
+        &self,
+        lon: f64,
+        lat: f64,
+        radius_m: f64,
+        within: usize,
+        wanted: impl Fn(&PointCandidate) -> bool,
+    ) -> Result<Option<PointCandidate>> {
+        let keep = |layer: Layer, _| Ok(layer.is_context());
+        let found = self.walk_context_points([lon, lat], radius_m, within, keep, &wanted)?;
+        Ok(found.into_iter().find(wanted))
+    }
+
     pub fn nearest_context_points(
         &self,
         lon: f64,
         lat: f64,
         radius_m: f64,
         limit: usize,
+        keep: impl FnMut(Layer, RowIndex) -> Result<bool>,
+    ) -> Result<Vec<PointCandidate>> {
+        self.walk_context_points([lon, lat], radius_m, limit, keep, |_| false)
+    }
+
+    fn walk_context_points(
+        &self,
+        [lon, lat]: [f64; 2],
+        radius_m: f64,
+        limit: usize,
         mut keep: impl FnMut(Layer, RowIndex) -> Result<bool>,
+        last: impl Fn(&PointCandidate) -> bool,
     ) -> Result<Vec<PointCandidate>> {
         let mut candidates = Vec::new();
         let mut closest = Closest::new(limit);
+        let mut last_m = f64::INFINITY;
         for found in self.context.nearest(lon, lat, radius_m)? {
             let (record_id, bound) = found?;
-            if closest.settled(bound) {
+            if closest.settled(bound) || bound > last_m {
                 break;
             }
             let (layer, point_lon, point_lat) = self.records.point(record_id)?;
             let distance_m = haversine_m(lon, lat, point_lon, point_lat);
             if distance_m <= radius_m && keep(layer, record_id)? {
                 closest.add(distance_m);
-                candidates.push(PointCandidate {
+                let candidate = PointCandidate {
                     record_id,
                     layer,
                     lon: point_lon,
                     lat: point_lat,
                     distance_m,
-                });
+                };
+                if distance_m < last_m && last(&candidate) {
+                    last_m = distance_m;
+                }
+                candidates.push(candidate);
             }
         }
         Ok(closest_candidates(candidates, limit))

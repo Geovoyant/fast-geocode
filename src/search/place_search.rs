@@ -122,13 +122,18 @@ impl PlaceSearch<'_> {
     ) -> Result<Option<(Vec<TextSearchHit>, QueryPlan, bool)>> {
         let queries = &self.completion.documents.queries;
         let read = readings(queries, query_text, &[], Parses::All)?;
-        self.coarse_read(query_text, read, filters, focus, limit, typing)
+        let places = self.coarse_read(query_text, &read, filters, focus, limit, typing)?;
+        let request = self.completion.request;
+        request
+            .read_as
+            .replace(Some((query_text.to_string(), read)));
+        Ok(places)
     }
 
     pub(super) fn coarse_read(
         &self,
         query_text: &str,
-        read: Readings,
+        read: &Readings,
         filters: &Filters<'_>,
         focus: Option<[f64; 2]>,
         limit: usize,
@@ -142,8 +147,8 @@ impl PlaceSearch<'_> {
             ..
         } = read;
         let (Some(plan), Some(pieces), Some(nesting)) = (
-            plans.into_iter().next(),
-            pieces.into_iter().next(),
+            plans.first().cloned(),
+            pieces.first().cloned(),
             nestings.first(),
         ) else {
             return Ok(None);
@@ -1817,7 +1822,7 @@ mod tests {
             .place_search(&request)
             .coarse_read(
                 "Quillmoor, Larkfield",
-                read,
+                &read,
                 &Filters::default(),
                 None,
                 5,
@@ -1862,7 +1867,7 @@ mod tests {
             let read = single_reading(&searcher, reading);
             let (hits, _, _) = searcher
                 .place_search(&Request::new(Budget::DEFAULT))
-                .coarse_read("ardela spain", read, &Filters::default(), None, 5, true)
+                .coarse_read("ardela spain", &read, &Filters::default(), None, 5, true)
                 .expect("coarse")
                 .expect("named city");
             assert_eq!(hits[0].record.id, "osm:node:4");
@@ -2023,7 +2028,7 @@ mod tests {
                 .join(" ");
             searcher
                 .place_search(&request)
-                .coarse_read(&text, read, &Filters::default(), None, 5, false)
+                .coarse_read(&text, &read, &Filters::default(), None, 5, false)
                 .expect("coarse")
                 .map(|(hits, _, _)| {
                     hits.into_iter()

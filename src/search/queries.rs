@@ -12,6 +12,8 @@ pub(super) struct Queries<'a> {
     pub(super) blocks: &'a near::Blocks,
     pub(super) near_words: &'a Memo<NearWords, Arc<[String]>>,
     pub(super) area_words: &'a Memo<RowIndex, Arc<[String]>>,
+    pub(super) postal_towns: &'a PostalTowns,
+    pub(super) postcode_areas: &'a PostcodeAreas,
     pub(super) token_totals: &'a HashMap<Field, u64>,
     pub(super) place_table: &'a crate::pack::places::Reader,
     pub(super) best_first: Option<&'a best_first::BestFirst>,
@@ -441,6 +443,13 @@ impl<'a> Queries<'a> {
     }
 
     pub(super) fn postal_town(&self, names: &[Vec<String>], postcode: &str) -> Result<bool> {
+        self.postal_towns
+            .get_or((names.into(), postcode.into()), || {
+                self.read_postal_town(names, postcode)
+            })
+    }
+
+    fn read_postal_town(&self, names: &[Vec<String>], postcode: &str) -> Result<bool> {
         let searcher = self.reader.searcher();
         for name in names {
             let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![

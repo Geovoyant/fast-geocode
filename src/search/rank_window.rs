@@ -1523,10 +1523,11 @@ mod tests {
             postcode: crate::search::QueryPostcode {
                 forms: vec!["3902".to_owned()],
                 exact: "3902".to_owned(),
-                areas: vec![crate::search::PostcodeArea::new(
-                    vec![[145.0, -38.0]],
-                    1000.0,
-                )],
+                areas: [crate::search::PostcodeArea {
+                    points: vec![[145.0, -38.0]],
+                    reach_m: 1000.0,
+                }]
+                .into(),
                 explicit: true,
             },
             ..Ranking::default()
