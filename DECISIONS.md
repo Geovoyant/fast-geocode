@@ -2882,6 +2882,24 @@ Evidence.
 A full item is about 1.2 KiB of ASCII, and the item budget is 4096 bytes.
 A test checks 256 copies of the two-byte letter e-acute are accepted and one more is rejected.
 
+### The category words ship as ready-made tables
+
+Where. `src/categories.rs` and `src/categories/compile.rs`.
+
+The binary embeds the category words as two `fst` maps and flat lists, in one zstd file that is unpacked once at startup.
+A test builds the same file from `categories.json`, so the two cannot drift, and another checks that every word answers as the catalog does.
+
+Rejected.
+
+- **Build hash maps from the JSON catalog at startup.** They held about 65 MiB of memory in every server for words that rarely change.
+- **Embed the tables unpacked.** They would grow the binary by 2.3 MB, past the 1% the release check permits.
+
+Evidence.
+
+On a Denmark Pack a server that had answered one request held 88 MiB of private memory with the hash maps and 23 MiB with the tables, and it started in 49 ms instead of 428 ms.
+The binary shrank from 50,411,608 to 50,362,640 bytes.
+Over eight interleaved rounds of 1,000 partly typed addresses, a request took 1.32 ms of CPU with the tables and 1.35 ms with the maps, and all 2,700 compared answers were the same.
+
 ### Startup warms the Pack and category tables before serving
 
 Where. `open` in `src/http/server.rs`.
