@@ -168,6 +168,9 @@ pub(crate) enum ErrorCode {
     /// The lookup ran past the server's lookup timeout and stopped. It takes
     /// as long the next time, so a retry does not help.
     Timeout,
+    /// A newer `/autocomplete` request with the same `session` arrived
+    /// before this one was answered. Drop it; the newer request answers.
+    Superseded,
     /// The Pack was built before it held what the request needs, such as
     /// the id catalogue `/places?ids=` reads. Rebuild the Pack.
     PackOutdated,
@@ -697,7 +700,8 @@ mod tests {
                 RuntimeErrorCode::UnsupportedMediaType => Some(RuntimeErrorCode::InternalError),
                 RuntimeErrorCode::InternalError => Some(RuntimeErrorCode::Busy),
                 RuntimeErrorCode::Busy => Some(RuntimeErrorCode::Timeout),
-                RuntimeErrorCode::Timeout => Some(RuntimeErrorCode::PackOutdated),
+                RuntimeErrorCode::Timeout => Some(RuntimeErrorCode::Superseded),
+                RuntimeErrorCode::Superseded => Some(RuntimeErrorCode::PackOutdated),
                 RuntimeErrorCode::PackOutdated => None,
             }
         }

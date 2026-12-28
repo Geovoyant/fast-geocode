@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -30,6 +30,71 @@ pub(crate) struct Lookups {
     queue: Arc<Queue>,
     queue_wait: Duration,
     work_timeout: Duration,
+    sessions: Arc<Mutex<Sessions>>,
+}
+
+#[derive(Default)]
+struct Sessions {
+    latest: HashMap<String, Latest>,
+    asked: u64,
+}
+
+struct Latest {
+    asked: u64,
+    cancel: Arc<AtomicBool>,
+    superseded: oneshot::Sender<()>,
+}
+
+struct Turn {
+    sessions: Arc<Mutex<Sessions>>,
+    session: String,
+    asked: u64,
+    superseded: oneshot::Receiver<()>,
+}
+
+impl Turn {
+    fn take(sessions: &Arc<Mutex<Sessions>>, session: String, cancel: Arc<AtomicBool>) -> Self {
+        let (tell, superseded) = oneshot::channel();
+        let mut held = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        held.asked += 1;
+        let asked = held.asked;
+        let before = held.latest.insert(
+            session.clone(),
+            Latest {
+                asked,
+                cancel,
+                superseded: tell,
+            },
+        );
+        drop(held);
+        if let Some(before) = before {
+            let _ = before.superseded.send(());
+            before.cancel.store(true, Ordering::Relaxed);
+        }
+        Self {
+            sessions: Arc::clone(sessions),
+            session,
+            asked,
+            superseded,
+        }
+    }
+
+    fn superseded(&mut self) -> bool {
+        self.superseded.try_recv().is_ok()
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut held = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if held
+            .latest
+            .get(&self.session)
+            .is_some_and(|latest| latest.asked == self.asked)
+        {
+            held.latest.remove(&self.session);
+        }
+    }
 }
 
 struct Queue {
@@ -96,6 +161,7 @@ impl Lookups {
             queue,
             queue_wait,
             work_timeout,
+            sessions: Arc::default(),
         })
     }
 
@@ -104,9 +170,24 @@ impl Lookups {
         T: Send + 'static,
         F: FnOnce() -> Result<T> + Send + 'static,
     {
+        self.run_latest(class, None, work).await
+    }
+
+    pub(crate) async fn run_latest<T, F>(
+        &self,
+        class: Class,
+        session: Option<String>,
+        work: F,
+    ) -> Result<T, Problem>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(Arc::clone(&cancel));
-        let (send, receive) = oneshot::channel();
+        let mut turn =
+            session.map(|session| Turn::take(&self.sessions, session, Arc::clone(&cancel)));
+        let (send, mut receive) = oneshot::channel();
         let timeout = self.work_timeout;
         let flag = Arc::clone(&cancel);
         let job = Box::new(move |admit: Admit| {
@@ -126,11 +207,30 @@ impl Lookups {
             let queue = Arc::clone(&self.queue);
             self.pool.spawn(move || queue.drain());
         }
-        match receive.await {
-            Ok(Reply::Ran(Ok(outcome))) => outcome.map_err(Problem::from),
+        let reply = match &mut turn {
+            Some(turn) => tokio::select! {
+                biased;
+                reply = &mut receive => reply,
+                Ok(()) = &mut turn.superseded => return Err(Problem::superseded()),
+            },
+            None => receive.await,
+        };
+        match reply {
+            Ok(Reply::Ran(Ok(Ok(answer)))) => Ok(answer),
+            _ if turn.as_mut().is_some_and(Turn::superseded) => Err(Problem::superseded()),
+            Ok(Reply::Ran(Ok(Err(error)))) => Err(Problem::from(error)),
             Ok(Reply::Ran(Err(payload))) => Err(Problem::panicked(payload.as_ref())),
             Ok(Reply::Refused) | Err(_) => Err(Problem::busy(RETRY_AFTER_SECONDS)),
         }
+    }
+
+    #[cfg(test)]
+    fn sessions(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .latest
+            .len()
     }
 
     #[cfg(test)]
@@ -470,6 +570,106 @@ mod tests {
         assert!(task.await.expect_err("aborted").is_cancelled());
         probe(&lookups).await;
         assert!(stopped.load(Ordering::Relaxed));
+    }
+
+    fn typed(
+        lookups: &Arc<Lookups>,
+        session: &str,
+        name: &'static str,
+        order: &Arc<Mutex<Vec<&'static str>>>,
+    ) -> tokio::task::JoinHandle<Result<(), Problem>> {
+        let lookups = Arc::clone(lookups);
+        let order = Arc::clone(order);
+        let session = Some(session.to_string());
+        tokio::spawn(async move {
+            lookups
+                .run_latest(Class::Interactive, session, move || {
+                    order.lock().expect("order").push(name);
+                    Ok(())
+                })
+                .await
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_lookup_is_superseded_by_the_next_of_its_session_and_never_runs() {
+        let lookups = lookups(PATIENT, Duration::from_secs(10));
+        let (release, held) = hold(&lookups).await;
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let first = typed(&lookups, "a", "a1", &order);
+        queued(&lookups, 1).await;
+        let other = typed(&lookups, "b", "b1", &order);
+        queued(&lookups, 2).await;
+        let plain = submit(&lookups, Class::Interactive, "plain", &order);
+        queued(&lookups, 3).await;
+        let second = typed(&lookups, "a", "a2", &order);
+        let problem = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("the superseded lookup answers while the worker is held")
+            .expect("joined")
+            .expect_err("a newer lookup of the session arrived");
+        assert_eq!(problem.status(), 409);
+        assert_eq!(problem.error_code(), ErrorCode::Superseded);
+        assert_eq!(problem.retry_after(), None);
+        release.send(()).expect("release");
+        held.await.expect("held");
+        for task in [other, plain, second] {
+            assert!(task.await.expect("joined").is_ok());
+        }
+        assert_eq!(*order.lock().expect("order"), ["b1", "plain", "a2"]);
+        assert_eq!(lookups.sessions(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_lookup_is_superseded_and_stops_at_its_next_check() {
+        let lookups = lookups(PATIENT, Duration::from_secs(10));
+        let (started, start) = oneshot::channel();
+        let (stopped, stop) = mpsc::channel();
+        let running = Arc::clone(&lookups);
+        let first = tokio::spawn(async move {
+            running
+                .run_latest(Class::Interactive, Some("a".to_string()), move || {
+                    let _ = started.send(());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        if let Err(error) = stop::check() {
+                            let _ = stopped.send(());
+                            return Err(error);
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                })
+                .await
+        });
+        start.await.expect("the worker took the first lookup");
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let second = typed(&lookups, "a", "a2", &order);
+        let problem = first
+            .await
+            .expect("joined")
+            .expect_err("a newer lookup of the session arrived");
+        assert_eq!(problem.error_code(), ErrorCode::Superseded);
+        stop.recv_timeout(Duration::from_secs(2))
+            .expect("the superseded work stopped at its check");
+        assert!(second.await.expect("joined").is_ok());
+        assert_eq!(*order.lock().expect("order"), ["a2"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lookup_that_answered_is_not_superseded_by_a_later_one() {
+        let lookups = lookups(PATIENT, Duration::from_secs(10));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for name in ["a1", "a2", "a3"] {
+            assert!(
+                typed(&lookups, "a", name, &order)
+                    .await
+                    .expect("joined")
+                    .is_ok()
+            );
+        }
+        assert_eq!(*order.lock().expect("order"), ["a1", "a2", "a3"]);
+        assert_eq!(lookups.sessions(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1206,6 +1206,25 @@ Evidence.
 
 On an Argentina Pack the 80 autocomplete searches of the country set, asked one after another 25 times each, took 261.6 and 264.2 ms in total against 281.3 and 276.6 ms, with all 12,010 beginnings of the country searches answering the same bytes.
 
+### A search box's newer request replaces its older one, when it says so
+
+Where. `Lookups::run_latest` and `Turn` in `src/http/admission.rs`; `session` on `/autocomplete` in `src/http/server.rs`.
+
+A user typing sends a request per keystroke and reads only the last answer.
+A request that names a `session` replaces the one before it of the same session: the older one, waiting or running, is answered `409` `superseded` at once, its work never starts or stops at its next check, and the worker goes to the newest request.
+A request that names no session is never replaced, so no client that has not asked for this ever loses an answer to it.
+The server holds a session only while a request of it is unanswered.
+
+Rejected.
+
+- **Replace by client address.** Many users share one address behind a proxy or an office network, and their searches would cancel each other.
+- **Answer the older request `429` or `503`.** Both tell a client to retry, and the one thing a superseded request must not do is come back.
+- **Only replace a waiting request.** A running search of a common half-typed word is the expensive one; the existing stop check ends it.
+
+Evidence.
+
+`a_queued_lookup_is_superseded_by_the_next_of_its_session_and_never_runs`, `a_running_lookup_is_superseded_and_stops_at_its_next_check` and `a_lookup_that_answered_is_not_superseded_by_a_later_one` in `src/http/admission.rs`.
+
 ## Building a Pack
 
 ### A label node's Wikidata item is not trusted to name the boundary

@@ -14,6 +14,8 @@ pub(crate) const MAX_BATCH_ID_CHARS: usize = 128;
 
 pub(crate) const UPLOAD_STALL_SECONDS: u64 = 30;
 
+pub(crate) const MAX_SESSION_CHARS: usize = 64;
+
 pub(crate) fn validate_text_length(name: &str, raw: &str) -> Result<String, Problem> {
     let text = crate::util::text::collapse_whitespace(raw).unwrap_or_default();
     if text.chars().count() > MAX_QUERY_CHARS {
@@ -22,6 +24,18 @@ pub(crate) fn validate_text_length(name: &str, raw: &str) -> Result<String, Prob
         )));
     }
     Ok(text)
+}
+
+pub(crate) fn parse_session(value: &Param) -> Result<Option<String>, Problem> {
+    let Some(session) = value.value() else {
+        return Ok(None);
+    };
+    if session.chars().count() > MAX_SESSION_CHARS {
+        return Err(Problem::malformed_parameter(format!(
+            "session must be at most {MAX_SESSION_CHARS} characters"
+        )));
+    }
+    Ok(Some(session.to_string()))
 }
 
 pub(crate) fn validate_query(raw: &str) -> Result<String, Problem> {
