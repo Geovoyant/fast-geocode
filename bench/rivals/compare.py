@@ -23,6 +23,7 @@ SEARCHES = os.environ.get("SEARCHES", "Denmark")
 SECONDS = int(os.environ.get("RUN_SECONDS", "15"))
 ROUNDS = int(os.environ.get("ROUNDS", "2"))
 SCORED = int(os.environ.get("SCORED", "1000"))
+REBUILD = os.environ.get("REBUILD", "").split(",")
 FLOOR_RATE = 100
 VISIBLE_CPUS = sorted(os.sched_getaffinity(0))
 
@@ -622,8 +623,9 @@ def size_mib(path):
 
 def build(engine):
     marker = DATA / f"{engine.name}.built"
-    if marker.exists():
+    if marker.exists() and engine.name not in REBUILD:
         return
+    marker.unlink(missing_ok=True)
     if engine.name in ("photon", "tachyon") and not (DATA / "places.jsonl").exists():
         began = time.monotonic()
         NOMINATIM.export()
@@ -637,7 +639,7 @@ def build(engine):
     with Memory() as memory:
         engine.build()
     report("build", engine=engine.name, seconds=round(time.monotonic() - began), peak_mib=memory.peak,
-           peak_own_mib=memory.peak_own, disk_mib=sum(size_mib(path) for path in engine.paths))
+           peak_own_mib=memory.peak_own, disk_mib=sum(size_mib(path) for path in engine.paths), cpus=len(CPUS), memory_mib=MEMORY)
     marker.touch()
 
 

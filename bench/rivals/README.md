@@ -18,6 +18,7 @@ On [Render](https://render.com), `render.yaml` runs the same image.
   The servers get half of the CPUs and the clients get the other half.
 - **A small server**: whether it keeps up with 100 searches a second.
   Start the image on a smaller machine with the same `/data` to test that size.
+  `REBUILD=fast-geocode` builds its file again there, and `ENGINES` names the geocoders to run.
 - **Accuracy**: 1,000 addresses, the same number with one typo in the street, 1,000 reverse lookups, and the country's searches from [`../countries`](../countries).
 
 ## How it stays fair
