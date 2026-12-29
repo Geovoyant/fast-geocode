@@ -1157,6 +1157,7 @@ A street with no numbers keeps whatever its point says.
 A street's own numbered addresses that write a stated town, within 100 m of its line, place it in that town in the same way.
 A town mapped only as a point has no area to hold its streets, and most villages in Denmark are mapped so.
 Streets of the part's name are looked up where those addresses lie closest together too.
+With the town written first, the parser often reads the street as a region, so a part that names no known area is looked up as a street whatever its label.
 The street answers at the densest of them only when its own point lies more than three reaches from them, so a street already inside its numbers keeps its point.
 Streets of the part's name inside a stated postcode or locality are looked up there as well, with any road type, so a namesake elsewhere cannot crowd them out.
 A record a stated postcode area finds joins only when the postcode gives evidence for it.
@@ -1188,6 +1189,7 @@ rue Victor Hugo 33000 Bordeaux asks for Cours Victor Hugo, whose numbers state 3
 Yonge Street Toronto M5B 2H1 answers at the numbers of Yonge Street that state M5B 2H1, not at the street's point 8 km away.
 Yonge Street M5B 2H1 asks for the street, where its numbers once filled the lookup and the answer fell to 189 Yonge Street.
 Of 500 Danish streets asked for with the town their addresses write, 486 answer first, where 305 did, and of 500 in Argentina 433 do, where 425 did.
+With the town written first, 461 of the Danish 500 answer first, where 30 did.
 La Piève VICO 20160 FR answers the postcode, not La Pieve in Italy.
 Chemin de la Cadoule Vendargues 34740 answers Chemin de la Cadoule, not Rue de la Cadoule.
 

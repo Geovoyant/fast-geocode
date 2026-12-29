@@ -81,7 +81,11 @@ impl Part {
     }
 
     fn may_name_a_street(&self) -> bool {
-        matches!(self.label, Label::Street | Label::Other)
+        match self.label {
+            Label::Street | Label::Other => true,
+            Label::Locality => false,
+            _ => self.postcode.is_none() && self.areas.is_empty(),
+        }
     }
 }
 
@@ -496,6 +500,7 @@ impl TextSearcher {
                 }
                 for &record in other {
                     if self.postcode_holds(part, record)?
+                        || self.stated_by_numbers(part, record)?
                         || self
                             .areas_holding(record)?
                             .iter()
