@@ -176,6 +176,16 @@ pub(super) struct AnswerKey {
     pub(super) record_id: RowIndex,
 }
 
+fn names_the_street(ranked: &Ranked) -> bool {
+    let matched = &ranked.hit.matched;
+    !ranked.numbered
+        && ranked.key.sought == Sought::Asked
+        && ranked.hit.record.layer == Layer::Street.as_str()
+        && ranked.hit.placement.is_held()
+        && matched.street == Some(PartMatch::Matched)
+        && matched.locality != Some(PartMatch::Unmatched)
+}
+
 fn house_in_another_region(hit: &TextSearchHit) -> bool {
     hit.record.layer == Layer::Address.as_str()
         && hit.matched.housenumber == Some(PartMatch::Matched)
@@ -501,6 +511,13 @@ impl TextSearcher {
                         }
                     }),
             );
+            if ranked.iter().any(names_the_street) {
+                for house in &mut ranked {
+                    if house.numbered && house.hit.matched.street != Some(PartMatch::Matched) {
+                        house.key.sought = Sought::StandIn;
+                    }
+                }
+            }
         }
         let mut finer = Vec::new();
         if ranked
@@ -1440,6 +1457,67 @@ mod tests {
             [rows[1].1, rows[0].0, rows[2].1, rows[3].0],
             "the stated region is not of the layer asked for"
         );
+    }
+
+    #[test]
+    fn a_street_named_by_a_number_comes_before_that_number_on_another_street() {
+        use crate::record::PlaceLayer::Locality;
+        use crate::search::test_corpus::{
+            address_record, boundary, chain, corpus, street_at, tagged, write_located,
+        };
+        let dir = corpus("numbered-street", |writer| {
+            let at = [17.99, 50.08];
+            let town = boundary(writer, Locality, "Kietrz", 1, at, None);
+            let context = || chain(&[(Locality, town)]);
+            let house = address_record("osm:node:3", "3", "Reja", Some("Kietrz"), None);
+            write_located(writer, house, at, context());
+            let mut way = street_at("osm:way:2", "3 Maja", at);
+            way.locality = Some("Kietrz".into());
+            writer.add(&way.into(), context()).expect("street");
+        });
+        let searcher = TextSearcher::open(&dir).expect("searcher");
+        let query = "3 Maja, Kietrz";
+        let options = TextSearchOptions::new(query, 5);
+        let first = |street| {
+            let request = Request::new(Budget::DEFAULT);
+            let names = searcher
+                .name_order(
+                    query,
+                    &tagged("3/street maja/street kietrz/locality"),
+                    &Filters::of(&options),
+                    None,
+                    &request,
+                )
+                .expect("names");
+            let mut hit =
+                TextSearchHit::of_record(1, searcher.pack.record_summary(1).expect("house"));
+            hit.placement = Placement::Held;
+            hit.matched.housenumber = Some(PartMatch::Matched);
+            hit.matched.street = Some(street);
+            let house = Ranked {
+                key: house_key(StreetFit::Exact, 0, 1),
+                hit,
+                numbered: true,
+            };
+            searcher
+                .order(
+                    vec![house],
+                    Vec::new(),
+                    names.as_ref(),
+                    &[],
+                    &options,
+                    Depth::Query,
+                    true,
+                    &request,
+                )
+                .expect("order")
+                .remove(0)
+                .record
+                .id
+        };
+        assert_eq!(first(PartMatch::Unmatched), "osm:way:2");
+        assert_eq!(first(PartMatch::Partial), "osm:way:2");
+        assert_eq!(first(PartMatch::Matched), "osm:node:3");
     }
 
     #[test]
