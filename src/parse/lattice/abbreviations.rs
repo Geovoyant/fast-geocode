@@ -6,9 +6,12 @@ use super::dictionary::{LIBPOSTAL_DIRECTIONALS, LIBPOSTAL_STREET_TYPES};
 use crate::util::fold::search_key;
 
 const CONCATENATED_SUFFIXES: &str = include_str!("data/concatenated_suffixes.txt");
+const STREET_NAME_TYPES: &str = include_str!("data/street_name_types.txt");
+const STREET_NAME_WORDS: &str = include_str!("data/street_name_words.txt");
 
 const MAX_SPELLINGS: usize = 8;
 const MIN_GLUED_STEM_CHARS: usize = 3;
+const MIN_NAME_STEM_CHARS: usize = 2;
 
 #[derive(Debug, Default)]
 pub(super) struct Abbreviations {
@@ -17,6 +20,7 @@ pub(super) struct Abbreviations {
     glued: FxHashMap<String, Vec<String>>,
     phrases: FxHashMap<String, Vec<(&'static str, String)>>,
     street_types: FxHashSet<String>,
+    name_endings: FxHashSet<String>,
 }
 
 pub(super) fn abbreviations() -> &'static Abbreviations {
@@ -29,18 +33,8 @@ pub(super) fn abbreviations() -> &'static Abbreviations {
             (LIBPOSTAL_STREET_TYPES, true),
             (LIBPOSTAL_DIRECTIONALS, false),
         ] {
+            table.compare(list, glues.then_some(&gluing));
             for (language, forms) in phrases(list) {
-                if let [full, variants @ ..] = &forms[..] {
-                    if glues {
-                        table.street_types.insert(full.clone());
-                    }
-                    for variant in variants.iter().filter(|variant| *variant != full) {
-                        let fulls = table.phrases.entry(variant.clone()).or_default();
-                        if !fulls.contains(&(language, full.clone())) {
-                            fulls.push((language, full.clone()));
-                        }
-                    }
-                }
                 let forms = forms
                     .into_iter()
                     .filter(|form| !form.contains(' '))
@@ -62,6 +56,8 @@ pub(super) fn abbreviations() -> &'static Abbreviations {
                 }
             }
         }
+        table.compare(STREET_NAME_TYPES, Some(&gluing));
+        table.compare(STREET_NAME_WORDS, None);
         table.glued = glued
             .into_iter()
             .map(|(form, others)| (form, others.into_iter().collect()))
@@ -71,6 +67,27 @@ pub(super) fn abbreviations() -> &'static Abbreviations {
 }
 
 impl Abbreviations {
+    fn compare(&mut self, list: &'static str, gluing: Option<&BTreeSet<&str>>) {
+        for (language, forms) in phrases(list) {
+            let [full, variants @ ..] = &forms[..] else {
+                continue;
+            };
+            if let Some(gluing) = gluing {
+                self.street_types.insert(full.clone());
+                if gluing.contains(language) {
+                    self.name_endings
+                        .extend(forms.iter().filter(|form| !form.contains(' ')).cloned());
+                }
+            }
+            for variant in variants.iter().filter(|variant| *variant != full) {
+                let fulls = self.phrases.entry(variant.clone()).or_default();
+                if !fulls.contains(&(language, full.clone())) {
+                    fulls.push((language, full.clone()));
+                }
+            }
+        }
+    }
+
     pub(super) fn spellings(&self, key: &str) -> Vec<String> {
         let words = key.split(' ').collect::<Vec<_>>();
         let mut spellings = vec![String::new()];
@@ -138,31 +155,30 @@ impl Abbreviations {
     }
 
     pub(super) fn split_glued<'w>(&self, word: &'w str) -> Option<(&'w str, &'w str)> {
-        self.glued_cuts(word, MIN_GLUED_STEM_CHARS).next()
+        cuts(word, MIN_GLUED_STEM_CHARS).find(|(_, form)| self.glued.contains_key(*form))
     }
 
-    pub(super) fn glued_cuts<'w>(
-        &self,
-        word: &'w str,
-        least_stem_chars: usize,
-    ) -> impl Iterator<Item = (&'w str, &'w str)> {
-        word.char_indices()
-            .skip(least_stem_chars)
-            .map(|(at, _)| word.split_at(at))
-            .filter(|(_, form)| self.is_glued_form(form))
+    pub(super) fn name_cuts<'w>(&self, word: &'w str) -> impl Iterator<Item = (&'w str, &'w str)> {
+        cuts(word, MIN_NAME_STEM_CHARS).filter(|(_, form)| self.is_name_ending(form))
     }
 
     pub(super) fn is_street_type(&self, word: &str) -> bool {
         self.street_types.contains(word)
     }
 
-    pub(super) fn is_glued_form(&self, word: &str) -> bool {
-        self.glued.contains_key(word)
+    pub(super) fn is_name_ending(&self, word: &str) -> bool {
+        self.name_endings.contains(word)
     }
 
     fn glued_forms(&self, form: &str) -> &[String] {
         self.glued.get(form).map_or(&[], Vec::as_slice)
     }
+}
+
+fn cuts(word: &str, least_stem_chars: usize) -> impl Iterator<Item = (&str, &str)> {
+    word.char_indices()
+        .skip(least_stem_chars)
+        .map(|(at, _)| word.split_at(at))
 }
 
 fn push(map: &mut FxHashMap<String, Vec<String>>, key: &str, value: &str) {

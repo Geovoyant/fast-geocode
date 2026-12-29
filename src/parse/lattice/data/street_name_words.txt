@@ -1,0 +1,55 @@
+# other words written short in street names, for comparing names only
+# da
+nørre|nr
+sønder|sdr
+vester|v
+vestre|v
+øster|ø
+østre|ø
+# de
+markt|mkt
+# en
+bluffs|blfs
+club|clb
+coves|cvs
+dam|dm
+drives|drs
+firebreak|fbrk
+fords|frds
+forest|frst
+forge|frg
+fork|frk
+forks|frks
+glens|glns
+greens|grns
+groves|grvs
+lake|lk
+lakes|lks
+lights|lgts
+lock|lck
+locks|lcks
+lodge|ldg
+manors|mnrs
+mission|msn|mssn
+mountain|mtn|mntn|mntain
+mountains|mtns|mntns
+neck|nck
+orchard|orch
+points|pts
+precinct|prec
+river|riv|rvr
+skyline|skln
+station|sta|stn
+stream|strm
+villages|vlgs
+ville|vl
+wood|wd
+woods|wds
+# es
+norte|nte
+# nl
+markt|mkt
+noordzijde|nz
+oostzijde|oz
+westzijde|wz
+zuidzijde|zz

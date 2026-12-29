@@ -1173,6 +1173,9 @@ Streets of the part's name inside a stated postcode or locality are looked up th
 A record a stated postcode area finds joins only when the postcode gives evidence for it.
 A street's name and the part's are the same when they differ only in how the street type or direction is written, so Pje. names Pasaje, Halleystr. names Halleystraße and S Syene Rd names South Syene Road.
 Every short word is written out from the lists the program carries, not from the Pack's own dictionaries, so a word added to a list works on Packs already built.
+Short words that only this comparison needs are in `street_name_types.txt` and `street_name_words.txt`, away from the lists the parser and autocomplete read.
+Words in the second are never read as endings glued to a name.
+Each comes from a postal or official list, a mapping community's list, or streets already written that way in OpenStreetMap.
 A type may stand glued to the name or apart from it, and before the name or after it, since maps and people differ on both.
 Several short words are written out together one language at a time, because "s" and "rd" have many readings across all of them and few within one.
 Looking a part up by name skips houses and interpolations, which a part never names, so a street's own numbers cannot fill the lookup and hide the street.
@@ -1192,6 +1195,7 @@ Rejected.
 - **Let a street named as written always come before another road type.** Rue Victor Hugo in Lille carries numbers stating 59160 and 59260, so for rue Victor Hugo 59000 Lille it would beat Boulevard Victor Hugo, whose numbers state 59000.
 - **Let numbers stating the postcode always win over the road type.** Rue de la Cadoule in Vendargues states 34740 and would beat Chemin de la Cadoule, which has no numbers to say anything.
 - **Only add the missing short words to the lists.** With "pje" added and nothing else changed, Pje. with the street and town found fewer streets than before, since a short type counted as another road type.
+- **Put every short word in `street_types.txt`.** The parser and autocomplete read that list too. With German Markt written "mkt" there, pike mkt no longer suggested Pike Place Market, and with Lake as a street type 6101 South Elsie Court, Stone Lake City was read wrong on a newly built Pack.
 - **Move a type to the other side when both ends are types.** Park Grove and Grove Park are two streets.
 - **Read the street, town and postcode again from the text, beside the parser.** It read the house number of 1600 Pennsylvania Avenue Washington as a postcode and lost the address to the street.
 

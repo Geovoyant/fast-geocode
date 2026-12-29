@@ -1,0 +1,241 @@
+# street types written short in street names, for comparing names only
+# ar
+شارع|ش
+# ast
+caleya|cleya
+caleyón|clyon
+# az
+küçə|küç
+küçəsi|küç
+# be
+praspiekt|pr-t
+# ca
+baixada|bda
+placeta|plcet
+pujada|pda|pjda
+# cs
+sídliště|sídl
+# da
+boulevard|boul
+gade|g
+kvarter|kvt
+passage|pas
+plads|pl
+stræde|str
+strædet|str
+vænge|vg
+# en
+alley|allee
+annex|anex|annx
+burgs|bgs
+busway|bswy
+camp|cmp
+center|cent|centr|cnter
+circle|circ|circl|crcl
+corners|crnrs
+creek|ck
+crescent|crsent|crsnt
+crossing|crssng
+crossover|crvr
+dale|dl
+divide|dv
+expressway|expr|expw
+grove|grov
+harbor|harb|harbr
+highway|hiway|hiwy|highwy
+landing|lndng
+line|lne
+lookout|lkout
+manor|manr
+maze|mz
+oval|ovl
+pursuit|prst
+radial|rad
+range|rg
+square|sqre
+squares|sqrs
+track|trks
+trail|trls
+traverse|tvse
+turnpike|trnpk|turnpk
+villa|vlla
+village|vlg|vill|villg|villge
+villas|vlls
+waterway|wtwy
+# es
+bulevar|boulevar|blvr
+callejón|cjn|clj
+camino|cam
+carretera|crta|carr|carret
+circular|cir
+circunvalar|ccv
+jirón|jr|jiron
+privada|priv
+travesía|trav
+troncal|trl
+vereda|vda
+# et
+plats|pl
+väljak|vk
+# eu
+enparantza|eptza
+errepidea|errep
+hiribidea|hirib
+karrika|k
+zeharkalea|zehar
+# fa
+خیابان|خ
+# fr
+carrefour|car
+chaussée|chau
+chemin|chem
+croissant|crois
+descente|dsc|desc
+domaine|dom
+esplanade|espl
+faubourg|fg|faub|fbg
+grande rue|gr|gde rue|gd rue|gr rue
+montée|mtée
+parvis|parv
+passage|pass
+promenade|pro
+quai|qu
+rocade|roc
+rond-point|rpt|rdpt|rd-pt
+sentier|sen
+tertre|trt
+traverse|trav
+vallée|val
+villa|vla
+# gl
+camiño|cmño
+estrada|estr|estda
+# he
+סמטת|סמטה|סמ
+רחוב|רח
+שדרות|שד|שדרת
+# it
+autostradale|aut.sle|aut.ale
+galleria|gall
+lungomare|l.mare|lmare
+piazzale|pzzale
+traversa|trav
+vico|v.co|vco
+# ko
+대로|daero
+# lt
+aplinkkelis|aplinkl
+kelias|kel|kl
+krantinė|krant
+skveras|skv
+takas|tak
+vieškelis|vieškl|vieskl
+# lv
+bulvāris|bulv
+laukums|lauk
+līnija|līn|lin
+# ms
+lorong|lor
+# nb
+gaten|g|gt
+plass|pl
+veg|vg
+vegen|vg
+# nl
+boulevard|blvd
+bungalowpark|bglwprk
+dreef|dr
+drift|dr
+haven|hvn
+industrieterrein|industrieterr
+kanaal|kan
+leane|ln
+loane|ln
+pad|pd
+park|prk
+plaats|plts
+polder|pldr
+polderdijk|pldrdk
+polderweg|pldrwg
+steeg|stg
+straatweg|strwg
+strjitte|str
+# pl
+aleje|al
+bulwary|bulw
+dolina|dol
+kolonia|kol
+promenada|prom
+skwer|skw
+wybrzeże|wybrz
+wzgórze|wzg
+# pt
+boulevard|bvd
+caminho municipal|cm
+conjunto|cj
+escadas|esc
+escadinhas|escnh
+estrada|est
+jardim|jd
+ladeira|ld
+largo|lrg
+loteamento|lot|loteam
+parque|pq|prq
+passagem|psg
+prolongamento|prl
+pátio|pat|pto
+viela|vla
+# ro
+fundătura|fdt
+prelungirea|prel
+# ru
+prospekt|pr-t
+бульвар|б-р|бульв|буль
+въезд|взд
+заезд|ззд
+кольцо|к-цо
+линия|лн
+магистраль|мгстр
+переезд|пер-д
+переулок|п-к
+площадка|пл-ка
+проезд|пр-д
+просек|пр-к
+просека|пр-ка
+проселок|пр-лок
+проспект|пр-т|пр-кт
+проулок|проул
+разъезд|рзд
+сквер|с-р
+спуск|с-к
+съезд|сзд
+# sv
+brink|br
+brinken|br
+bygata|bg
+bygatan|bg
+gatan|g
+gränd|gr
+gränden|gr
+park|pk
+parken|pk
+skvär|skv
+skväret|skv
+stigen|st
+strand|str
+stranden|str
+stråk|sk
+stråket|sk
+torg|tg
+torget|tg
+vägen|v
+# th
+ซอย|ซ
+ถนน|ถ
+# tr
+bulvar|bul|blv|bl
+bulvarı|bul|bulv
+meydan|mey
+meydanı|mey
+# vi
+đường tỉnh|đt
