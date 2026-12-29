@@ -1179,6 +1179,11 @@ Titles such as Saint, General and Doctor are among them, as are front words such
 A street whose name holds every word asked for, with others between them, is taken when the stated town holds it and no street there matches better.
 The street type may be left out of that check but no other word, so "Rua Nelson Farias" does not find another Rua Nelson.
 When the first reading takes a number as part of the street's name and the stated town holds that street, a house with that number on a street that does not fully match comes after it, so "3 Maja, Kietrz" is the street 3 Maja and not house 3 on Mikołaja Reja.
+A house whose number was only partly matched stays level with that street only when it stands on a street of the same name, because "1st Street" also reads as house 1 on any Street.
+A number in a street's name is the same number in digits, as a Roman numeral or as a word from `street_numbers.txt`, so 4th Avenue names Fourth Avenue and Via 20 Settembre names Via Venti Settembre.
+The lookup accepts every spelling of the number at once, so it stays one search.
+A single letter I, V or X is a number only at the end of a name and not straight after a street type, because Avenue I is not 1st Avenue.
+Words that also mean something else, such as Spanish and Portuguese "dos" and French "neuf", are left out of that list.
 Each comes from a postal or official list, a mapping community's list, or streets already written that way in OpenStreetMap.
 A type may stand glued to the name or apart from it, and before the name or after it, since maps and people differ on both.
 Several short words are written out together one language at a time, because "s" and "rd" have many readings across all of them and few within one.

@@ -6,6 +6,7 @@ mod decode;
 pub mod dictionary;
 mod features;
 mod forward_backward;
+pub(crate) mod numbers;
 mod plain;
 pub mod postcode;
 pub(crate) mod training;

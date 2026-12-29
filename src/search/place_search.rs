@@ -10,6 +10,11 @@ pub(super) struct PlaceSearch<'a> {
     pub(super) judging: judging::Judging<'a>,
 }
 
+pub(super) struct SpelledName<'a> {
+    pub(super) words: &'a [Vec<String>],
+    pub(super) written: &'a str,
+}
+
 type PointKey = (Reverse<Placement>, bool, u8, bool);
 
 #[derive(Clone, Copy)]
@@ -904,23 +909,48 @@ impl PlaceSearch<'_> {
         context: &[String],
         except: &[Layer],
     ) -> Result<Vec<(TextSearchHit, ByName)>> {
-        let words = key.split_whitespace().collect::<Vec<_>>();
+        let words = key
+            .split_whitespace()
+            .map(|word| vec![word.to_string()])
+            .collect::<Vec<_>>();
+        let name = SpelledName {
+            words: &words,
+            written,
+        };
+        self.by_spelled_name(&name, filters, focus, window, context, except)
+    }
+
+    pub(super) fn by_spelled_name(
+        &self,
+        &SpelledName { words, written }: &SpelledName<'_>,
+        filters: &Filters<'_>,
+        focus: Option<[f64; 2]>,
+        window: usize,
+        context: &[String],
+        except: &[Layer],
+    ) -> Result<Vec<(TextSearchHit, ByName)>> {
         if words.is_empty() {
             return Ok(Vec::new());
         }
+        let name_text = self.completion.documents.queries.fields.name_text;
         let mut clauses = words
             .iter()
-            .map(|word| {
-                (
-                    Occur::Must,
-                    Box::new(TermQuery::new(
-                        Term::from_field_text(
-                            self.completion.documents.queries.fields.name_text,
-                            word,
-                        ),
-                        IndexRecordOption::WithFreqs,
-                    )) as Box<dyn Query>,
-                )
+            .map(|spellings| {
+                let mut either = spellings
+                    .iter()
+                    .map(|word| {
+                        Box::new(TermQuery::new(
+                            Term::from_field_text(name_text, word),
+                            IndexRecordOption::WithFreqs,
+                        )) as Box<dyn Query>
+                    })
+                    .collect::<Vec<_>>();
+                let word = if either.len() == 1 {
+                    either.remove(0)
+                } else {
+                    Box::new(Union::sum(either)) as Box<dyn Query>
+                };
+                (Occur::Must, word)
             })
             .collect::<Vec<_>>();
         clauses.extend(self.completion.documents.queries.scope_clauses(&Filters {
@@ -986,10 +1016,16 @@ impl PlaceSearch<'_> {
             .rank_window(&searcher, &ranking)
             .rank_documents(top_docs, window, &mut |hit| Ok(filters.admit(hit)))?;
         let records = self.completion.documents.pack.records();
+        let key = words
+            .iter()
+            .filter_map(|spellings| spellings.first())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut found = Vec::with_capacity(hits.len());
         for hit in hits {
             let names = records.names(hit.record_id)?;
-            let named = |name: &String| search_key(name).as_deref() == Some(key);
+            let named = |name: &String| search_key(name).as_ref() == Some(&key);
             let exact = names.iter().any(named);
             let own = names.first().is_some_and(named);
             let band = focus_band_of(focus, hit.record.point);

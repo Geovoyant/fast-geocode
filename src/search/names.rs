@@ -1,8 +1,11 @@
 use std::collections::BTreeSet;
 
-use crate::util::geo::nearest_lon_within;
+use crate::{
+    parse::lattice::numbers::{number_at, number_spellings, numbers_in_digits},
+    util::geo::nearest_lon_within,
+};
 
-use super::*;
+use super::{place_search::SpelledName, *};
 
 pub(super) fn fineness(label: Label) -> u8 {
     match label {
@@ -680,9 +683,11 @@ impl TextSearcher {
         let mut named = Vec::new();
         let written = StreetForms::of(key, self.tagger.dictionaries());
         for asked in self.asked_keys(key) {
-            for (hit, _) in self.place_search(request).by_name(
-                &asked,
-                &asked,
+            for (hit, _) in self.place_search(request).by_spelled_name(
+                &SpelledName {
+                    words: &in_any_spelling(&asked),
+                    written: &asked,
+                },
                 filters,
                 focus,
                 NAMED_WINDOW,
@@ -766,6 +771,10 @@ impl TextSearcher {
             }
             None => &Vec::new(),
         };
+        let in_digits = written
+            .in_digits
+            .as_ref()
+            .filter(|_| kind == Some(Kind::Street));
         let mut best = Naming::None;
         let mut names = self.pack.records().names(record)?;
         if layer == Layer::Postcode.as_str() {
@@ -776,6 +785,12 @@ impl TextSearcher {
                 continue;
             };
             if name == key || kind == Some(Kind::Street) && may_be_written_as(&name, &written.whole)
+            {
+                return Ok(Naming::Whole);
+            }
+            if let Some(in_digits) = in_digits
+                && let Some(name) = numbers_in_digits(&name)
+                && may_be_written_as(&name, in_digits)
             {
                 return Ok(Naming::Whole);
             }
@@ -1522,6 +1537,7 @@ struct StreetForms {
     whole: HashSet<String>,
     type_free: Vec<String>,
     in_part: Vec<String>,
+    in_digits: Option<HashSet<String>>,
 }
 
 impl StreetForms {
@@ -1530,6 +1546,7 @@ impl StreetForms {
             whole: types_written(key),
             type_free: street_type_free(key, dictionaries),
             in_part: forms_in_part(key),
+            in_digits: numbers_in_digits(key).map(|digits| types_written(&digits)),
         }
     }
 
@@ -1589,6 +1606,23 @@ fn titles_in_full(key: &str) -> Vec<String> {
         }
     }
     full
+}
+
+fn in_any_spelling(key: &str) -> Vec<Vec<String>> {
+    let words = key.split_whitespace().collect::<Vec<_>>();
+    (0..words.len())
+        .map(|at| {
+            let mut spellings = vec![words[at].to_string()];
+            if let Some(number) = number_at(&words, at) {
+                spellings.extend(
+                    number_spellings(number)
+                        .into_iter()
+                        .filter(|spelling| spelling != words[at]),
+                );
+            }
+            spellings
+        })
+        .collect()
 }
 
 fn types_written(key: &str) -> HashSet<String> {
@@ -2354,11 +2388,14 @@ mod tests {
             "Rue Saint-Denis",
             "Generała Maczka",
             "Księdza Franciszka Rudzkiego",
+            "Via XX Settembre",
+            "Largo 1º de Maio",
+            "Fifth Lane",
         ]
         .into_iter()
         .enumerate()
         {
-            let (at, lat) = (at as i64, 41.2 + at as f64 * 0.05);
+            let (at, lat) = (at as i64, 41.2 + at as f64 * 0.045);
             nodes.push(node(100 + 2 * at, lat, 1.4, &[]));
             nodes.push(node(101 + 2 * at, lat, 1.5, &[]));
             ways.push(way(
@@ -2399,6 +2436,9 @@ mod tests {
             ("S Syene Rd, Bristol", "osm:way:105"),
             ("вул. Толстого, Bristol", "osm:way:106"),
             ("Ulrichspl., Bristol", "osm:node:200"),
+            ("Via Venti Settembre, Bristol", "osm:way:112"),
+            ("Largo Primeiro de Maio, Bristol", "osm:way:113"),
+            ("5th Lane, Bristol", "osm:way:114"),
         ] {
             assert_eq!(first(&searcher, query).as_deref(), Some(id), "{query}");
         }

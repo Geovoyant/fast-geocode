@@ -511,11 +511,28 @@ impl TextSearcher {
                         }
                     }),
             );
-            if ranked.iter().any(names_the_street) {
-                for house in &mut ranked {
-                    if house.numbered && house.hit.matched.street != Some(PartMatch::Matched) {
-                        house.key.sought = Sought::StandIn;
-                    }
+            let streets = ranked
+                .iter()
+                .filter(|ranked| names_the_street(ranked))
+                .map(|ranked| ranked.hit.record.name.clone())
+                .collect::<Vec<_>>();
+            for house in ranked.iter_mut().filter(|ranked| ranked.numbered) {
+                let QueryMatch {
+                    street,
+                    housenumber,
+                    ..
+                } = house.hit.matched;
+                let on_a_named_street = street == Some(PartMatch::Matched)
+                    && (housenumber == Some(PartMatch::Matched)
+                        || house
+                            .hit
+                            .record
+                            .address
+                            .street
+                            .as_ref()
+                            .is_some_and(|street| streets.contains(street)));
+                if !streets.is_empty() && !on_a_named_street {
+                    house.key.sought = Sought::StandIn;
                 }
             }
         }
@@ -1461,6 +1478,8 @@ mod tests {
 
     #[test]
     fn a_street_named_by_a_number_comes_before_that_number_on_another_street() {
+        use PartMatch::{Matched, Partial, Unmatched};
+
         use crate::record::PlaceLayer::Locality;
         use crate::search::test_corpus::{
             address_record, boundary, chain, corpus, street_at, tagged, write_located,
@@ -1478,7 +1497,7 @@ mod tests {
         let searcher = TextSearcher::open(&dir).expect("searcher");
         let query = "3 Maja, Kietrz";
         let options = TextSearchOptions::new(query, 5);
-        let first = |street| {
+        let first = |street, number| {
             let request = Request::new(Budget::DEFAULT);
             let names = searcher
                 .name_order(
@@ -1492,7 +1511,7 @@ mod tests {
             let mut hit =
                 TextSearchHit::of_record(1, searcher.pack.record_summary(1).expect("house"));
             hit.placement = Placement::Held;
-            hit.matched.housenumber = Some(PartMatch::Matched);
+            hit.matched.housenumber = Some(number);
             hit.matched.street = Some(street);
             let house = Ranked {
                 key: house_key(StreetFit::Exact, 0, 1),
@@ -1515,9 +1534,10 @@ mod tests {
                 .record
                 .id
         };
-        assert_eq!(first(PartMatch::Unmatched), "osm:way:2");
-        assert_eq!(first(PartMatch::Partial), "osm:way:2");
-        assert_eq!(first(PartMatch::Matched), "osm:node:3");
+        assert_eq!(first(Unmatched, Matched), "osm:way:2");
+        assert_eq!(first(Partial, Matched), "osm:way:2");
+        assert_eq!(first(Matched, Partial), "osm:way:2");
+        assert_eq!(first(Matched, Matched), "osm:node:3");
     }
 
     #[test]
