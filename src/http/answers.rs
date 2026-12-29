@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use axum::{
@@ -10,6 +13,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use xxhash_rust::xxh3::xxh3_64;
 
 use super::problem::Problem;
 
@@ -17,6 +21,7 @@ const MAX_KEPT_BYTES: u64 = 64 << 20;
 const MEMORY_SHARE: u64 = 32;
 const LARGEST_ANSWER_SHARE: usize = 16;
 const ENTRY_OVERHEAD_BYTES: usize = 512;
+const ASKED_SLOTS: usize = 1 << 16;
 
 #[derive(Clone)]
 struct Answer {
@@ -33,6 +38,7 @@ struct Kept {
 
 pub(crate) struct Answers {
     kept: Mutex<Kept>,
+    asked: Box<[AtomicU32]>,
     budget: usize,
 }
 
@@ -41,6 +47,7 @@ impl Answers {
         let budget = (available_memory_bytes / MEMORY_SHARE).min(MAX_KEPT_BYTES);
         Arc::new(Self {
             kept: Mutex::default(),
+            asked: (0..ASKED_SLOTS).map(|_| AtomicU32::new(0)).collect(),
             budget: usize::try_from(budget).unwrap_or(usize::MAX),
         })
     }
@@ -53,6 +60,13 @@ impl Answers {
         let (asked, answer) = kept.older.remove_entry(asked)?;
         self.keep(&mut kept, asked, answer.clone());
         Some(answer)
+    }
+
+    fn asked_again(&self, asked: &str) -> bool {
+        let [slot, print] = [0, 32].map(|shift| xxh3_64(asked.as_bytes()) >> shift);
+        let slot = &self.asked[slot as usize % ASKED_SLOTS];
+        let print = print as u32 | 1;
+        slot.swap(print, Ordering::Relaxed) == print
     }
 
     fn insert(&self, asked: Box<str>, answer: Answer) {
@@ -88,7 +102,7 @@ pub(crate) async fn reuse(
         return (headers, body).into_response();
     }
     let response = next.run(request).await;
-    if response.status() != StatusCode::OK {
+    if response.status() != StatusCode::OK || !answers.asked_again(&asked) {
         return response;
     }
     let (parts, body) = response.into_parts();
@@ -110,7 +124,7 @@ pub(crate) async fn reuse(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use axum::{Router, extract::RawQuery, middleware, routing::any};
     use tower::ServiceExt;
@@ -156,9 +170,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_repeated_search_gets_its_first_answer_and_a_failed_one_runs_again() {
+    async fn a_search_asked_twice_keeps_its_answer_and_a_failed_one_runs_again() {
         let router = counting(u64::MAX);
+        let (_, once) = ask(&router, "GET", "/geocode?q=a").await;
         let (_, first) = ask(&router, "GET", "/geocode?q=a").await;
+        assert_ne!(first, once);
         assert_eq!(ask(&router, "GET", "/geocode?q=a").await.1, first);
         assert_ne!(ask(&router, "GET", "/geocode?q=a&lang=fr").await.1, first);
         assert_ne!(ask(&router, "POST", "/geocode?q=a").await.1, first);
@@ -170,12 +186,17 @@ mod tests {
     #[tokio::test]
     async fn a_full_memory_drops_the_searches_asked_longest_ago() {
         let router = counting(MEMORY_SHARE * 20 * ENTRY_OVERHEAD_BYTES as u64);
+        for query in ["popular", "early"] {
+            ask(&router, "GET", &format!("/geocode?q={query}")).await;
+        }
         let (_, popular) = ask(&router, "GET", "/geocode?q=popular").await;
-        let (_, once) = ask(&router, "GET", "/geocode?q=once").await;
+        let (_, early) = ask(&router, "GET", "/geocode?q=early").await;
         for other in 0..40 {
-            ask(&router, "GET", &format!("/geocode?q={other}")).await;
+            for _ in 0..2 {
+                ask(&router, "GET", &format!("/geocode?q={other}")).await;
+            }
             assert_eq!(ask(&router, "GET", "/geocode?q=popular").await.1, popular);
         }
-        assert_ne!(ask(&router, "GET", "/geocode?q=once").await.1, once);
+        assert_ne!(ask(&router, "GET", "/geocode?q=early").await.1, early);
     }
 }

@@ -206,8 +206,8 @@ pub fn of(dataset: &str) -> Option<Licence> {
 fn catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(|| {
-        let text = zstd::decode_all(&include_bytes!("../catalog/licences.json.zst")[..])
-            .expect("catalog/licences.json.zst is zstd");
+        let text = crate::util::unpacked(include_bytes!("../catalog/licences.json.zst"))
+            .expect("catalog/licences.json.zst is one sized zstd frame");
         serde_json::from_slice(&text).expect("catalog/licences.json is a licence catalog")
     })
 }

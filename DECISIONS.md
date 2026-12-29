@@ -208,9 +208,27 @@ Evidence.
 
 selkovo for щёлково, athḗna, toukyou, and kanji read as Mandarin.
 
+### The parser follows typos in machine words, not in a built automaton
+
+Where. `Typos` in `src/parse/lattice/typos.rs`, used by `Dictionaries::fuzzy`.
+
+A misspelt span is new in nearly every search, so whatever is built for it is used once.
+Building a two-edit automaton took longer than walking the dictionaries with it.
+`Typos` keeps, for each number of edits, one bit per letter of the span reached so far, and moves them all with a few shifts per letter.
+A span has at most `MAX_FUZZY_CHARS` letters, so it fits a machine word.
+
+Rejected.
+
+- **Use the table that ranking keeps.** `TypoTable` is packed from the same automaton, so it pays for building it and gains only when a word comes back.
+
+Evidence.
+
+On a server answering misspelt Denmark addresses, reading the text took 0.46 ms of a 1.2 ms search, and a CPU profile put about a fifth of the reading in building automata.
+A test compares every count with the automaton's for ten words in six scripts.
+
 ### Lattice parser reads the span as written before other spellings and limits fuzzy matching
 
-Where. `Dictionaries::lookup`, `MIN_FUZZY_CHARS`, `MIN_FUZZY_POI_CHARS`, `SpanKey::dfa` and `is_unspaced` in `src/parse/lattice.rs`.
+Where. `Dictionaries::lookup`, `MIN_FUZZY_CHARS`, `MIN_FUZZY_POI_CHARS`, `SpanKey::typos` and `is_unspaced` in `src/parse/lattice.rs`.
 
 A span is looked up as written first, and another spelling of it (the name without its type word, an abbreviation in full) is read only when the span names nothing, so "verwaltungsgemeinschaft stockach" is the district it names, not the city "stockach".
 Fuzzy lookup is skipped for spans under 4 characters because one edit turns most two- and three-letter words into many others, and for a one-token POI span under 6 characters because POI names are many and a short word is one edit from many venues.
@@ -352,22 +370,23 @@ Evidence.
 
 TRAIN_SHARDS is 4 and MIN_TRAIN_ROWS is 1,000.
 
-### The postcode regex set gets an 8 MiB lazy DFA cache
+### The postcode patterns are one built automaton
 
-Where. `DFA_CACHE_BYTES` in `src/parse/lattice/postcode.rs`.
+Where. `Table` in `src/parse/lattice/postcode.rs`.
 
-The postcode patterns compile into one regex set whose lazy DFA cache may grow to 8 MiB a thread.
-The regex crate builds a lazy DFA only when its cache can hold the minimum the reverse NFA asks for, and the Unicode classes of every pattern make that minimum 2.9 MB.
-The cache grows only as far as it is used, so the higher limit costs nothing on a thread that needs less.
+The postcode patterns of every country are built into one sparse automaton at startup, in about 10 ms.
+It takes 24 KiB and searching it needs no memory of its own, so nothing grows with the threads.
+The patterns are plain ASCII, and a decimal digit of another script is read as its value first, so a postcode in Arabic digits also matches a pattern that names its digits.
 
 Rejected.
 
-- **The default 2 MiB limit.** It is below what the set needs, so no lazy DFA is built and every span runs on the PikeVM, on every query with a digit.
+- **A `RegexSet`.** With Unicode classes it takes 4.3 MiB and a cache of 2.9 MB or more for each thread, without which it is about 70 times slower.
+- **Every script's digits in the automaton.** It takes 212 KiB and a fifth of a second to build.
 
 Evidence.
 
-The set needs 2.9 MB of cache before a lazy DFA is built.
-Without it the PikeVM is about 70 times slower.
+On 200,000 random texts of digits, letters, spaces and hyphens both gave the same countries, in 171 to 276 ns each against 573 to 614.
+On a Denmark Pack a server started with 13.0 MiB of private memory against 19.7, and after 8 s of different searches from 2 clients held 38 against 48.
 
 ### The parser reports nesting and never drops a reading for it
 
@@ -3132,12 +3151,30 @@ The output and the audit carry each input row's own bytes, with the coordinates 
 Only the columns a lookup reads are decoded, and bytes there that are not UTF-8 become replacement characters instead of failing the row.
 Text in an encoding other than UTF-8 therefore comes out as it went in.
 
+### A server holds only what it reads
+
+Where. `unpacked` in `src/util/mod.rs`, used by `src/categories.rs`, `src/regions.rs` and `src/licences.rs`, and `spec` on `AppState` in `src/http/server.rs`.
+
+The embedded catalogs are zstd frames that state their size, so each is unpacked in one step into a buffer of that size.
+The OpenAPI document is built the first time `/openapi.json` is asked, because few servers are ever asked for it.
+
+Rejected.
+
+- **A streaming decoder.** It keeps a window of its own and grows its output by doubling, and the memory it frees stays with the process.
+- **Embed the category table unpacked.** It would add 1.3 MB, or 2.6%, to the program.
+
+Evidence.
+
+With the postcode automaton in place, a server on a Denmark Pack started with 9.7 MiB of private memory against 12.8.
+
 ### A repeated search returns its kept answer
 
 Where. `Answers` and `reuse` in `src/http/answers.rs`, laid over `/places`, `/autocomplete`, `/geocode` and `/reverse` in `native_router`.
 
 The Pack never changes while the server runs, so the same `GET` always has the same answer.
 The server keeps the finished bytes of successful answers, keyed by the exact path and query.
+An answer is kept the second time its search is asked, because most searches are never asked again and their answers took most of the memory a busy server added.
+Which searches were asked is a fixed 256 KiB table of 32-bit marks. A search that loses its mark to another is kept one repeat later.
 It keeps at most 64 MiB, or a thirty-second of the memory available at startup if that is less.
 Kept answers sit in two halves. A full recent half becomes the older half, and an answer found in the older half moves back, so searches nobody repeats fall out.
 Failures are never kept, because a timeout or a full queue passes.
@@ -3147,11 +3184,13 @@ Rejected.
 
 - **Round `focus` so nearby callers share an answer.** At three decimals, about 100 m, the first result changed for 8 percent of 180 autocompletes of a kind of place in Argentina, and a simulation of 20,000 people searching one city shared 2 percent of answers. At four decimals it shared none.
 - **Keep the ranked records instead of the bytes.** A repeat would still pay to build and serialize the answer.
+- **Keep every answer the first time.** A server kept up to 64 MiB of answers nobody asked for again.
 - **Clear everything when full.** Popular searches would all run again at once.
 
 Evidence.
 
 On an Argentina Pack, 140 searches repeated four times took 4.23 ms of processor time each before and 0.05 ms after, with every answer the same.
+After 10 s of different searches on a Denmark Pack and 2 CPUs, the server's private memory was 40 MiB against 67 MiB with 2 clients, and 46 against 89 with 64.
 
 ## Vendor-compatible APIs
 

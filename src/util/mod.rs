@@ -24,3 +24,8 @@ pub(crate) fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
         }
     }
 }
+
+pub(crate) fn unpacked(frame: &[u8]) -> Option<Vec<u8>> {
+    let size = zstd::zstd_safe::get_frame_content_size(frame).ok()??;
+    zstd::bulk::decompress(frame, usize::try_from(size).ok()?).ok()
+}

@@ -175,8 +175,8 @@ pub fn outline(id: &str) -> Option<&'static serde_json::Value> {
     static OUTLINES: OnceLock<serde_json::Value> = OnceLock::new();
     OUTLINES
         .get_or_init(|| {
-            let text = zstd::decode_all(&include_bytes!("../catalog/outlines.json.zst")[..])
-                .expect("catalog/outlines.json.zst is zstd");
+            let text = crate::util::unpacked(include_bytes!("../catalog/outlines.json.zst"))
+                .expect("catalog/outlines.json.zst is one sized zstd frame");
             serde_json::from_slice(&text).expect("catalog/outlines.json.zst holds JSON")
         })
         .get("regions")?

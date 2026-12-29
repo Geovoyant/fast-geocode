@@ -327,8 +327,28 @@ impl Weights {
     }
 
     pub(super) fn edges(&self, span: &Span, country: Option<CountryCode>) -> [f32; LABELS] {
-        let mut sums = [0.0; LABELS];
-        for feature in span.features_in(country) {
+        self.edges_from(self.shared_edges(span), span, country)
+    }
+
+    pub(super) fn shared_edges(&self, span: &Span) -> [f32; LABELS] {
+        self.add_edges([0.0; LABELS], span.features.iter().copied())
+    }
+
+    pub(super) fn edges_from(
+        &self,
+        shared: [f32; LABELS],
+        span: &Span,
+        country: Option<CountryCode>,
+    ) -> [f32; LABELS] {
+        self.add_edges(shared, span.features_only_in(country))
+    }
+
+    fn add_edges(
+        &self,
+        mut sums: [f32; LABELS],
+        features: impl Iterator<Item = u32>,
+    ) -> [f32; LABELS] {
+        for feature in features {
             let row = &self.edge[feature as usize * LABELS..][..LABELS];
             for (sum, weight) in sums.iter_mut().zip(row) {
                 *sum += weight;
