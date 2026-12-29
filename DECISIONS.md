@@ -1154,6 +1154,9 @@ A record held only by a coarser area of a stated name comes after one held by a 
 A street's own numbered addresses that state the postcode, within 100 m of its line, place it in the postcode.
 When none of them do and some state another postcode, the postcode contradicts the street.
 A street with no numbers keeps whatever its point says.
+A street's own numbered addresses that write a stated town, within 100 m of its line, place it in that town in the same way.
+A town mapped only as a point has no area to hold its streets, and most villages in Denmark are mapped so.
+Streets of the part's name are looked up where those addresses lie closest together too.
 The street answers at the densest of them only when its own point lies more than three reaches from them, so a street already inside its numbers keeps its point.
 Streets of the part's name inside a stated postcode or locality are looked up there as well, with any road type, so a namesake elsewhere cannot crowd them out.
 A record a stated postcode area finds joins only when the postcode gives evidence for it.
@@ -1168,6 +1171,7 @@ Rejected.
 - **Credit a postcode to every street of the name in the town.** A second street of that name elsewhere in the town took the credit of numbers it does not carry.
 - **Let any street the postcode does not contradict make the postcode where.** A street named Tx Drive, with no evidence either way, made 76234 where in a Decatur, TX query and the town came first.
 - **Leave out every record no other part places.** Hope Street, Exeter names the street though no area of Exeter holds it, so only a contradicting postcode or country leaves a record out.
+- **Place a street in a town by its distance from the town's point.** The street of the name nearest a village is often in the next village, while the addresses on it say which one it belongs to.
 - **Move a street to its numbers whenever its point is outside the postcode.** A postcode's own point is often far from its streets, and Kalfarveien in Bergen moved off its right point.
 - **Let a street named as written always come before another road type.** Rue Victor Hugo in Lille carries numbers stating 59160 and 59260, so for rue Victor Hugo 59000 Lille it would beat Boulevard Victor Hugo, whose numbers state 59000.
 - **Let numbers stating the postcode always win over the road type.** Rue de la Cadoule in Vendargues states 34740 and would beat Chemin de la Cadoule, which has no numbers to say anything.
@@ -1183,6 +1187,7 @@ Providence places East Providence by a longer name.
 rue Victor Hugo 33000 Bordeaux asks for Cours Victor Hugo, whose numbers state 33000.
 Yonge Street Toronto M5B 2H1 answers at the numbers of Yonge Street that state M5B 2H1, not at the street's point 8 km away.
 Yonge Street M5B 2H1 asks for the street, where its numbers once filled the lookup and the answer fell to 189 Yonge Street.
+Of 500 Danish streets asked for with the town their addresses write, 486 answer first, where 305 did, and of 500 in Argentina 433 do, where 425 did.
 La Piève VICO 20160 FR answers the postcode, not La Pieve in Italy.
 Chemin de la Cadoule Vendargues 34740 answers Chemin de la Cadoule, not Rue de la Cadoule.
 
