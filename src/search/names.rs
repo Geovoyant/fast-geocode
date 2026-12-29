@@ -43,7 +43,7 @@ pub(super) enum PlacedBy {
 #[derive(Debug, Clone)]
 struct Part {
     key: String,
-    written: HashSet<String>,
+    written: StreetForms,
     label: Label,
     areas: HashSet<RowIndex>,
     area_layers: HashSet<Layer>,
@@ -392,7 +392,7 @@ impl TextSearcher {
             for (street, hit) in houses {
                 let Some(at) = parts.iter().position(|part| {
                     part.may_name_a_street()
-                        && (part.key == street || may_be_written_as(&street, &part.written))
+                        && (part.key == street || may_be_written_as(&street, &part.written.whole))
                 }) else {
                     continue;
                 };
@@ -604,7 +604,7 @@ impl TextSearcher {
         };
         Ok(Some((
             Part {
-                written: types_written(&key),
+                written: StreetForms::of(&key, self.tagger.dictionaries()),
                 key,
                 label,
                 areas,
@@ -637,7 +637,7 @@ impl TextSearcher {
             return Ok(named.clone());
         }
         let mut named = Vec::new();
-        let written = types_written(key);
+        let written = StreetForms::of(key, self.tagger.dictionaries());
         for asked in self.asked_keys(key) {
             for (hit, _) in self.place_search(request).by_name(
                 &asked,
@@ -668,9 +668,8 @@ impl TextSearcher {
         let mut seen = HashSet::new();
         keys.extend(types_in_full(key));
         keys.retain(|key| seen.insert(key.clone()));
-        for kind in [Kind::Area, Kind::Street] {
-            keys.extend(type_free(key, kind, dictionaries));
-        }
+        keys.extend(type_free(key, Kind::Area, dictionaries));
+        keys.extend(street_type_free(key, dictionaries));
         keys
     }
 
@@ -690,7 +689,7 @@ impl TextSearcher {
     fn naming(
         &self,
         key: &str,
-        written: &HashSet<String>,
+        written: &StreetForms,
         record: RowIndex,
         layer: &str,
     ) -> Result<Naming> {
@@ -704,7 +703,7 @@ impl TextSearcher {
     fn naming_as(
         &self,
         key: &str,
-        written: &HashSet<String>,
+        written: &StreetForms,
         record: RowIndex,
         layer: &str,
     ) -> Result<Naming> {
@@ -714,7 +713,15 @@ impl TextSearcher {
         }
         let part = key.split_whitespace().collect::<Vec<_>>();
         let kind = Kind::of(layer);
-        let part_free = kind.map_or_else(Vec::new, |kind| type_free(key, kind, dictionaries));
+        let area_free;
+        let part_free = match kind {
+            Some(Kind::Street) => &written.type_free,
+            Some(Kind::Area) => {
+                area_free = type_free(key, Kind::Area, dictionaries);
+                &area_free
+            }
+            None => &Vec::new(),
+        };
         let mut best = Naming::None;
         let mut names = self.pack.records().names(record)?;
         if layer == Layer::Postcode.as_str() {
@@ -724,7 +731,8 @@ impl TextSearcher {
             let Some(name) = search_key(&name) else {
                 continue;
             };
-            if name == key || kind == Some(Kind::Street) && may_be_written_as(&name, written) {
+            if name == key || kind == Some(Kind::Street) && may_be_written_as(&name, &written.whole)
+            {
                 return Ok(Naming::Whole);
             }
             let free = kind.map_or_else(Vec::new, |kind| type_free(&name, kind, dictionaries));
@@ -1459,6 +1467,51 @@ fn all_types_in_full(words: &[&str]) -> Vec<String> {
                 .filter(|(replaced, _)| *replaced > 1)
                 .map(|(_, form)| form),
         );
+    }
+    full
+}
+
+#[derive(Debug, Clone)]
+struct StreetForms {
+    whole: HashSet<String>,
+    type_free: Vec<String>,
+}
+
+impl StreetForms {
+    fn of(key: &str, dictionaries: &Dictionaries) -> Self {
+        Self {
+            whole: types_written(key),
+            type_free: street_type_free(key, dictionaries),
+        }
+    }
+}
+
+fn street_type_free(key: &str, dictionaries: &Dictionaries) -> Vec<String> {
+    let mut free = type_free(key, Kind::Street, dictionaries);
+    let titled = free
+        .iter()
+        .flat_map(|bare| titles_in_full(bare))
+        .collect::<Vec<_>>();
+    free.extend(titled);
+    free
+}
+
+fn titles_in_full(key: &str) -> Vec<String> {
+    let words = key.split(' ').collect::<Vec<_>>();
+    if words.len() < 2 {
+        return Vec::new();
+    }
+    let mut full = Vec::new();
+    for (at, word) in words.iter().enumerate() {
+        for (_, form) in lattice::full_phrases(word) {
+            if !lattice::is_street_type(form) {
+                full.push(
+                    [&words[..at], &[form.as_str()], &words[at + 1..]]
+                        .concat()
+                        .join(" "),
+                );
+            }
+        }
     }
     full
 }
@@ -2223,6 +2276,8 @@ mod tests {
             "Толстого вулиця",
             "Kyrkogatan",
             "Orchard Hill Road",
+            "Rue Saint-Denis",
+            "Generała Maczka",
         ]
         .into_iter()
         .enumerate()
@@ -2260,6 +2315,8 @@ mod tests {
             ("P.za Dante, Bristol", "osm:way:104"),
             ("Kyrkog., Bristol", "osm:way:107"),
             ("Orch Hill Road, Bristol", "osm:way:108"),
+            ("Rue St-Denis, Bristol", "osm:way:109"),
+            ("ul. Gen. Maczka, Bristol", "osm:way:110"),
             ("S Syene Rd, Bristol", "osm:way:105"),
             ("вул. Толстого, Bristol", "osm:way:106"),
             ("Ulrichspl., Bristol", "osm:node:200"),
