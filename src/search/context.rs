@@ -234,7 +234,7 @@ fn check_segment(postings: &ContextPostings, reader: &SegmentReader) -> tantivy:
     }
 }
 
-fn internal(error: &crate::Error) -> TantivyError {
+pub(super) fn internal(error: &crate::Error) -> TantivyError {
     TantivyError::InternalError(error.to_string())
 }
 

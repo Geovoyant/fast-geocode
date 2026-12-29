@@ -1269,6 +1269,8 @@ Most searches in a country meet the same few answers.
 A result compares a stated name that no area carries, such as a postal town, with every name of every area around it, and a country has hundreds.
 The keys of an area's names are kept as sorted 64-bit hashes, so one comparison is a binary search and a country takes a few kilobytes.
 The area a postcode stands for, and whether a town and a postcode are written together on an address, depend only on the Pack, so they are kept too.
+Ranking compares the postcode of every match with the stated one by their places in the sorted postcode list, and `PostcodeColumn` in `src/search/postcode_column.rs` keeps where the postcodes under each beginning start and end.
+Without it one misspelt address unpacked the same few blocks of that list about 24 times, a third of its work.
 Each store holds 4,096 entries and starts again when it is full.
 The distance to the next postcode counts only when it is more than the postcodes' own spread, so looking for it stops at the first one nearer than that.
 The check for a bare place reads the text the same way the search after it does, so the search takes that reading instead of parsing again.
@@ -1283,6 +1285,7 @@ Evidence.
 On a Denmark Pack with 2 clients, CPU a request over three rounds of 1,500 searches: 0.85 to 0.94 ms against 1.70 to 1.81 ms for full addresses, 0.73 to 1.02 against 1.25 to 1.52 for half-typed ones and 2.05 to 2.29 against 2.92 to 3.22 for misspelt ones.
 All 4,500 answers were the same bytes, and so were those of 3,881 searches and beginnings of the country set.
 On an Argentina Pack the full addresses of the country set took 5.68 to 5.82 ms against 6.10 to 6.33, and half-typed ones did not gain, because a common name spends its time walking matches.
+Keeping the postcode places took misspelt Denmark addresses from 2.28 to 2.49 ms down to 1.60 to 1.69 over three rounds of 1,000, left the other two kinds as they were, and gave the same results for 3,881 Denmark and 4,341 Argentina searches.
 
 ### A search box's newer request replaces its older one, when it says so
 
