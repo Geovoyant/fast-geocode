@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, sync::OnceLock};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::dictionary::{LIBPOSTAL_DIRECTIONALS, LIBPOSTAL_STREET_TYPES};
 use crate::util::fold::search_key;
@@ -15,6 +15,8 @@ pub(super) struct Abbreviations {
     full: FxHashMap<String, Vec<String>>,
     short: FxHashMap<String, Vec<String>>,
     glued: FxHashMap<String, Vec<String>>,
+    phrases: FxHashMap<String, Vec<(&'static str, String)>>,
+    street_types: FxHashSet<String>,
 }
 
 pub(super) fn abbreviations() -> &'static Abbreviations {
@@ -28,6 +30,21 @@ pub(super) fn abbreviations() -> &'static Abbreviations {
             (LIBPOSTAL_DIRECTIONALS, false),
         ] {
             for (language, forms) in phrases(list) {
+                if let [full, variants @ ..] = &forms[..] {
+                    if glues {
+                        table.street_types.insert(full.clone());
+                    }
+                    for variant in variants.iter().filter(|variant| *variant != full) {
+                        let fulls = table.phrases.entry(variant.clone()).or_default();
+                        if !fulls.contains(&(language, full.clone())) {
+                            fulls.push((language, full.clone()));
+                        }
+                    }
+                }
+                let forms = forms
+                    .into_iter()
+                    .filter(|form| !form.contains(' '))
+                    .collect::<Vec<_>>();
                 let [full, variants @ ..] = &forms[..] else {
                     continue;
                 };
@@ -102,6 +119,10 @@ impl Abbreviations {
         self.full.get(word).map_or(&[], Vec::as_slice)
     }
 
+    pub(super) fn full_phrases(&self, phrase: &str) -> &[(&'static str, String)] {
+        self.phrases.get(phrase).map_or(&[], Vec::as_slice)
+    }
+
     pub(super) fn short_forms(&self, word: &str) -> &[String] {
         self.short.get(word).map_or(&[], Vec::as_slice)
     }
@@ -117,10 +138,26 @@ impl Abbreviations {
     }
 
     pub(super) fn split_glued<'w>(&self, word: &'w str) -> Option<(&'w str, &'w str)> {
+        self.glued_cuts(word, MIN_GLUED_STEM_CHARS).next()
+    }
+
+    pub(super) fn glued_cuts<'w>(
+        &self,
+        word: &'w str,
+        least_stem_chars: usize,
+    ) -> impl Iterator<Item = (&'w str, &'w str)> {
         word.char_indices()
-            .skip(MIN_GLUED_STEM_CHARS)
+            .skip(least_stem_chars)
             .map(|(at, _)| word.split_at(at))
-            .find(|(_, form)| self.glued.contains_key(*form))
+            .filter(|(_, form)| self.is_glued_form(form))
+    }
+
+    pub(super) fn is_street_type(&self, word: &str) -> bool {
+        self.street_types.contains(word)
+    }
+
+    pub(super) fn is_glued_form(&self, word: &str) -> bool {
+        self.glued.contains_key(word)
     }
 
     fn glued_forms(&self, form: &str) -> &[String] {
@@ -142,7 +179,7 @@ fn languages(list: &str) -> BTreeSet<&str> {
         .collect()
 }
 
-fn phrases(list: &str) -> Vec<(&str, Vec<String>)> {
+fn phrases(list: &'static str) -> Vec<(&'static str, Vec<String>)> {
     let mut language = "";
     let mut out = Vec::new();
     for line in list.lines() {
@@ -150,11 +187,7 @@ fn phrases(list: &str) -> Vec<(&str, Vec<String>)> {
             language = name;
             continue;
         }
-        let forms = line
-            .split('|')
-            .filter_map(search_key)
-            .filter(|form| !form.contains(' '))
-            .collect::<Vec<_>>();
+        let forms = line.split('|').filter_map(search_key).collect::<Vec<_>>();
         if !forms.is_empty() {
             out.push((language, forms));
         }

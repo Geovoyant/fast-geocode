@@ -43,6 +43,7 @@ pub(super) enum PlacedBy {
 #[derive(Debug, Clone)]
 struct Part {
     key: String,
+    written: HashSet<String>,
     label: Label,
     areas: HashSet<RowIndex>,
     area_layers: HashSet<Layer>,
@@ -59,7 +60,7 @@ struct Part {
 
 #[derive(Debug, Clone)]
 struct StatingAddress {
-    street: String,
+    street: HashSet<String>,
     point: [f64; 2],
 }
 
@@ -84,7 +85,6 @@ impl Part {
     fn may_name_a_street(&self) -> bool {
         match self.label {
             Label::Street | Label::Other => true,
-            Label::Locality => false,
             _ => self.postcode.is_none() && self.areas.is_empty(),
         }
     }
@@ -275,7 +275,7 @@ impl TextSearcher {
         let address = |street: &str, record| -> Result<StatingAddress> {
             let (_, lon, lat) = self.pack.records().point(record)?;
             Ok(StatingAddress {
-                street: street.to_owned(),
+                street: types_written(street),
                 point: [lon, lat],
             })
         };
@@ -339,7 +339,8 @@ impl TextSearcher {
             }
         }
         for town in 0..parts.len() {
-            if parts[town].label != Label::Locality {
+            let part = &parts[town];
+            if part.label != Label::Locality && (part.postcode.is_some() || part.areas.is_empty()) {
                 continue;
             }
             let within = parts[town]
@@ -389,10 +390,10 @@ impl TextSearcher {
                 houses = on_stretch;
             }
             for (street, hit) in houses {
-                let Some(at) = parts
-                    .iter()
-                    .position(|part| part.may_name_a_street() && part.key == street)
-                else {
+                let Some(at) = parts.iter().position(|part| {
+                    part.may_name_a_street()
+                        && (part.key == street || may_be_written_as(&street, &part.written))
+                }) else {
                     continue;
                 };
                 parts[at].houses.insert(hit.record_id);
@@ -603,6 +604,7 @@ impl TextSearcher {
         };
         Ok(Some((
             Part {
+                written: types_written(&key),
                 key,
                 label,
                 areas,
@@ -635,6 +637,7 @@ impl TextSearcher {
             return Ok(named.clone());
         }
         let mut named = Vec::new();
+        let written = types_written(key);
         for asked in self.asked_keys(key) {
             for (hit, _) in self.place_search(request).by_name(
                 &asked,
@@ -645,7 +648,7 @@ impl TextSearcher {
                 within,
                 &[Layer::Address, Layer::Interpolation],
             )? {
-                let naming = self.naming(key, hit.record_id, &hit.record.layer)?;
+                let naming = self.naming(key, &written, hit.record_id, &hit.record.layer)?;
                 if (naming <= Naming::BarType || other_type && naming == Naming::OtherType)
                     && !named
                         .iter()
@@ -660,9 +663,13 @@ impl TextSearcher {
     }
 
     fn asked_keys(&self, key: &str) -> Vec<String> {
+        let dictionaries = self.tagger.dictionaries();
         let mut keys = vec![key.to_string()];
+        let mut seen = HashSet::new();
+        keys.extend(types_in_full(key));
+        keys.retain(|key| seen.insert(key.clone()));
         for kind in [Kind::Area, Kind::Street] {
-            keys.extend(type_free(key, kind, self.tagger.dictionaries()));
+            keys.extend(type_free(key, kind, dictionaries));
         }
         keys
     }
@@ -676,19 +683,31 @@ impl TextSearcher {
             });
         }
         memo(&part.naming, (record, Layer::parse(layer)), || {
-            self.naming(&part.key, record, layer)
+            self.naming(&part.key, &part.written, record, layer)
         })
     }
 
-    fn naming(&self, key: &str, record: RowIndex, layer: &str) -> Result<Naming> {
+    fn naming(
+        &self,
+        key: &str,
+        written: &HashSet<String>,
+        record: RowIndex,
+        layer: &str,
+    ) -> Result<Naming> {
         let mut best = Naming::None;
         for spelling in spellings(key) {
-            best = best.min(self.naming_as(&spelling, record, layer)?);
+            best = best.min(self.naming_as(&spelling, written, record, layer)?);
         }
         Ok(best)
     }
 
-    fn naming_as(&self, key: &str, record: RowIndex, layer: &str) -> Result<Naming> {
+    fn naming_as(
+        &self,
+        key: &str,
+        written: &HashSet<String>,
+        record: RowIndex,
+        layer: &str,
+    ) -> Result<Naming> {
         let dictionaries = self.tagger.dictionaries();
         if is_code_of(&self.pack, dictionaries, key, record, layer) {
             return Ok(Naming::Whole);
@@ -705,7 +724,7 @@ impl TextSearcher {
             let Some(name) = search_key(&name) else {
                 continue;
             };
-            if name == key {
+            if name == key || kind == Some(Kind::Street) && may_be_written_as(&name, written) {
                 return Ok(Naming::Whole);
             }
             let free = kind.map_or_else(Vec::new, |kind| type_free(&name, kind, dictionaries));
@@ -886,7 +905,11 @@ impl TextSearcher {
 
     fn street_names(&self, record: RowIndex) -> Result<HashSet<String>> {
         let names = self.pack.records().names(record)?;
-        Ok(names.iter().filter_map(|name| search_key(name)).collect())
+        Ok(names
+            .iter()
+            .filter_map(|name| search_key(name))
+            .flat_map(|key| types_written(&key))
+            .collect())
     }
 
     fn postcode_evidence(&self, part: &Part, record: RowIndex) -> Result<PostcodeEvidence> {
@@ -929,7 +952,7 @@ impl TextSearcher {
     ) -> Result<Vec<[f64; 2]>> {
         let points = addresses
             .iter()
-            .filter(|address| names.contains(&address.street))
+            .filter(|address| !names.is_disjoint(&address.street))
             .map(|address| address.point)
             .collect::<Vec<_>>();
         Ok(match self.spatial.project_on_line(record, &points)? {
@@ -1329,6 +1352,8 @@ fn slot_label(layer: &str) -> Option<Label> {
     .map(|(_, label)| label)
 }
 
+const MAX_TYPE_WORDS: usize = 3;
+const MAX_TYPES_WRITTEN: usize = 16;
 const NAMED_WINDOW: usize = 50;
 
 fn is_area(layer: &str) -> bool {
@@ -1356,6 +1381,117 @@ impl Kind {
 fn removable_street_type(dictionaries: &Dictionaries, word: &str) -> bool {
     dictionaries.contains(NameField::StreetType, word)
         && !dictionaries.contains(NameField::Directional, word)
+}
+
+fn types_in_full(key: &str) -> Vec<String> {
+    let words = key.split(' ').collect::<Vec<_>>();
+    let mut full = Vec::new();
+    let mut from = 0;
+    let mut short_words = 0;
+    for (at, word) in words.iter().enumerate() {
+        let (before, rest) = key.split_at(from);
+        from += word.len() + 1;
+        let mut write = |short: &str, form: [&str; 3]| {
+            full.push([before, form[0], form[1], form[2], &rest[short.len()..]].concat());
+        };
+        let mut length = 0;
+        for (extra, next) in words[at..].iter().take(MAX_TYPE_WORDS).enumerate() {
+            length += next.len() + usize::from(extra > 0);
+            if length == key.len() {
+                break;
+            }
+            let short = &rest[..length];
+            let forms = lattice::full_phrases(short);
+            short_words += usize::from(extra == 0 && !forms.is_empty());
+            for (_, form) in forms {
+                write(short, [form, "", ""]);
+            }
+        }
+        if let Some(&short) = words.get(at + 1)
+            && lattice::is_glued_form(short)
+        {
+            let apart = &rest[..word.len() + 1 + short.len()];
+            write(apart, [word, short, ""]);
+            for (_, form) in lattice::full_phrases(short) {
+                write(apart, [word, form, ""]);
+            }
+        }
+        for (stem, short) in lattice::glued_cuts(word) {
+            write(word, [stem, " ", short]);
+            for (_, form) in lattice::full_phrases(short) {
+                write(word, [stem, form, ""]);
+                write(word, [stem, " ", form]);
+            }
+        }
+    }
+    if short_words > 1 {
+        full.extend(all_types_in_full(&words));
+    }
+    full
+}
+
+fn all_types_in_full(words: &[&str]) -> Vec<String> {
+    let languages = words
+        .iter()
+        .flat_map(|word| lattice::full_phrases(word))
+        .map(|(language, _)| *language)
+        .collect::<BTreeSet<_>>();
+    let mut full = Vec::new();
+    for language in languages {
+        let mut written = vec![(0, String::new())];
+        for word in words {
+            let mut next = Vec::new();
+            for (replaced, start) in &written {
+                let forms = lattice::full_phrases(word)
+                    .iter()
+                    .filter(|(of, _)| *of == language)
+                    .map(|(_, form)| (replaced + 1, form.as_str()));
+                for (replaced, form) in forms.chain([(*replaced, *word)]) {
+                    next.push((replaced, format!("{start} {form}").trim_start().to_string()));
+                }
+            }
+            next.truncate(MAX_TYPES_WRITTEN);
+            written = next;
+        }
+        full.extend(
+            written
+                .into_iter()
+                .filter(|(replaced, _)| *replaced > 1)
+                .map(|(_, form)| form),
+        );
+    }
+    full
+}
+
+fn types_written(key: &str) -> HashSet<String> {
+    types_in_full(key)
+        .iter()
+        .map(String::as_str)
+        .chain([key])
+        .map(type_last)
+        .collect()
+}
+
+fn may_be_written_as(name: &str, written: &HashSet<String>) -> bool {
+    written.contains(&type_last(name))
+        || types_in_full(name)
+            .iter()
+            .any(|full| written.contains(&type_last(full)))
+}
+
+fn type_last(form: &str) -> String {
+    match form.split_once(' ') {
+        Some((first, rest))
+            if lattice::is_street_type(first)
+                && !rest
+                    .split(' ')
+                    .next_back()
+                    .is_some_and(lattice::is_street_type) =>
+        {
+            format!("{rest} {first}")
+        }
+        _ => form.to_string(),
+    }
 }
 
 fn type_free(key: &str, kind: Kind, dictionaries: &Dictionaries) -> Vec<String> {
@@ -1718,16 +1854,22 @@ mod tests {
 
     static FIXTURE: LazyLock<TempDir> = LazyLock::new(|| {
         let dir = TempDir::new("names");
-        let input = dir.join("fixture.osm.pbf");
-        write_pbf(&input, &elements());
-        let options = BuildOsmOptions {
-            inputs: vec![input],
-            pack: dir.join("pack"),
-            ..BuildOsmOptions::default()
-        };
-        build_osm_pack(&options).expect("build");
+        built(&dir, &elements());
         dir
     });
+
+    fn built(dir: &TempDir, elements: &[Vec<TestElement>]) -> PathBuf {
+        let input = dir.join("fixture.osm.pbf");
+        write_pbf(&input, elements);
+        let pack = dir.join("pack");
+        build_osm_pack(&BuildOsmOptions {
+            inputs: vec![input],
+            pack: pack.clone(),
+            ..BuildOsmOptions::default()
+        })
+        .expect("build");
+        pack
+    }
 
     fn fixture() -> PathBuf {
         FIXTURE.join("pack")
@@ -1910,7 +2052,9 @@ mod tests {
         let part = &order.parts[0];
         let street = super::Layer::Street.as_str();
         let estimate = super::Layer::Interpolation.as_str();
-        let expected = searcher.naming(&part.key, 0, estimate).expect("estimate");
+        let expected = searcher
+            .naming(&part.key, &part.written, 0, estimate)
+            .expect("estimate");
         assert_ne!(
             searcher.part_naming(part, 0, street).expect("street"),
             expected
@@ -2048,6 +2192,75 @@ mod tests {
             let first = hits.first().expect("an answer");
             assert_eq!(first.record.id, "osm:way:132", "{query}");
             assert_eq!(first.matched.locality, Some(super::PartMatch::Matched));
+        }
+    }
+
+    #[test]
+    fn a_street_type_written_short_or_apart_names_the_same_street() {
+        let mut nodes = [(41.1, 1.1), (41.1, 1.9), (41.9, 1.9), (41.9, 1.1)]
+            .into_iter()
+            .zip(1..)
+            .map(|((lat, lon), id)| node(id, lat, lon, &[]))
+            .collect::<Vec<_>>();
+        let mut ways = vec![way(10, &[1, 2, 3, 4, 1], &[])];
+        let bristol = relation(
+            10,
+            &[(10, "outer")],
+            &[
+                ("admin_level", "8"),
+                ("boundary", "administrative"),
+                ("name", "Bristol"),
+                ("type", "boundary"),
+            ],
+        );
+        for (at, name) in [
+            "Avenida Tomás Guido",
+            "Pasaje Tomás Guido",
+            "Halleystraße",
+            "Goldenstedter Straße",
+            "Piazza Dante",
+            "South Syene Road",
+            "Толстого вулиця",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (at, lat) = (at as i64, 41.2 + at as f64 * 0.05);
+            nodes.push(node(100 + 2 * at, lat, 1.4, &[]));
+            nodes.push(node(101 + 2 * at, lat, 1.5, &[]));
+            ways.push(way(
+                100 + at,
+                &[100 + 2 * at, 101 + 2 * at],
+                &[("highway", "residential"), ("name", name)],
+            ));
+        }
+        nodes.push(node(
+            200,
+            41.8,
+            1.6,
+            &[
+                ("addr:housenumber", "4"),
+                ("addr:street", "Ulrichsplatz"),
+                ("addr:city", "Bristol"),
+            ],
+        ));
+        let dir = TempDir::new("street-types");
+        let searcher =
+            TextSearcher::open(built(&dir, &[nodes, ways, vec![bristol]])).expect("searcher");
+        for (query, id) in [
+            ("Pje. Tomás Guido, Bristol", "osm:way:101"),
+            ("Avda. Tomás Guido, Bristol", "osm:way:100"),
+            ("Pasaje Tomás Guido, Bristol", "osm:way:101"),
+            ("Halleystr., Bristol", "osm:way:102"),
+            ("Halleystr, Bristol", "osm:way:102"),
+            ("Halley Str., Bristol", "osm:way:102"),
+            ("Goldenstedterstraße, Bristol", "osm:way:103"),
+            ("P.za Dante, Bristol", "osm:way:104"),
+            ("S Syene Rd, Bristol", "osm:way:105"),
+            ("вул. Толстого, Bristol", "osm:way:106"),
+            ("Ulrichspl., Bristol", "osm:node:200"),
+        ] {
+            assert_eq!(first(&searcher, query).as_deref(), Some(id), "{query}");
         }
     }
 

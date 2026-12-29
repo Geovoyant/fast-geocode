@@ -772,7 +772,7 @@ parque|pque|parq|pq|pqe
 particular|parti
 partida|ptda
 pasadizo|pzo
-pasaje|psaje|psj
+pasaje|psaje|psje|pje|psj
 paseo|pº|p°|po|pso|pseo|pas|ps|p|p.o|p.º|p.°
 paseo maritimo|psmar|ps mar
 paso
