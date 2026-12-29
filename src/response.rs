@@ -1052,9 +1052,17 @@ pub fn localize_to_query(pack: &Reader, collection: &mut ForwardCollection, quer
                 let readable = |name: &String| scripts(name).is_subset(&typed);
                 let words = crate::util::fold::search_key(query).unwrap_or_default();
                 let words = words.split_whitespace().collect::<Vec<_>>();
+                let romanised = |name: &str| {
+                    alt_names.iter().any(|other| {
+                        crate::util::transliterate::to_latin(other).is_some_and(|latin| {
+                            latin.split_whitespace().eq(name.split_whitespace())
+                        })
+                    })
+                };
                 let typed_name = alt_names
                     .iter()
                     .filter(|name| fits(name) && holds_typed(name))
+                    .filter(|name| foreign || !romanised(name))
                     .min_by_key(|name| {
                         let own = crate::util::fold::search_key(name).unwrap_or_default();
                         let own = own
