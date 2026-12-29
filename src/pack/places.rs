@@ -38,10 +38,11 @@ const MADE_FROM: [&str; 8] = [
 const NAMED_ROW: RowIndex = RowIndex::MAX;
 
 const MAGIC: &[u8; 8] = b"OGPLACES";
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 const HEADER_BYTES: usize = 56;
 pub const ENTRY_BYTES: usize = 56;
 const NO_PARENT: u32 = u32::MAX;
+const NO_HOME: u32 = u32::MAX;
 const NO_TIER: u8 = 0x0f;
 const LIST_COUNT_BITS: u32 = 24;
 
@@ -78,6 +79,7 @@ pub struct Entry {
     pub importance: u8,
     pub prominence: u8,
     pub reach: u16,
+    pub home: Option<u32>,
 }
 
 fn tier_bits(tier: Option<PlaceLayer>) -> u8 {
@@ -115,6 +117,7 @@ impl Entry {
         out.push(self.importance);
         out.push(self.prominence);
         out.extend_from_slice(&self.reach.to_le_bytes());
+        out.extend_from_slice(&self.home.unwrap_or(NO_HOME).to_le_bytes());
         out.resize(start + ENTRY_BYTES, 0);
     }
 
@@ -132,6 +135,7 @@ impl Entry {
             bits => tier_of(bits - 1)?,
         };
         let parent = u32_at(32);
+        let home = u32_at(52);
         let row = Self::row(bytes);
         Ok((
             Self {
@@ -146,6 +150,7 @@ impl Entry {
                 importance: bytes[48],
                 prominence: bytes[49],
                 reach: u16::from_le_bytes([bytes[50], bytes[51]]),
+                home: (home != NO_HOME).then_some(home),
             },
             (u32_at(36), u32_at(40)),
         ))
@@ -457,6 +462,9 @@ fn made(pack: &pack::Reader, found: &Found, membership: &Membership) -> Result<M
             importance: prominence.importance,
             prominence: prominence.to_byte(),
             reach: 0,
+            home: own
+                .filter(|_| kind == Kind::Dot)
+                .map(|reference| reference.tuple_id),
         },
         parent,
         extent,
@@ -542,6 +550,7 @@ fn named_entries(written: Written) -> Vec<(String, Entry, Vec<u32>)> {
                 importance: 0,
                 prominence: 0,
                 reach: 0,
+                home: None,
             };
             (key, entry, extent)
         })
@@ -805,9 +814,11 @@ impl Reader {
     }
 
     pub fn extent(&self, id: u32) -> Result<Extent<'_>> {
-        let (_, (at, count)) = self.raw(id as usize)?;
+        let (entry, (at, count)) = self.raw(id as usize)?;
         Ok(Extent {
             reader: self,
+            outline: entry.kind == Kind::Outline,
+            home: entry.home,
             at: at as usize,
             len: count as usize,
         })
@@ -892,6 +903,8 @@ fn list_span(value: u64) -> (usize, usize) {
 #[derive(Debug, Clone, Copy)]
 pub struct Extent<'a> {
     reader: &'a Reader,
+    outline: bool,
+    home: Option<u32>,
     at: usize,
     len: usize,
 }
@@ -938,7 +951,20 @@ impl Extent<'_> {
         (low < self.len).then_some(low)
     }
 
+    pub fn home(&self) -> Option<u32> {
+        self.home
+    }
+
+    pub fn surrounds(&self, home: u32) -> bool {
+        self.outline && self.contains(home)
+    }
+
     pub fn intersects(&self, other: &Extent<'_>) -> bool {
+        if other.home.is_some_and(|home| self.surrounds(home))
+            || self.home.is_some_and(|home| other.surrounds(home))
+        {
+            return true;
+        }
         let (small, large) = if self.len <= other.len {
             (self, other)
         } else {
@@ -974,6 +1000,7 @@ mod tests {
             importance: 7,
             prominence: 3,
             reach: 0,
+            home: None,
         }
     }
 
@@ -1254,6 +1281,63 @@ mod tests {
                 .filter(|&entry| table.extent(entry).unwrap().intersects(&indiana))
                 .collect::<Vec<_>>();
             assert_eq!(within, [id("town")]);
+        }
+
+        #[test]
+        fn a_town_lies_in_the_region_around_its_point_when_its_own_houses_do_not() {
+            let mut rows = Vec::new();
+            let dir = corpus("places-offshore", |writer| {
+                let region = place(
+                    writer,
+                    Region,
+                    "Syddanmark",
+                    ObjectType::Relation,
+                    1,
+                    [9.0, 55.5],
+                    None,
+                );
+                let towns = [("Ribe", 2, 8.76), ("Bramming", 3, 8.7)].map(|(name, id, lon)| {
+                    place(
+                        writer,
+                        Locality,
+                        name,
+                        ObjectType::Node,
+                        id,
+                        [lon, 55.3],
+                        enclosed(&[(Region, region)], &[region]),
+                    )
+                });
+                for (at, town) in towns.into_iter().enumerate() {
+                    write_located(
+                        writer,
+                        address_record(
+                            ["osm:node:10", "osm:node:11"][at],
+                            "1",
+                            "Havnen",
+                            None,
+                            None,
+                        ),
+                        [8.5, 55.3],
+                        enclosed(&[(Region, region), (Locality, town)], &[]),
+                    );
+                }
+                rows.push(region);
+                rows.extend(towns);
+            });
+            let pack = pack::Reader::open(&dir).expect("pack");
+            let path = dir.join("table.places");
+            build(&pack).expect("build").write(&path, 9).expect("write");
+            let table = Reader::open(&path, 9).expect("open");
+            let extents = rows
+                .iter()
+                .map(|&row| table.extent(table.by_row(row).unwrap().unwrap()).unwrap())
+                .collect::<Vec<_>>();
+            assert!(!extents[0].contains(extents[1].get(0)));
+            assert!(extents[0].intersects(&extents[1]) && extents[1].intersects(&extents[0]));
+            assert!(
+                !extents[1].intersects(&extents[2]),
+                "two towns under one region stay apart"
+            );
         }
 
         #[test]

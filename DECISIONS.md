@@ -555,6 +555,8 @@ Where. `src/pack/places.rs`; Resolve and Judge in `src/search/placement.rs`.
 Every named place of a Pack is one entry of a place table, kept as a sidecar file named pack.ogp.places beside the Pack.
 An entry holds the place's extent, the sorted list of context tuples it covers.
 Resolve finds the places a query names through the table, and two places nest when their extents share a tuple.
+A place mapped only as a point also keeps the tuple of its point, its home, and nests with every outline that covers its home.
+Two points never nest through their homes, because neighbouring towns share one.
 Judge counts a record inside a stated place when its tuple lies in the place's extent.
 The table is tied to its Pack by fingerprint, and a server builds it when it is missing or stale, so there is one code path.
 The fingerprint covers only the sections the table is made from, because a build writes the table before it adds the last sections, and a fingerprint of the whole Pack made every server build it again, 917 s for the planet.
@@ -566,11 +568,14 @@ Rejected.
 
 - **Build the table only by the pack places command.** A server would then need a second path for a Pack without one.
 - **A Named entry for any name written in a tuple.** One stray address would put a town where it is not.
+- **Add the home to the point's extent.** Judge would then count every record of the municipality as inside the town.
 - **A Named share of one half.** A tuple whose addresses split between a mailing name and the incorporated town would name neither.
 
 Evidence.
 
 US-CA builds in 24 s and is 109 MB with 28,697 Named entries, and the planet builds in 117 s and is 920 MB with 247,954.
+The only record that Ribe, Odense or Aarhus reached in Denmark lay offshore, outside every region, so "Ribe, Region Syddanmark" read the two as apart.
+Of 367 Danish places asked for with their region, 353 answer first and all 367 in the first five, where 316 and 330 did.
 Of the 29,000 addresses with postcode 84123, 17 write Salt Lake City, so no Named entry puts that postcode in Salt Lake City.
 
 ### House numbers and short words are never typos
