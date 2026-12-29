@@ -600,6 +600,32 @@ impl TextSearcher {
         let query_text = cleaned.as_str();
 
         let filters = Filters::of(options);
+        if depth == Depth::Query
+            && let Some(settled) = self.settled_address(
+                query_text,
+                &filters,
+                options.focus,
+                limit.saturating_add(1),
+                &Request::new(self.budget),
+            )?
+        {
+            let mut hits = self.order(
+                settled.answers,
+                Vec::new(),
+                None,
+                &settled.plans,
+                options,
+                depth,
+                true,
+                request,
+            )?;
+            if hits.iter().any(|hit| !hit.placement.is_outside()) {
+                one_per_item(&self.pack, &mut hits, limit)?;
+                self.present(&mut hits, &settled.plans, settled.numbered)?;
+                self.stated_after(&mut hits, &settled.plans, options, limit)?;
+                return Ok(hits);
+            }
+        }
         let mut lead = Vec::new();
         if depth == Depth::Query
             && let Some((mut places, bare, plan)) =

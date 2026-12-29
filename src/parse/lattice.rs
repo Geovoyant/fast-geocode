@@ -6,6 +6,7 @@ mod decode;
 pub mod dictionary;
 mod features;
 mod forward_backward;
+mod plain;
 pub mod postcode;
 pub(crate) mod training;
 mod typos;
@@ -1231,21 +1232,25 @@ impl Nesting<'_> {
             return nests;
         }
         let (lefts, rights) = (self.ids(left), self.ids(right));
-        let nests = lefts.iter().any(|id| rights.contains(id))
-            || self.table.is_some_and(|table| {
-                lefts.iter().any(|&left| {
-                    table.extent(left).is_ok_and(|left| {
-                        rights.iter().any(|&right| {
-                            table
-                                .extent(right)
-                                .is_ok_and(|right| right.intersects(&left))
-                        })
-                    })
-                })
-            });
+        let nests = nested(self.table, &lefts, &rights);
         self.pairs.borrow_mut().insert((left, right), nests);
         nests
     }
+}
+
+fn nested(table: Option<&places::Reader>, lefts: &[u32], rights: &[u32]) -> bool {
+    lefts.iter().any(|id| rights.contains(id))
+        || table.is_some_and(|table| {
+            lefts.iter().any(|&left| {
+                table.extent(left).is_ok_and(|left| {
+                    rights.iter().any(|&right| {
+                        table
+                            .extent(right)
+                            .is_ok_and(|right| right.intersects(&left))
+                    })
+                })
+            })
+        })
 }
 
 fn names_a_place_of(label: Label, tier: Option<PlaceLayer>) -> bool {
