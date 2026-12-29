@@ -53,6 +53,7 @@ struct Part {
     postcode_evidence: RefCell<HashMap<RowIndex, PostcodeEvidence>>,
     stating: Vec<StatingAddress>,
     stated_by_numbers: RefCell<HashMap<RowIndex, bool>>,
+    houses: HashSet<RowIndex>,
     stating_others: Vec<StatingAddress>,
 }
 
@@ -260,16 +261,16 @@ impl TextSearcher {
             filters.countries,
             filters.bbox,
         );
-        let on_street = |asked: &str, near, within: &[String]| {
-            self.place_search(request).by_name(
-                asked,
-                asked,
-                &addresses,
-                near,
-                NAMED_WINDOW,
-                within,
-                &[],
-            )
+        let numbered = |asked: &str, layer: &Filters<'_>, near, within: &[String]| {
+            self.place_search(request)
+                .by_name(asked, asked, layer, near, NAMED_WINDOW, within, &[])
+        };
+        let on_street =
+            |asked: &str, near, within: &[String]| numbered(asked, &addresses, near, within);
+        let states = |hit: &TextSearchHit, town: &str| {
+            let stated = &hit.record.address;
+            let locality = stated.locality.as_deref().and_then(search_key)?;
+            (locality == town).then(|| stated.street.as_deref().and_then(search_key))?
         };
         let address = |street: &str, record| -> Result<StatingAddress> {
             let (_, lon, lat) = self.pack.records().point(record)?;
@@ -347,20 +348,16 @@ impl TextSearcher {
                 .map(String::from)
                 .collect::<Vec<_>>();
             let mut stating = Vec::new();
+            let mut houses = Vec::new();
             for asked in &street_keys {
                 for (hit, by_name) in on_street(asked, focus, &within)? {
-                    let stated = &hit.record.address;
-                    let Some(street) = stated.street.as_deref().and_then(search_key) else {
+                    let Some(street) = states(&hit, &parts[town].key) else {
                         continue;
                     };
-                    if stated.locality.as_deref().and_then(search_key).as_ref()
-                        != Some(&parts[town].key)
-                    {
-                        continue;
-                    }
                     for record in hit.record_id..hit.record_id + by_name.grouped {
                         stating.push(address(&street, record)?);
                     }
+                    houses.push((street, hit));
                 }
             }
             let points = stating.iter().map(|house| house.point).collect::<Vec<_>>();
@@ -374,6 +371,34 @@ impl TextSearcher {
                 }
             }
             parts[town].stating = stating;
+            if houses.is_empty() || self.has_street_in(&parts, town, &found)? {
+                continue;
+            }
+            let stretches = Filters::new(
+                Some(Layer::Interpolation.as_str()),
+                filters.countries,
+                filters.bbox,
+            );
+            let mut on_stretch = Vec::new();
+            for asked in &street_keys {
+                for (hit, _) in numbered(asked, &stretches, focus, &within)? {
+                    on_stretch.extend(states(&hit, &parts[town].key).map(|street| (street, hit)));
+                }
+            }
+            if !on_stretch.is_empty() {
+                houses = on_stretch;
+            }
+            for (street, hit) in houses {
+                let Some(at) = parts
+                    .iter()
+                    .position(|part| part.may_name_a_street() && part.key == street)
+                else {
+                    continue;
+                };
+                parts[at].houses.insert(hit.record_id);
+                parts[town].houses.insert(hit.record_id);
+                parts[at].admit(hit, &mut found);
+            }
         }
         for (at, by, hit) in near_postcode {
             if matches!(
@@ -589,6 +614,7 @@ impl TextSearcher {
                 postcode_evidence: RefCell::default(),
                 stating: Vec::new(),
                 stated_by_numbers: RefCell::default(),
+                houses: HashSet::new(),
                 stating_others: Vec::new(),
             },
             hits,
@@ -642,6 +668,13 @@ impl TextSearcher {
     }
 
     fn part_naming(&self, part: &Part, record: RowIndex, layer: &str) -> Result<Naming> {
+        if part.houses.contains(&record) {
+            return Ok(if part.may_name_a_street() {
+                Naming::Whole
+            } else {
+                Naming::None
+            });
+        }
         memo(&part.naming, (record, Layer::parse(layer)), || {
             self.naming(&part.key, record, layer)
         })
@@ -811,7 +844,32 @@ impl TextSearcher {
         })
     }
 
+    fn has_street_in(&self, parts: &[Part], town: usize, found: &[TextSearchHit]) -> Result<bool> {
+        for hit in found {
+            if hit.record.layer != Layer::Street.as_str() {
+                continue;
+            }
+            let mut named = false;
+            for part in parts.iter().filter(|part| part.may_name_a_street()) {
+                named |= self.part_naming(part, hit.record_id, &hit.record.layer)? < Naming::None;
+            }
+            if named
+                && (self.stated_by_numbers(&parts[town], hit.record_id)?
+                    || self
+                        .areas_holding(hit.record_id)?
+                        .iter()
+                        .any(|area| parts[town].areas.contains(area)))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn stated_by_numbers(&self, part: &Part, record: RowIndex) -> Result<bool> {
+        if part.houses.contains(&record) {
+            return Ok(true);
+        }
         if part.postcode.is_some() || part.stating.is_empty() {
             return Ok(false);
         }
@@ -1481,6 +1539,7 @@ mod tests {
         street(129, "Harbour Street", 1.4, 41.6);
         street(131, "Skovvej", 8.4, 41.5);
         street(132, "Skovvej", 2.2, 47.5);
+        street(133, "Kalvehave", 8.4, 41.6);
         let mut primary = |id, name, lon, lat| road(id, name, lon, lat, "primary", 0.05);
         primary(250, "Elm Street", 1.6, 41.3);
         primary(119, "Spring Street", 1.4, 44.5);
@@ -1627,6 +1686,18 @@ mod tests {
                     ("addr:housenumber", "1"),
                     ("addr:street", street),
                     ("addr:postcode", postcode),
+                ],
+            ));
+        }
+        for (at, number) in ["2", "4"].into_iter().enumerate() {
+            nodes.push(node(
+                1090 + at as i64,
+                47.51,
+                2.51 + at as f64 * 0.001,
+                &[
+                    ("addr:housenumber", number),
+                    ("addr:street", "Birkevej"),
+                    ("addr:city", "Kalvehave"),
                 ],
             ));
         }
@@ -1978,6 +2049,14 @@ mod tests {
             assert_eq!(first.record.id, "osm:way:132", "{query}");
             assert_eq!(first.matched.locality, Some(super::PartMatch::Matched));
         }
+    }
+
+    #[test]
+    fn a_street_known_only_by_its_numbers_is_found_with_its_town() {
+        let hits = ask(searcher(), "Birkevej, Kalvehave");
+        let first = hits.first().expect("an answer");
+        assert_eq!(first.record.address.street.as_deref(), Some("Birkevej"));
+        assert_eq!(first.matched.locality, Some(super::PartMatch::Matched));
     }
 
     #[test]
