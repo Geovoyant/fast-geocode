@@ -3,19 +3,13 @@ services:
     name: fast-geocode-comparison
     runtime: docker
     region: oregon
-    plan: 1c-2g
+    plan: 8c-32g
     dockerContext: bench/rivals
     dockerfilePath: bench/rivals/Dockerfile
     autoDeployTrigger: 'off'
     envVars:
       - key: STAY
         value: '1'
-      - key: ENGINES
-        value: fast-geocode,tachyon
-      - key: REBUILD
-        value: fast-geocode
-      - key: SAMPLES
-        value: '150000'
     disk:
       name: comparison
       mountPath: /data

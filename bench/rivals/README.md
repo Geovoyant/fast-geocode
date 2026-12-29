@@ -58,6 +58,39 @@ Every line is in [`results/denmark-8c-32g.jsonl`](results/denmark-8c-32g.jsonl).
 - Nominatim was asked 60 of the 140 known places, because the other 80 are half typed.
 - The wrong Pelias address answers that were logged fell back to the town. Pelias assigns some towns to a larger neighbour, which is the likely reason.
 
+## fast-geocode and Tachyon again on small machines
+
+Measured on Render on 2026-12-29, after fast-geocode began answering correctly spelt addresses before its parser runs.
+fast-geocode is at `efcfa73` and Tachyon is the same version as above.
+Top speed is from 16 clients that share the server's CPUs, as the mean of two rounds.
+The numbers behind these tables are in [`results/denmark-1c-2g-2026-12-29.jsonl`](results/denmark-1c-2g-2026-12-29.jsonl) and [`results/denmark-2c-4g-2026-12-29.jsonl`](results/denmark-2c-4g-2026-12-29.jsonl), without the wrong answers the run also logs.
+
+| | Addresses/s | Half-typed/s | Reverse/s | Serving MiB | Failed |
+| --- | --- | --- | --- | --- | --- |
+| fast-geocode, 1 CPU and 2 GB | 2,330 | 933 | 4,260 | 320 | 0 |
+| tachyon, 1 CPU and 2 GB | 4,027 | 6,022 | 7,529 | 51 | 0 |
+| fast-geocode, 2 CPUs and 4 GB | 4,954 | 1,858 | 9,364 | 318 | 0 |
+| tachyon, 2 CPUs and 4 GB | 7,014 | 10,264 | 13,386 | 54 | 0 |
+
+At a steady 100 searches a second, the median and the slowest 5% in milliseconds:
+
+| | Address ms | Half-typed ms | Reverse ms |
+| --- | --- | --- | --- |
+| fast-geocode, 1 CPU and 2 GB | 0.6 / 1.2 | 1.1 / 2.8 | 0.4 / 0.8 |
+| tachyon, 1 CPU and 2 GB | 0.4 / 0.9 | 0.3 / 0.7 | 0.3 / 0.6 |
+| fast-geocode, 2 CPUs and 4 GB | 0.7 / 1.5 | 1.3 / 3.3 | 0.4 / 0.9 |
+| tachyon, 2 CPUs and 4 GB | 0.5 / 1.1 | 0.4 / 1.0 | 0.3 / 0.7 |
+
+First answers that were right, the same on both machines:
+
+| | Address | Typo | Reverse | Known places |
+| --- | --- | --- | --- | --- |
+| fast-geocode | 1000/1000 | 992/1000 | 1000/1000 | 127/140 |
+| tachyon | 1000/1000 | 763/1000 | 996/1000 | 135/140 |
+
+- fast-geocode keeps the answers of repeated searches. With 150,000 addresses to draw from, an estimated 1 in 6 timed address searches on 2 CPUs and 1 in 25 on 1 CPU were repeats it had kept.
+- fast-geocode built its file in 212 seconds with a peak of 732 MiB on 1 CPU, and in 131 seconds with a peak of 831 MiB on 2 CPUs.
+
 ## Denmark on 1 CPU and 2 GB
 
 Measured on Render on 2026-12-28, at a steady 100 searches a second, with the clients on the same CPU.
