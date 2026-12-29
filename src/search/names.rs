@@ -1408,7 +1408,7 @@ fn types_in_full(key: &str) -> Vec<String> {
             }
         }
         if let Some(&short) = words.get(at + 1)
-            && lattice::is_glued_form(short)
+            && lattice::is_name_ending(short)
         {
             let apart = &rest[..word.len() + 1 + short.len()];
             write(apart, [word, short, ""]);
@@ -1416,7 +1416,7 @@ fn types_in_full(key: &str) -> Vec<String> {
                 write(apart, [word, form, ""]);
             }
         }
-        for (stem, short) in lattice::glued_cuts(word) {
+        for (stem, short) in lattice::name_cuts(word) {
             write(word, [stem, " ", short]);
             for (_, form) in lattice::full_phrases(short) {
                 write(word, [stem, form, ""]);
@@ -2221,6 +2221,8 @@ mod tests {
             "Piazza Dante",
             "South Syene Road",
             "Толстого вулиця",
+            "Kyrkogatan",
+            "Orchard Hill Road",
         ]
         .into_iter()
         .enumerate()
@@ -2256,6 +2258,8 @@ mod tests {
             ("Halley Str., Bristol", "osm:way:102"),
             ("Goldenstedterstraße, Bristol", "osm:way:103"),
             ("P.za Dante, Bristol", "osm:way:104"),
+            ("Kyrkog., Bristol", "osm:way:107"),
+            ("Orch Hill Road, Bristol", "osm:way:108"),
             ("S Syene Rd, Bristol", "osm:way:105"),
             ("вул. Толстого, Bristol", "osm:way:106"),
             ("Ulrichspl., Bristol", "osm:node:200"),

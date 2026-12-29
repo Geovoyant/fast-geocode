@@ -551,15 +551,13 @@ pub(crate) fn is_street_type(word: &str) -> bool {
     abbreviations::abbreviations().is_street_type(word)
 }
 
-pub(crate) fn is_glued_form(word: &str) -> bool {
-    abbreviations::abbreviations().is_glued_form(word)
+pub(crate) fn is_name_ending(word: &str) -> bool {
+    abbreviations::abbreviations().is_name_ending(word)
 }
 
-pub(crate) fn glued_cuts(word: &str) -> impl Iterator<Item = (&str, &str)> {
-    abbreviations::abbreviations().glued_cuts(word, MIN_CUT_STEM_CHARS)
+pub(crate) fn name_cuts(word: &str) -> impl Iterator<Item = (&str, &str)> {
+    abbreviations::abbreviations().name_cuts(word)
 }
-
-const MIN_CUT_STEM_CHARS: usize = 2;
 
 pub(crate) fn full_phrases(phrase: &str) -> &'static [(&'static str, String)] {
     abbreviations::abbreviations().full_phrases(phrase)
