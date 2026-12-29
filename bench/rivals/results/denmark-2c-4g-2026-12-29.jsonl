@@ -1,0 +1,45 @@
+{"kind": "machine", "cpus": 2, "visible_cpus": 32, "serving": 2, "memory_mib": 4096, "heap_mib": 2048, "extract": "https://download.openstreetmap.fr/extracts/europe/denmark-latest.osm.pbf", "model": "AMD EPYC 7R13 Processor"}
+{"kind": "extract", "data_until": "2026-12-27T02:22:01Z", "mib": 526, "chosen_cpus": [21, 22]}
+{"kind": "sample", "complete_addresses": 2617040, "kept": 150000}
+{"kind": "searches", "address": 150000, "typing": 115861, "reverse": 150000}
+{"kind": "build", "engine": "fast-geocode", "seconds": 131, "peak_mib": 831, "peak_own_mib": 691, "disk_mib": 107, "cpus": 2, "memory_mib": 4096}
+{"kind": "start", "engine": "fast-geocode", "round": 1, "seconds": 0.0}
+{"kind": "speed", "engine": "fast-geocode", "round": 1, "search": "address", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 4687.0, "ok": 70331, "failed": 0, "p50_ms": 3.29, "p95_ms": 5.47, "p99_ms": 6.9}
+{"kind": "floor", "engine": "fast-geocode", "round": 1, "search": "address", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 100.0, "ok": 1500, "failed": 0, "p50_ms": 0.77, "p95_ms": 1.45, "p99_ms": 3.15}
+{"kind": "speed", "engine": "fast-geocode", "round": 1, "search": "typing", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 1744.0, "ok": 26182, "failed": 0, "p50_ms": 8.95, "p95_ms": 13.16, "p99_ms": 16.18}
+{"kind": "floor", "engine": "fast-geocode", "round": 1, "search": "typing", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 100.0, "ok": 1500, "failed": 0, "p50_ms": 1.39, "p95_ms": 3.54, "p99_ms": 5.6}
+{"kind": "speed", "engine": "fast-geocode", "round": 1, "search": "reverse", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 8972.4, "ok": 134627, "failed": 0, "p50_ms": 1.8, "p95_ms": 3.06, "p99_ms": 3.85}
+{"kind": "floor", "engine": "fast-geocode", "round": 1, "search": "reverse", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 99.9, "ok": 1500, "failed": 0, "p50_ms": 0.49, "p95_ms": 0.97, "p99_ms": 2.06}
+{"kind": "memory", "engine": "fast-geocode", "round": 1, "with_files_mib": 334, "own_mib": 207, "peak_mib": 347}
+{"kind": "accuracy", "engine": "fast-geocode", "set": "address", "asked": 1000, "first": 1000, "top_five": 1000, "failed": 0}
+{"kind": "accuracy", "engine": "fast-geocode", "set": "typo", "asked": 1000, "first": 992, "top_five": 996, "failed": 0}
+{"kind": "accuracy", "engine": "fast-geocode", "set": "reverse", "asked": 1000, "first": 1000, "top_five": 1000, "failed": 0}
+{"kind": "accuracy", "engine": "fast-geocode", "set": "known", "asked": 140, "first": 127, "top_five": 135, "failed": 0}
+{"kind": "start", "engine": "tachyon", "round": 1, "seconds": 0.3}
+{"kind": "speed", "engine": "tachyon", "round": 1, "search": "address", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 7091.0, "ok": 106409, "failed": 0, "p50_ms": 2.16, "p95_ms": 3.1, "p99_ms": 4.21}
+{"kind": "floor", "engine": "tachyon", "round": 1, "search": "address", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 100.0, "ok": 1500, "failed": 0, "p50_ms": 0.47, "p95_ms": 1.08, "p99_ms": 2.68}
+{"kind": "speed", "engine": "tachyon", "round": 1, "search": "typing", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 10139.9, "ok": 152158, "failed": 0, "p50_ms": 1.49, "p95_ms": 2.37, "p99_ms": 3.37}
+{"kind": "floor", "engine": "tachyon", "round": 1, "search": "typing", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 100.0, "ok": 1500, "failed": 0, "p50_ms": 0.37, "p95_ms": 0.96, "p99_ms": 1.62}
+{"kind": "speed", "engine": "tachyon", "round": 1, "search": "reverse", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 13442.3, "ok": 201689, "failed": 0, "p50_ms": 1.14, "p95_ms": 1.68, "p99_ms": 2.73}
+{"kind": "floor", "engine": "tachyon", "round": 1, "search": "reverse", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 100.0, "ok": 1500, "failed": 0, "p50_ms": 0.32, "p95_ms": 0.64, "p99_ms": 1.32}
+{"kind": "memory", "engine": "tachyon", "round": 1, "with_files_mib": 55, "own_mib": 8, "peak_mib": 56}
+{"kind": "accuracy", "engine": "tachyon", "set": "address", "asked": 1000, "first": 1000, "top_five": 1000, "failed": 0}
+{"kind": "accuracy", "engine": "tachyon", "set": "typo", "asked": 1000, "first": 763, "top_five": 921, "failed": 0}
+{"kind": "accuracy", "engine": "tachyon", "set": "reverse", "asked": 1000, "first": 996, "top_five": 996, "failed": 0}
+{"kind": "accuracy", "engine": "tachyon", "set": "known", "asked": 140, "first": 135, "top_five": 139, "failed": 0}
+{"kind": "start", "engine": "tachyon", "round": 2, "seconds": 0.3}
+{"kind": "speed", "engine": "tachyon", "round": 2, "search": "address", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 6936.0, "ok": 104080, "failed": 0, "p50_ms": 2.22, "p95_ms": 3.19, "p99_ms": 3.93}
+{"kind": "floor", "engine": "tachyon", "round": 2, "search": "address", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 100.0, "ok": 1500, "failed": 0, "p50_ms": 0.5, "p95_ms": 1.15, "p99_ms": 2.09}
+{"kind": "speed", "engine": "tachyon", "round": 2, "search": "typing", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 10387.2, "ok": 155866, "failed": 0, "p50_ms": 1.46, "p95_ms": 2.28, "p99_ms": 3.26}
+{"kind": "floor", "engine": "tachyon", "round": 2, "search": "typing", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 100.0, "ok": 1500, "failed": 0, "p50_ms": 0.39, "p95_ms": 1.04, "p99_ms": 2.2}
+{"kind": "speed", "engine": "tachyon", "round": 2, "search": "reverse", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 13329.1, "ok": 199994, "failed": 0, "p50_ms": 1.14, "p95_ms": 1.65, "p99_ms": 2.71}
+{"kind": "floor", "engine": "tachyon", "round": 2, "search": "reverse", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 100.0, "ok": 1500, "failed": 0, "p50_ms": 0.3, "p95_ms": 0.7, "p99_ms": 1.56}
+{"kind": "memory", "engine": "tachyon", "round": 2, "with_files_mib": 52, "own_mib": 5, "peak_mib": 53}
+{"kind": "start", "engine": "fast-geocode", "round": 2, "seconds": 0.3}
+{"kind": "speed", "engine": "fast-geocode", "round": 2, "search": "address", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 5221.3, "ok": 78349, "failed": 0, "p50_ms": 3.01, "p95_ms": 4.8, "p99_ms": 6.05}
+{"kind": "floor", "engine": "fast-geocode", "round": 2, "search": "address", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 100.0, "ok": 1500, "failed": 0, "p50_ms": 0.64, "p95_ms": 1.52, "p99_ms": 3.14}
+{"kind": "speed", "engine": "fast-geocode", "round": 2, "search": "typing", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 1972.2, "ok": 29605, "failed": 0, "p50_ms": 7.95, "p95_ms": 11.65, "p99_ms": 14.13}
+{"kind": "floor", "engine": "fast-geocode", "round": 2, "search": "typing", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 100.0, "ok": 1500, "failed": 0, "p50_ms": 1.19, "p95_ms": 3.12, "p99_ms": 4.62}
+{"kind": "speed", "engine": "fast-geocode", "round": 2, "search": "reverse", "cpus": 2, "memory_mib": 4096, "connections": 16, "per_second": 9754.6, "ok": 146371, "failed": 0, "p50_ms": 1.67, "p95_ms": 2.72, "p99_ms": 3.38}
+{"kind": "floor", "engine": "fast-geocode", "round": 2, "search": "reverse", "cpus": 2, "memory_mib": 4096, "rate": 100, "connections": 64, "per_second": 100.0, "ok": 1500, "failed": 0, "p50_ms": 0.4, "p95_ms": 0.88, "p99_ms": 1.35}
+{"kind": "memory", "engine": "fast-geocode", "round": 2, "with_files_mib": 301, "own_mib": 187, "peak_mib": 340}
