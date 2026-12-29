@@ -1,0 +1,12 @@
+network.host: 127.0.0.1
+http.port: 9200
+discovery.type: single-node
+bootstrap.memory_lock: false
+thread_pool:
+  write:
+    queue_size: 1000
+xpack.security.enabled: false
+ingest.geoip.downloader.enabled: false
+search.query_phase_parallel_collection_enabled: false
+cluster.routing.allocation.disk.threshold_enabled: false
+indices.merge.disk.check_interval: 0s
