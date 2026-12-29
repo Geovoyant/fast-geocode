@@ -1,18 +1,59 @@
 # other words written short in street names, for comparing names only
+# ca
+doctor|dr
+doctora|dra
+mossèn|mn
+sant|st
+santa|sta|s
 # da
+gamle|gl
+gammel|gl
+lille|ll
 nørre|nr
+sankt|skt|st
+store|st
 sønder|sdr
 vester|v
 vestre|v
 øster|ø
 østre|ø
 # de
+bürgermeister|bgm
+doktor|dr
+hintere|hint
+klein|kl
+kleine|kl
+kleiner|kl
+kleines|kl
 markt|mkt
+oberer|ob
+oberes|ob
+professor|prof
+sankt|st
+untere|unt
+unterer|unt
+unteres|unt
+vordere|vord
+# el
+agias|ag
+agiou|ag
+stratigou|str
+vasileos|vas
+vasilissis|vas
+αγίας|αγ
+αγίου|αγ
+αγίων|αγ
+βασιλέως|βασ
+βασιλίσσης|βασ
+στρατηγού|στρ
 # en
 bluffs|blfs
+captain|capt|cpt
 club|clb
+colonel|col
 coves|cvs
 dam|dm
+doctor|dr
 drives|drs
 firebreak|fbrk
 fords|frds
@@ -20,36 +61,223 @@ forest|frst
 forge|frg
 fork|frk
 forks|frks
+fort|ft|frt
+general|gen
 glens|glns
 greens|grns
 groves|grvs
 lake|lk
 lakes|lks
+lieutenant|lt
 lights|lgts
 lock|lck
 locks|lcks
 lodge|ldg
+major|maj
 manors|mnrs
 mission|msn|mssn
+mount|mt|mnt
 mountain|mtn|mntn|mntain
 mountains|mtns|mntns
 neck|nck
 orchard|orch
 points|pts
 precinct|prec
+president|pres
+professor|prof
+reverend|rev
 river|riv|rvr
+saint|st
+senator|sen
 skyline|skln
 station|sta|stn
 stream|strm
+upper|upp
 villages|vlgs
 ville|vl
 wood|wd
 woods|wds
 # es
+almirante|alte|alm
+arquitecto|arq
+brigadier|brig|brg
+capitán|cap
+cardenal|card
+comandante|cte|cmte|cmdt
+coronel|cnel|col
+doctor|dr
+doctora|dra
+fray|fr
+general|gral|gnal|gen
+gobernador|gdor|gob
+hermanos|hnos
+ingeniero|ing
+intendente|int
+licenciado|lic
+maestro|mtro
+mariscal|mscal
+monseñor|mons
 norte|nte
+nuestra señora|ntra sra
+padre|pe
+presidente|pte|pdte|pres
+profesor|prof
+san|s
+santa|sta|s
+santo|sto
+sargento|sgto|sarg
+señora|sra
+teniente|tte|tn
+# fr
+capitaine|capt|capte
+colonel|col|cel
+commandant|cdt
+docteur|dr
+général|gal|gén
+lieutenant|lt
+major|maj
+maréchal|mal
+monseigneur|mgr
+notre dame|n d|nd
+professeur|pr|prof
+saint|st
+sainte|ste
+# hr
+doktora|dr
+kardinala|kard
+svetog|sv
+# hu
+szent|szt
+# id
+brigadir jenderal|brigjen
+doktor|dr
+jenderal|jend|jen
+kapten|kapt|kpt
+kolonel|kol
+letnan|letn|lt
+letnan jenderal|letjen
+mayor jenderal|mayjen
+profesor|prof
+# it
+avvocato|avv
+capitano|cap
+cardinale|card
+colonnello|col
+dottor|dott|dr
+dottore|dott|dr
+generale|gen
+ingegnere|ing
+monsignor|mons
+monsignore|mons
+presidente|pres
+professor|prof
+professore|prof
+san|s
+santa|s
+santi|ss
+santo|s
+tenente|ten
+# nb
+sankt|st|skt
 # nl
+burgemeester|burg|bgm
+doctor|dr
+dokter|dr
+dominee|ds
+gebroeders|gebr
+gedempte|ged
+generaal|gen
+grote|grt|gr
+hoge|hg
+jonkheer|jhr
+kardinaal|kard
+kleine|kl
+kolonel|kol
+koning|kon
+koningin|kon
+korte|kte
+kromme|kr
 markt|mkt
+meester|mr
+minister|min
+monseigneur|mgr
+nieuwe|nw
 noordzijde|nz
 oostzijde|oz
+oude|ou
+pastoor|past
+president|pres
+prins|pr
+prinses|pr|prs
+professor|prof
+sint|st
 westzijde|wz
 zuidzijde|zz
+# pl
+arcybiskupa|abp
+biskupa|bp
+doktora|dr
+generała|gen
+inżyniera|inż
+kapitana|kpt
+kardynała|kard
+księdza|ks
+majora|mjr
+marszałka|marsz
+profesora|prof
+pułkownika|płk
+świętego|św
+świętej|św
+# pt
+almirante|alm
+brigadeiro|brig
+capitão|cap|capt
+comandante|cmdt|cmte
+conselheiro|cons
+coronel|cel
+desembargador|des
+doutor|dr
+doutora|dra
+engenheiro|eng
+general|gen|gal
+governador|gov
+major|maj
+marechal|mal|mar
+marquês|marq
+monsenhor|mons
+nossa senhora|n sra|n s|nsa
+padre|pe
+presidente|pres
+professor|prof
+professora|profa
+santa|sta|s
+santo|sto|s
+senador|sen
+senhora|sra
+são|s
+tenente|ten
+vereador|ver
+visconde|visc
+# ro
+colonel|col
+căpitan|capt
+doctor|dr
+general|gen
+profesor|prof
+# ru
+генерала|ген
+святого|св
+святой|св
+# sk
+doktora|dr
+generála|gen
+kapitána|kpt
+majora|mjr
+plukovníka|plk
+profesora|prof
+svätej|sv
+svätého|sv
+# sv
+doktor|dr
+sankt|st|skt
+sankta|sta|skta
