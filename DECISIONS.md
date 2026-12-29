@@ -1171,6 +1171,10 @@ When the town has no street of that name, the numbered stretches that write both
 The street answers at the densest of them only when its own point lies more than three reaches from them, so a street already inside its numbers keeps its point.
 Streets of the part's name inside a stated postcode or locality are looked up there as well, with any road type, so a namesake elsewhere cannot crowd them out.
 A record a stated postcode area finds joins only when the postcode gives evidence for it.
+A street's name and the part's are the same when they differ only in how the street type or direction is written, so Pje. names Pasaje, Halleystr. names Halleystraße and S Syene Rd names South Syene Road.
+Every short word is written out from the lists the program carries, not from the Pack's own dictionaries, so a word added to a list works on Packs already built.
+A type may stand glued to the name or apart from it, and before the name or after it, since maps and people differ on both.
+Several short words are written out together one language at a time, because "s" and "rd" have many readings across all of them and few within one.
 Looking a part up by name skips houses and interpolations, which a part never names, so a street's own numbers cannot fill the lookup and hide the street.
 A part that cannot tell whether an area holds the record (a village past an extract border, a record whose country no boundary gives) neither places it nor leaves it out.
 
@@ -1187,6 +1191,8 @@ Rejected.
 - **Move a street to its numbers whenever its point is outside the postcode.** A postcode's own point is often far from its streets, and Kalfarveien in Bergen moved off its right point.
 - **Let a street named as written always come before another road type.** Rue Victor Hugo in Lille carries numbers stating 59160 and 59260, so for rue Victor Hugo 59000 Lille it would beat Boulevard Victor Hugo, whose numbers state 59000.
 - **Let numbers stating the postcode always win over the road type.** Rue de la Cadoule in Vendargues states 34740 and would beat Chemin de la Cadoule, which has no numbers to say anything.
+- **Only add the missing short words to the lists.** With "pje" added and nothing else changed, Pje. with the street and town found fewer streets than before, since a short type counted as another road type.
+- **Move a type to the other side when both ends are types.** Park Grove and Grove Park are two streets.
 - **Read the street, town and postcode again from the text, beside the parser.** It read the house number of 1600 Pennsylvania Avenue Washington as a postcode and lost the address to the street.
 
 Evidence.
@@ -1202,6 +1208,7 @@ Yonge Street M5B 2H1 asks for the street, where its numbers once filled the look
 Of 500 Danish streets asked for with the town their addresses write, 486 answer first, where 305 did, and of 500 in Argentina 433 do, where 425 did.
 With the town written first, 461 of the Danish 500 answer first, where 30 did.
 Río Coig, Caleta Olivia gives the stretch of Río Coig there, where it gave streets named Caleta Olivia in other towns, and with such stretches 442 of the 500 in Argentina answer first.
+Pje. with the street and town finds 121 of 122 streets in Argentina, where it found 41, and V. for Via finds 280 of 300 in Molise, where it found 3.
 La Piève VICO 20160 FR answers the postcode, not La Pieve in Italy.
 Chemin de la Cadoule Vendargues 34740 answers Chemin de la Cadoule, not Rue de la Cadoule.
 
