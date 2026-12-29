@@ -66,6 +66,7 @@ fn with_places(tagger: LatticeTagger, places: &[(&str, PlaceLayer, &[u32])]) -> 
                 importance: 0,
                 prominence: 0,
                 reach: 0,
+                home: None,
             },
             extent.to_vec(),
         );

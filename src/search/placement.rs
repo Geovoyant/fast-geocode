@@ -20,6 +20,17 @@ pub(super) fn share_atom(groups: &[&[places::Extent<'_>]]) -> bool {
             .iter()
             .any(|one| right.iter().any(|other| one.intersects(other)));
     }
+    let at_home = groups.iter().enumerate().any(|(at, group)| {
+        group.iter().filter_map(places::Extent::home).any(|home| {
+            groups
+                .iter()
+                .enumerate()
+                .all(|(other, group)| other == at || group.iter().any(|area| area.surrounds(home)))
+        })
+    });
+    if at_home {
+        return true;
+    }
     let Some((at, smallest)) = groups
         .iter()
         .enumerate()

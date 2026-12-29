@@ -1376,6 +1376,7 @@ mod tests {
                     importance: 0,
                     prominence: 0,
                     reach: 0,
+                    home: None,
                 },
                 atoms,
             )
@@ -1435,6 +1436,7 @@ mod tests {
                     importance,
                     prominence: 0,
                     reach: 0,
+                    home: None,
                 },
                 extent.to_vec(),
             );
