@@ -1178,6 +1178,7 @@ Words in the second are never read as endings glued to a name.
 Titles such as Saint, General and Doctor are among them, as are front words such as Dutch Nieuwe.
 A street whose name holds every word asked for, with others between them, is taken when the stated town holds it and no street there matches better.
 The street type may be left out of that check but no other word, so "Rua Nelson Farias" does not find another Rua Nelson.
+When the first reading takes a number as part of the street's name and the stated town holds that street, a house with that number on a street that does not fully match comes after it, so "3 Maja, Kietrz" is the street 3 Maja and not house 3 on Mikołaja Reja.
 Each comes from a postal or official list, a mapping community's list, or streets already written that way in OpenStreetMap.
 A type may stand glued to the name or apart from it, and before the name or after it, since maps and people differ on both.
 Several short words are written out together one language at a time, because "s" and "rd" have many readings across all of them and few within one.
