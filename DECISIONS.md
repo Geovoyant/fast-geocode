@@ -1029,6 +1029,7 @@ A match near the caller leads only within its fame tier, so a famous city or reg
 "Los A" from Chicago is Los Angeles, not a restaurant down the road.
 When several famous places share the typed name, the one within the caller's reach wins, so "Springfield" from New York is Springfield, New Jersey, and from Chicago is Springfield, Illinois.
 A place barely known yields to a famous namesake even when it is near, so "Cambridge" from Boston is the city of Cambridge.
+A town comes before what is named after it: the municipality that holds it under the same name with a type word, and a sight within 5 km whose name starts with the town's, so "Esbje" is Esbjerg before Esbjerg Kommune and "Vemme" is Vemmelev before its church.
 The famed scan reads past the best known names, up to a fixed count, to find a namesake within reach, so a known village next to the caller is not hidden by towns as known farther away.
 A famous place typed with its town, such as "Prado Madrid", is found by reading the last words as the town that holds it, judged by the placement verdict.
 A category word leads with nearby places of that kind only where it is a word in English, the request language or a language spoken where the caller is, so "Tori" from Milan is Torino and "Mont" from Toronto is Montréal, while "Tori" near Helsinki gives market squares.
@@ -1044,6 +1045,7 @@ Rejected.
 - **Put every near match first.** "Los A" near Chicago gave a local restaurant before Los Angeles.
 - **Always take the best known namesake.** "Springfield" and "Palermo" gave a far, better known place over the one by the caller.
 - **Let a category word lead in any language.** "Mont" from Toronto gave peaks and "Tori" from Milan gave market squares.
+- **Put every town before every municipality.** A municipality known farther away than an unrelated village is what the letters most often mean.
 - **Prefer a namesake twin by its main name.** It fixed "Cida" for Cidade de Maputo but broke Tokyo and Schiphol.
 
 Evidence.

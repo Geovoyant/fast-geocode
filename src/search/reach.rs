@@ -9,6 +9,7 @@ use crate::{error::Result, record::Layer, util::geo::haversine_m};
 use crate::{
     country::CountryCode,
     pack::{Reader, RowIndex},
+    parse::lattice,
     text_index::FAMED_LAYERS,
 };
 
@@ -77,6 +78,8 @@ fn is_branch_category(category: &str) -> bool {
 pub(super) fn is_famed(layer: &str) -> bool {
     is_place(layer) || layer == Layer::Poi.as_str()
 }
+
+const NAMED_AFTER_M: f64 = 5_000.0;
 
 pub(super) fn is_place(layer: &str) -> bool {
     FAMED_LAYERS.iter().any(|place| place.as_str() == layer)
@@ -430,9 +433,75 @@ pub(crate) fn rank(
         |entry| &entry.hit,
         |entry| (entry.begins, entry.other_only, entry.whole, entry.own_whole),
     );
+    lead_with_towns(searcher, &mut out)?;
     let mut out = out.into_iter().map(|entry| entry.hit).collect::<Vec<_>>();
     out.truncate(limit);
     Ok(out)
+}
+
+fn lead_with_towns(searcher: &TextSearcher, ranked: &mut Vec<Ranked>) -> Result<()> {
+    let names = ranked
+        .iter()
+        .map(|entry| search_key(&entry.hit.record.name).unwrap_or_default())
+        .collect::<Vec<_>>();
+    let mut order = (0..ranked.len()).collect::<Vec<_>>();
+    for town in 1..ranked.len() {
+        let entry = &ranked[town];
+        let layer = &entry.hit.record.layer;
+        if names[town].is_empty()
+            || ![Layer::Locality, Layer::Neighbourhood]
+                .iter()
+                .any(|settled| settled.as_str() == layer)
+        {
+            continue;
+        }
+        let at = order
+            .iter()
+            .position(|&at| at == town)
+            .expect("every answer has a place");
+        for seat in 0..at {
+            let named = order[seat];
+            if ranked[named].begins <= entry.begins
+                && is_named_after(
+                    searcher,
+                    (&ranked[named].hit, &names[named]),
+                    (&entry.hit, &names[town]),
+                )?
+            {
+                order[seat..=at].rotate_right(1);
+                break;
+            }
+        }
+    }
+    let mut taken = ranked.drain(..).map(Some).collect::<Vec<_>>();
+    ranked.extend(order.into_iter().filter_map(|at| taken[at].take()));
+    Ok(())
+}
+
+fn is_named_after(
+    searcher: &TextSearcher,
+    (hit, name): (&TextSearchHit, &str),
+    (town, town_name): (&TextSearchHit, &str),
+) -> Result<bool> {
+    if is_place(&hit.record.layer) {
+        return Ok(name != town_name
+            && lattice::dictionary::admin_aliases(name)
+                .iter()
+                .any(|bare| bare == town_name)
+            && searcher
+                .areas_holding(town.record_id)?
+                .contains(&hit.record_id));
+    }
+    Ok(name
+        .strip_prefix(town_name)
+        .is_some_and(|rest| rest.starts_with(' '))
+        && hit
+            .record
+            .point
+            .zip(town.record.point)
+            .is_some_and(|(at, town)| {
+                haversine_m(at.lon, at.lat, town.lon, town.lat) <= NAMED_AFTER_M
+            }))
 }
 
 fn fame_ordered(mut famed: Vec<Ranked>) -> impl Iterator<Item = Ranked> {
@@ -823,6 +892,69 @@ mod tests {
             let found = found.iter().map(|hit| hit.record_id).collect::<Vec<_>>();
             assert_eq!(found, [town, neighbourhood], "{order:?}");
         }
+    }
+
+    #[test]
+    fn a_half_typed_town_comes_before_the_municipality_and_church_named_after_it() {
+        use crate::record::{
+            ObjectType, PlaceLayer, PlaceRecord, PoiRecord, Prominence, Record, SourceProvenance,
+        };
+        use crate::search::Caller;
+        use crate::search::test_corpus::{chain, corpus, place_record};
+
+        let mut rows = Vec::new();
+        let dir = corpus("named-after-a-town", |writer| {
+            let known = |importance| Prominence {
+                importance,
+                linked: true,
+                languages: 10,
+            };
+            let town = |name, id, importance, point| PlaceRecord {
+                prominence: known(importance),
+                ..place_record(
+                    name,
+                    "place",
+                    point,
+                    SourceProvenance::osm(ObjectType::Relation, id),
+                )
+            };
+            let locality = |place| Record::Place(PlaceLayer::Locality, place);
+            let municipality = writer
+                .add(
+                    &locality(town("Esbjerg Kommune", 1, 120, [8.4, 55.5])),
+                    None,
+                )
+                .expect("municipality");
+            let held = chain(&[(PlaceLayer::Locality, municipality)]);
+            let church = |id, point| PoiRecord {
+                prominence: known(120),
+                ..crate::search::test_corpus::poi(
+                    id,
+                    "Esbjerg Kirke",
+                    "amenity:place_of_worship",
+                    point,
+                )
+            };
+            let near = writer
+                .add(&church(3, [8.45, 55.47]).into(), None)
+                .expect("church");
+            let city = writer
+                .add(&locality(town("Esbjerg", 2, 100, [8.45, 55.46])), held)
+                .expect("city");
+            rows.extend([municipality, near, city]);
+        });
+        let searcher = TextSearcher::open(&dir).expect("searcher");
+        let hits = rows
+            .iter()
+            .map(|&id| {
+                TextSearchHit::of_record(id, searcher.pack.record_summary(id).expect("summary"))
+            })
+            .collect();
+        let options = TextAutocompleteOptions::new("esbj", 5);
+        let found =
+            rank(&searcher, &options, hits, Vec::new(), &Caller::default(), 5).expect("rank");
+        assert_eq!(found[0].record_id, rows[2]);
+        assert_eq!(found.len(), 3);
     }
 
     #[test]
