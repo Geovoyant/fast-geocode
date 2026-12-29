@@ -88,7 +88,7 @@ First answers that were right, the same on both machines:
 | fast-geocode | 1000/1000 | 992/1000 | 1000/1000 | 127/140 |
 | tachyon | 1000/1000 | 763/1000 | 996/1000 | 135/140 |
 
-- fast-geocode keeps the answers of repeated searches. With 150,000 addresses to draw from, an estimated 1 in 6 timed address searches on 2 CPUs and 1 in 25 on 1 CPU were repeats it had kept.
+- fast-geocode keeps the answers of repeated searches. With 150,000 addresses to draw from, an estimated 1 in 6 timed address searches on 2 CPUs and 1 in 20 on 1 CPU were repeats it had kept.
 - fast-geocode built its file in 212 seconds with a peak of 732 MiB on 1 CPU, and in 131 seconds with a peak of 831 MiB on 2 CPUs.
 
 ## Denmark on 1 CPU and 2 GB
