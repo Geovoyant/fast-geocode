@@ -1176,6 +1176,8 @@ Every short word is written out from the lists the program carries, not from the
 Short words that only this comparison needs are in `street_name_types.txt` and `street_name_words.txt`, away from the lists the parser and autocomplete read.
 Words in the second are never read as endings glued to a name.
 Titles such as Saint, General and Doctor are among them, as are front words such as Dutch Nieuwe.
+A street whose name holds every word asked for, with others between them, is taken when the stated town holds it and no street there matches better.
+The street type may be left out of that check but no other word, so "Rua Nelson Farias" does not find another Rua Nelson.
 Each comes from a postal or official list, a mapping community's list, or streets already written that way in OpenStreetMap.
 A type may stand glued to the name or apart from it, and before the name or after it, since maps and people differ on both.
 Several short words are written out together one language at a time, because "s" and "rd" have many readings across all of them and few within one.

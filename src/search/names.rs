@@ -248,10 +248,14 @@ impl TextSearcher {
                 if !part.may_name_a_street() {
                     continue;
                 }
-                for hit in self.records_named(&part.key, &streets, *near, within, true, request)? {
-                    match postcode {
-                        Some(by) => near_postcode.push((at, *by, hit)),
-                        None => part.admit(hit, &mut found),
+                let hits = self.records_named(&part.key, &streets, *near, within, true, request)?;
+                let Some(by) = postcode else {
+                    self.admit_streets(part, hits, &mut found)?;
+                    continue;
+                };
+                for hit in hits {
+                    if self.part_naming(part, hit.record_id, &hit.record.layer)? != Naming::InPart {
+                        near_postcode.push((at, *by, hit));
                     }
                 }
             }
@@ -364,11 +368,9 @@ impl TextSearcher {
             let points = stating.iter().map(|house| house.point).collect::<Vec<_>>();
             if let Some(near) = densest(&points) {
                 for part in parts.iter_mut().filter(|part| part.may_name_a_street()) {
-                    for hit in
-                        self.records_named(&part.key, &streets, Some(near), &[], true, request)?
-                    {
-                        part.admit(hit, &mut found);
-                    }
+                    let hits =
+                        self.records_named(&part.key, &streets, Some(near), &[], true, request)?;
+                    self.admit_streets(part, hits, &mut found)?;
                 }
             }
             parts[town].stating = stating;
@@ -487,12 +489,29 @@ impl TextSearcher {
         for (at, part) in order.parts.iter().enumerate() {
             let mut by_part = part.named.clone();
             let mut seen = by_part.iter().copied().collect::<HashSet<_>>();
+            let mut streets_in_part = Vec::new();
             for hit in hits.iter().chain(&order.found) {
-                if !seen.contains(&hit.record_id)
-                    && self.part_naming(part, hit.record_id, &hit.record.layer)? <= Naming::Misspelt
-                {
+                if seen.contains(&hit.record_id) {
+                    continue;
+                }
+                let naming = self.part_naming(part, hit.record_id, &hit.record.layer)?;
+                if naming <= Naming::Misspelt {
                     seen.insert(hit.record_id);
                     by_part.push(hit.record_id);
+                } else if naming == Naming::InPart && hit.record.layer == Layer::Street.as_str() {
+                    streets_in_part.push(hit.record_id);
+                }
+            }
+            if by_part.is_empty()
+                && order.parts.len() > 1
+                && part.may_name_a_street()
+                && part.key.contains(' ')
+            {
+                for record in streets_in_part {
+                    let (placing, _, placed_by) = self.placing(order, at, record)?;
+                    if placing == Placing::Placed && placed_by != PlacedBy::Unknown {
+                        by_part.push(record);
+                    }
                 }
             }
             let can_rule_out = order.parts.iter().enumerate().any(|(other, part)| {
@@ -623,6 +642,28 @@ impl TextSearcher {
         )))
     }
 
+    fn admit_streets(
+        &self,
+        part: &mut Part,
+        hits: Vec<TextSearchHit>,
+        found: &mut Vec<TextSearchHit>,
+    ) -> Result<()> {
+        let mut in_part = Vec::new();
+        for hit in hits {
+            if self.part_naming(part, hit.record_id, &hit.record.layer)? == Naming::InPart {
+                in_part.push(hit);
+            } else {
+                part.admit(hit, found);
+            }
+        }
+        if part.named.is_empty() {
+            for hit in in_part {
+                push_new_record(found, hit);
+            }
+        }
+        Ok(())
+    }
+
     fn records_named(
         &self,
         key: &str,
@@ -649,7 +690,10 @@ impl TextSearcher {
                 &[Layer::Address, Layer::Interpolation],
             )? {
                 let naming = self.naming(key, &written, hit.record_id, &hit.record.layer)?;
-                if (naming <= Naming::BarType || other_type && naming == Naming::OtherType)
+                let street_in_part =
+                    naming == Naming::InPart && hit.record.layer == Layer::Street.as_str();
+                if (naming <= Naming::BarType
+                    || other_type && (naming == Naming::OtherType || street_in_part))
                     && !named
                         .iter()
                         .any(|held: &TextSearchHit| held.record_id == hit.record_id)
@@ -750,6 +794,8 @@ impl TextSearcher {
                 } else {
                     Naming::InPart
                 }
+            } else if kind == Some(Kind::Street) && written.are_part_of(&name) {
+                Naming::InPart
             } else {
                 Naming::None
             };
@@ -1475,6 +1521,7 @@ fn all_types_in_full(words: &[&str]) -> Vec<String> {
 struct StreetForms {
     whole: HashSet<String>,
     type_free: Vec<String>,
+    in_part: Vec<String>,
 }
 
 impl StreetForms {
@@ -1482,7 +1529,15 @@ impl StreetForms {
         Self {
             whole: types_written(key),
             type_free: street_type_free(key, dictionaries),
+            in_part: forms_in_part(key),
         }
+    }
+
+    fn are_part_of(&self, name: &str) -> bool {
+        self.in_part.iter().any(|form| {
+            form.split(' ')
+                .all(|word| name.split(' ').any(|own| own == word))
+        })
     }
 }
 
@@ -1494,6 +1549,26 @@ fn street_type_free(key: &str, dictionaries: &Dictionaries) -> Vec<String> {
         .collect::<Vec<_>>();
     free.extend(titled);
     free
+}
+
+fn forms_in_part(key: &str) -> Vec<String> {
+    let is_type = |word: &str| {
+        lattice::is_street_type(word)
+            || lattice::full_phrases(word)
+                .iter()
+                .any(|(_, form)| lattice::is_street_type(form))
+    };
+    let mut forms = titles_in_full(key);
+    let bare = match (key.split_once(' '), key.rsplit_once(' ')) {
+        (Some((first, rest)), _) if is_type(first) => rest,
+        (_, Some((rest, last))) if is_type(last) => rest,
+        _ => return forms,
+    };
+    if bare.contains(' ') {
+        forms.extend(titles_in_full(bare));
+        forms.push(bare.to_string());
+    }
+    forms
 }
 
 fn titles_in_full(key: &str) -> Vec<String> {
@@ -2278,6 +2353,7 @@ mod tests {
             "Orchard Hill Road",
             "Rue Saint-Denis",
             "Generała Maczka",
+            "Księdza Franciszka Rudzkiego",
         ]
         .into_iter()
         .enumerate()
@@ -2317,6 +2393,9 @@ mod tests {
             ("Orch Hill Road, Bristol", "osm:way:108"),
             ("Rue St-Denis, Bristol", "osm:way:109"),
             ("ul. Gen. Maczka, Bristol", "osm:way:110"),
+            ("ul. ks. Rudzkiego, Bristol", "osm:way:111"),
+            ("Księdza Rudzkiego, Bristol", "osm:way:111"),
+            ("Rue Franciszka Kowalski, Bristol", "osm:relation:10"),
             ("S Syene Rd, Bristol", "osm:way:105"),
             ("вул. Толстого, Bristol", "osm:way:106"),
             ("Ulrichspl., Bristol", "osm:node:200"),
