@@ -1,7 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
-    fmt, io,
+    fmt,
     ops::{Bound, Range},
     path::Path,
     rc::Rc,
@@ -100,6 +100,7 @@ pub struct TextSearcher {
 }
 
 pub(crate) use crate::util::memo::Memo;
+use postcode_column::PostcodeColumn;
 
 type PostalTowns = Memo<(Box<[Vec<String>]>, Box<str>), bool, 4_096>;
 type PostcodeAreas = Memo<Box<str>, Arc<[PostcodeArea]>, 4_096>;
@@ -126,8 +127,8 @@ struct SegmentColumns {
     house_number: Column<u64>,
     interpolation_start: Column<u64>,
     interpolation_end: Column<u64>,
-    rank_postcode: Option<StrColumn>,
-    area_postcode: Option<StrColumn>,
+    rank_postcode: Option<PostcodeColumn>,
+    area_postcode: Option<PostcodeColumn>,
     country_code: Option<StrColumn>,
     name_words: Column<u64>,
     place_rank: Column<u64>,
@@ -143,8 +144,12 @@ impl SegmentColumns {
             house_number: fast_fields.u64(HOUSE_NUMBER_FIELD)?,
             interpolation_start: fast_fields.u64(INTERPOLATION_START_FIELD)?,
             interpolation_end: fast_fields.u64(INTERPOLATION_END_FIELD)?,
-            rank_postcode: fast_fields.str(RANK_POSTCODE_FIELD)?,
-            area_postcode: fast_fields.str(AREA_POSTCODE_FIELD)?,
+            rank_postcode: fast_fields
+                .str(RANK_POSTCODE_FIELD)?
+                .map(PostcodeColumn::new),
+            area_postcode: fast_fields
+                .str(AREA_POSTCODE_FIELD)?
+                .map(PostcodeColumn::new),
             country_code: fast_fields.str(COUNTRY_CODE_FIELD)?,
             name_words: fast_fields.u64(NAME_WORDS_FIELD)?,
             place_rank: fast_fields.u64(PLACE_RANK_FIELD)?,
@@ -153,22 +158,15 @@ impl SegmentColumns {
     }
 
     fn postcode_agreement(&self, doc: DocId, stated: &QueryPostcode) -> Result<u8> {
-        let postcodes = |column: &Option<StrColumn>| -> Result<Vec<String>> {
+        let agreement = |column: &Option<PostcodeColumn>, most| -> Result<_> {
             let Some(column) = column else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
-            let mut postcodes = Vec::new();
-            for ord in column.term_ords(doc) {
-                let mut postcode = String::new();
-                if column.ord_to_str(ord, &mut postcode)? {
-                    postcodes.push(postcode);
-                }
-            }
-            Ok(postcodes)
+            Ok(column.stated(stated)?.agreement(doc, most))
         };
-        let own = postcodes(&self.rank_postcode)?;
-        let area = postcodes(&self.area_postcode)?;
-        Ok(stated.rank_of(&own, area.first().map(String::as_str)))
+        let own = agreement(&self.rank_postcode, usize::MAX)?;
+        let area = agreement(&self.area_postcode, 1)?;
+        Ok(QueryPostcode::rank(own, area, || None))
     }
 }
 
@@ -1796,14 +1794,6 @@ impl QueryPostcode {
         }
     }
 
-    fn rank_of(&self, own: &[String], area: Option<&str>) -> u8 {
-        let read = |postcode: &str| (self.holds(postcode), self.agreement(postcode));
-        let own = own.iter().map(|postcode| read(postcode)).reduce(
-            |(left_held, left), (right_held, right)| (left_held || right_held, left.max(right)),
-        );
-        Self::rank(own, area.map(read), || None)
-    }
-
     fn distance_m(&self, lon: f64, lat: f64) -> Option<f64> {
         self.areas
             .iter()
@@ -1833,39 +1823,6 @@ impl QueryPostcode {
                 form.chars()
                     .zip(postcode.chars())
                     .take_while(|(left, right)| left == right)
-                    .count()
-            })
-            .max()
-            .unwrap_or(0)
-            .min(u8::MAX.into()) as u8
-    }
-
-    fn ord_ranges(&self, column: &StrColumn) -> io::Result<Vec<Vec<Range<u64>>>> {
-        let dictionary = column.dictionary();
-        self.forms
-            .iter()
-            .map(|form| {
-                form.char_indices()
-                    .map(|(index, character)| {
-                        let prefix = &form[..index + character.len_utf8()];
-                        let (start, end) = dictionary.term_bounds_to_ord(
-                            Bound::Included(prefix.as_bytes().to_vec()),
-                            Bound::Excluded(utf8_prefix_end(prefix)),
-                        )?;
-                        Ok(ord_range(start, end))
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
-    fn agreement_of_ord(ranges: &[Vec<Range<u64>>], ord: u64) -> u8 {
-        ranges
-            .iter()
-            .map(|prefixes| {
-                prefixes
-                    .iter()
-                    .take_while(|range| range.contains(&ord))
                     .count()
             })
             .max()
@@ -1908,20 +1865,6 @@ fn utf8_prefix_end(prefix: &str) -> Vec<u8> {
     let mut end = prefix.as_bytes().to_vec();
     end.push(u8::MAX);
     end
-}
-
-fn ord_range(start: Bound<u64>, end: Bound<u64>) -> Range<u64> {
-    let start = match start {
-        Bound::Included(ord) => ord,
-        Bound::Excluded(ord) => ord.saturating_add(1),
-        Bound::Unbounded => 0,
-    };
-    let end = match end {
-        Bound::Included(ord) => ord.saturating_add(1),
-        Bound::Excluded(ord) => ord,
-        Bound::Unbounded => u64::MAX,
-    };
-    start..end
 }
 
 pub(crate) fn effective_limit(limit: usize) -> usize {
@@ -3897,6 +3840,7 @@ impl TextSearcher {
     }
 }
 
+mod postcode_column;
 mod readings;
 use readings::{
     FormKind, FormRequest, FormText, Parses, Reading, Readings, clean_query, form_texts, readings,

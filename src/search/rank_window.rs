@@ -1,13 +1,9 @@
-use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
-    io,
-    ops::Range,
-};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use tantivy::{
     DocAddress, DocId, DocSet, Score, Searcher, SegmentReader,
     collector::{ScoreSegmentTweaker, ScoreTweaker},
-    columnar::{Column, StrColumn},
+    columnar::Column,
     index::SegmentId,
     postings::SegmentPostings,
     query::{EnableScoring, Query, Weight},
@@ -17,9 +13,11 @@ use tantivy::{
 use super::{
     BIAS_BANDS, NEAR_MARGIN_DEGREES, POSTCODE_NEARNESS_BANDS_M, QueryPostcode, Ranking, Request,
     SegmentColumns, TextSearchHit, bias_bounds,
+    context::internal,
     estimate::{Estimator, NEIGHBOUR_STREET_RADIUS_M},
-    known_abroad, near, number_runs, quantized_bounds, search_words, street_or_place, top,
-    typo_distance, unit_of_number, unit_rank,
+    known_abroad, near, number_runs,
+    postcode_column::{PostcodeColumn, StatedPostcode},
+    quantized_bounds, search_words, street_or_place, top, typo_distance, unit_of_number, unit_rank,
 };
 use crate::country::CountryCode;
 use crate::{
@@ -769,8 +767,8 @@ pub(super) struct SegmentRankKeys {
 }
 
 struct SegmentPostcodes {
-    own: Option<PostcodeColumn>,
-    area: Option<PostcodeColumn>,
+    own: Option<StatedPostcode>,
+    area: Option<StatedPostcode>,
     nearness: Option<PostcodeNearness>,
 }
 
@@ -779,58 +777,13 @@ impl SegmentPostcodes {
         let own = self
             .own
             .as_ref()
-            .and_then(|own| own.read(own.column.term_ords(doc)));
-        let area = self
-            .area
-            .as_ref()
-            .and_then(|area| area.read(area.column.term_ords(doc).take(1)));
+            .and_then(|own| own.agreement(doc, usize::MAX));
+        let area = self.area.as_ref().and_then(|area| area.agreement(doc, 1));
         QueryPostcode::rank(own, area, || {
             self.nearness
                 .as_ref()
                 .and_then(|nearness| nearness.band(doc))
         })
-    }
-}
-
-struct PostcodeColumn {
-    column: StrColumn,
-    prefixes: Vec<Vec<Range<u64>>>,
-    held: Vec<Range<u64>>,
-}
-
-impl PostcodeColumn {
-    fn new(column: &StrColumn, postcode: &QueryPostcode) -> io::Result<Self> {
-        let prefixes = postcode.ord_ranges(column)?;
-        let mut held = prefixes
-            .iter()
-            .filter_map(|form| form.last().cloned())
-            .collect::<Vec<_>>();
-        let dictionary = column.dictionary();
-        for form in &postcode.forms {
-            for (index, character) in form.char_indices() {
-                let end = index + character.len_utf8();
-                if end < form.len()
-                    && let Some(ord) = dictionary.term_ord(&form.as_bytes()[..end])?
-                {
-                    held.push(ord..ord + 1);
-                }
-            }
-        }
-        Ok(Self {
-            column: column.clone(),
-            prefixes,
-            held,
-        })
-    }
-
-    fn read(&self, ords: impl Iterator<Item = u64>) -> Option<(bool, u8)> {
-        ords.map(|ord| {
-            (
-                self.held.iter().any(|held| held.contains(&ord)),
-                QueryPostcode::agreement_of_ord(&self.prefixes, ord),
-            )
-        })
-        .reduce(|(left_held, left), (right_held, right)| (left_held || right_held, left.max(right)))
     }
 }
 
@@ -886,18 +839,18 @@ impl RankKeys<'_> {
     pub(super) fn segment(&self, segment: &SegmentReader) -> tantivy::Result<SegmentRankKeys> {
         let columns = segment_columns(self.columns, segment)?;
         let named = &self.ranking.postcode;
-        let column = |column: &Option<StrColumn>| {
+        let stated = |column: &Option<PostcodeColumn>| {
             column
                 .as_ref()
-                .map(|column| PostcodeColumn::new(column, named))
+                .map(|column| column.stated(named).map_err(|error| internal(&error)))
                 .transpose()
         };
         let postcode = if named.forms.is_empty() {
             None
         } else {
             Some(SegmentPostcodes {
-                own: column(&columns.rank_postcode)?,
-                area: column(&columns.area_postcode)?,
+                own: stated(&columns.rank_postcode)?,
+                area: stated(&columns.area_postcode)?,
                 nearness: (!named.areas.is_empty()).then(|| PostcodeNearness {
                     rows: columns.rows.clone(),
                     postcode: named.clone(),
