@@ -208,9 +208,27 @@ Evidence.
 
 selkovo for щёлково, athḗna, toukyou, and kanji read as Mandarin.
 
+### The parser follows typos in machine words, not in a built automaton
+
+Where. `Typos` in `src/parse/lattice/typos.rs`, used by `Dictionaries::fuzzy`.
+
+A misspelt span is new in nearly every search, so whatever is built for it is used once.
+Building a two-edit automaton took longer than walking the dictionaries with it.
+`Typos` keeps, for each number of edits, one bit per letter of the span reached so far, and moves them all with a few shifts per letter.
+A span has at most `MAX_FUZZY_CHARS` letters, so it fits a machine word.
+
+Rejected.
+
+- **Use the table that ranking keeps.** `TypoTable` is packed from the same automaton, so it pays for building it and gains only when a word comes back.
+
+Evidence.
+
+On a server answering misspelt Denmark addresses, reading the text took 0.46 ms of a 1.2 ms search, and a CPU profile put about a fifth of the reading in building automata.
+A test compares every count with the automaton's for ten words in six scripts.
+
 ### Lattice parser reads the span as written before other spellings and limits fuzzy matching
 
-Where. `Dictionaries::lookup`, `MIN_FUZZY_CHARS`, `MIN_FUZZY_POI_CHARS`, `SpanKey::dfa` and `is_unspaced` in `src/parse/lattice.rs`.
+Where. `Dictionaries::lookup`, `MIN_FUZZY_CHARS`, `MIN_FUZZY_POI_CHARS`, `SpanKey::typos` and `is_unspaced` in `src/parse/lattice.rs`.
 
 A span is looked up as written first, and another spelling of it (the name without its type word, an abbreviation in full) is read only when the span names nothing, so "verwaltungsgemeinschaft stockach" is the district it names, not the city "stockach".
 Fuzzy lookup is skipped for spans under 4 characters because one edit turns most two- and three-letter words into many others, and for a one-token POI span under 6 characters because POI names are many and a short word is one edit from many venues.
