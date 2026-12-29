@@ -602,15 +602,14 @@ def measure(engine, asked, scored, turn):
             for kind in kinds:
                 load(engine, kind, 16, SECONDS)
             for kind in kinds:
-                if SPLIT:
-                    for connections in (1, 16, 64):
-                        report("speed", engine=engine.name, round=turn, search=kind, cpus=len(SERVE), memory_mib=MEMORY,
-                               **load(engine, kind, connections, SECONDS))
+                for connections in (1, 16, 64) if SPLIT else (16,):
+                    report("speed", engine=engine.name, round=turn, search=kind, cpus=len(SERVE), memory_mib=MEMORY,
+                           **load(engine, kind, connections, SECONDS))
                 report("floor", engine=engine.name, round=turn, search=kind, cpus=len(SERVE), memory_mib=MEMORY,
                        rate=FLOOR_RATE, **load(engine, kind, 64, SECONDS, FLOOR_RATE))
             total, own = memory.now()
             report("memory", engine=engine.name, round=turn, with_files_mib=total, own_mib=own, peak_mib=memory.peak)
-            if turn == 1 and SPLIT:
+            if turn == 1:
                 score(engine, scored)
         finally:
             stop(children)

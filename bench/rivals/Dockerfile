@@ -1,6 +1,6 @@
 FROM rust:1-bookworm AS engines
 RUN cargo install oha --version 1.17.0 --locked --root /out
-ADD https://github.com/Geovoyant/fast-geocode.git#a2f7b8f0ff318db47e1c62f81f0758140128c603 /src/ours
+ADD https://github.com/Geovoyant/fast-geocode.git#efcfa730deaaf43582d9d8ddc914a49a407ade5d /src/ours
 RUN cd /src/ours && cargo build --release --locked --bins --all-features && cp target/release/fast-geocode /out/bin/fast-geocode
 ADD https://github.com/open-geocode-rs/open-geocode.git#f579d06aff064f80c4dd60837fc4ca7fd11f491f /src/original
 RUN cd /src/original && cargo build --release --locked --bins --all-features && cp target/release/open-geocode /out/bin/open-geocode

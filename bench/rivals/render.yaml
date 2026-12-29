@@ -11,7 +11,7 @@ services:
       - key: STAY
         value: '1'
       - key: ENGINES
-        value: fast-geocode,open-geocode,tachyon,photon
+        value: fast-geocode,tachyon
       - key: REBUILD
         value: fast-geocode
     disk:
