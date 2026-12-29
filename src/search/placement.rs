@@ -2777,6 +2777,7 @@ pub(super) mod tests {
         for limit in [1, 3, 10] {
             LAST_STRUCTURED.with(|last| last.set(false));
             TEXT_SEARCHES.with(|searches| searches.set(0));
+            PIPELINE_ENTRIES.with(|entries| entries.set(0));
             let hits = searcher
                 .search(&TextSearchOptions::new(
                     "5 Washington Street, Columbus, Indiana",
@@ -2787,9 +2788,10 @@ pub(super) mod tests {
                 (
                     hits.first().map(|hit| hit.record.id.as_str()),
                     TEXT_SEARCHES.with(Cell::get),
+                    PIPELINE_ENTRIES.with(Cell::get),
                     LAST_STRUCTURED.with(Cell::get)
                 ),
-                (Some("osm:node:19032"), 0, true),
+                (Some("osm:node:19032"), 0, 0, true),
                 "limit {limit}"
             );
         }

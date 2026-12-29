@@ -210,14 +210,17 @@ pub(super) fn readings(
         .then(|| written_street_name(queries.tagger, parsing_text))
         .flatten();
     let parsing_text = expanded.as_deref().unwrap_or(parsing_text);
-    let (parsed, explanation) = if parses == Parses::AddressLine {
-        queries
+    let (parsed, explanation) = match parses {
+        Parses::All => queries
             .tagger
-            .parse_address_line_n(parsing_text, STRUCTURED_READINGS)
-    } else {
-        queries
+            .parse_explained_n(parsing_text, STRUCTURED_READINGS),
+        Parses::AddressLine => queries
             .tagger
-            .parse_explained_n(parsing_text, STRUCTURED_READINGS)
+            .parse_address_line_n(parsing_text, STRUCTURED_READINGS),
+        Parses::Plain => (
+            queries.tagger.plain(parsing_text).into_iter().collect(),
+            None,
+        ),
     };
     let mut from_text = Vec::<bool>::new();
     let breaks = Tokens::new(parsing_text).breaks;
@@ -342,6 +345,7 @@ fn trim_plan(tagger: &LatticeTagger, plan: &QueryPlan) -> Option<QueryPlan> {
 pub(super) enum Parses {
     All,
     AddressLine,
+    Plain,
 }
 
 pub(super) struct Readings {

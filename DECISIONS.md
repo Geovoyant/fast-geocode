@@ -985,6 +985,22 @@ Rejected.
 - **Two fitted models deciding between the stages.** They ignored the stated region and let a town-only match answer.
 - **Answering only when the stage filled `limit`.** Most own-state queries then ran both stages.
 
+### A plain address is answered before the parser runs
+
+Where. `LatticeTagger::plain` in `src/parse/lattice/plain.rs` and `TextSearcher::settled_address` in `src/search/text_search.rs`.
+
+Most geocoding requests are a street and number, then a postcode, a town or both, separated by commas and spelt correctly.
+Such a query is labelled by exact lookups alone, and its one reading goes to the structured stage.
+It answers only when that reading settles, under the same rules as any other reading.
+Anything else goes through the full search as if this step were not there.
+A place name that is both a town and a region takes the smallest kind that still leaves the places in order from small to large, so "Melrose, MA" is a town and a state and "Bremen" alone is a town.
+Two house numbers split by a comma are left to the full search, since the second can look like a postcode.
+The answer list then holds the house and what shares its spot, without the looser matches the full search may add below it.
+
+Rejected.
+
+- **Leave every name of two kinds to the full search.** "MA" is also a country code, so 82% of addresses around Cambridge, Massachusetts, took the full search.
+
 ### Typed fragments favour what is near the caller
 
 Where. `mix` and `TextSearcher::suggest` in `src/search/mod.rs`.

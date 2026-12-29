@@ -215,10 +215,82 @@ impl TextSearcher {
                     .map(|candidate| candidate.hit.clone()),
             );
         }
+        self.variants(
+            pool, readings, &stated, order, formed, focus, request, limit,
+        )
+    }
+
+    pub(super) fn settled_address(
+        &self,
+        query_text: &str,
+        filters: &Filters<'_>,
+        focus: Option<[f64; 2]>,
+        limit: usize,
+        request: &Request,
+    ) -> Result<Option<Variants>> {
+        let Some(structured) = self.structured.as_deref().filter(|_| !self.places) else {
+            return Ok(None);
+        };
+        if filters.layer.is_some() || number_reading::has_block_marker(query_text) {
+            return Ok(None);
+        }
+        let mut readings =
+            readings(&self.queries(), query_text, &[], Parses::Plain)?.into_readings();
+        readings.truncate(1);
+        if numbered_plan(&readings).is_none() {
+            return Ok(None);
+        }
+        let stated = self
+            .judging()
+            .placer()
+            .resolve_readings(&readings, filters.countries)?;
+        let query_words = QueryWords::new(query_text);
+        let mut pool = Pool::default();
+        let settled = self.structured_search().structured_stage(
+            &StructuredContext {
+                structured: Some(structured),
+                readings: &readings,
+                stated: &stated,
+                search: &Search {
+                    query_words: &query_words,
+                    filters: *filters,
+                    focus,
+                    limit,
+                },
+                request,
+                from: 0,
+            },
+            &mut pool,
+            &mut Vec::new(),
+        )?;
+        if !settled {
+            return Ok(None);
+        }
+        pool.weigh(&readings);
+        let formed = readings.len();
+        self.variants(pool, readings, &stated, None, formed, focus, request, limit)
+            .map(Some)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments are separate parts of one query"
+    )]
+    fn variants(
+        &self,
+        pool: Pool,
+        readings: Vec<Reading>,
+        stated: &[StatedPlaces],
+        order: Option<names::NameOrder>,
+        formed: usize,
+        focus: Option<[f64; 2]>,
+        request: &Request,
+        limit: usize,
+    ) -> Result<Variants> {
         let mut answers = self.rank_pool(
             pool,
             &readings,
-            &stated,
+            stated,
             numbered_plan(&readings),
             focus,
             request,
@@ -253,7 +325,7 @@ impl TextSearcher {
         Ok(Variants {
             query,
             answers,
-            numbered,
+            numbered: Numbered::of(&readings[0].plan),
             order,
             plans: readings.into_iter().map(|reading| reading.plan).collect(),
         })

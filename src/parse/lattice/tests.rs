@@ -1106,3 +1106,60 @@ fn a_number_glued_to_a_unit_or_level_word_is_one_token_of_that_kind() {
     assert_eq!(tagger.glued_phrase("4og5"), None);
     assert_eq!(tagger.glued_phrase("og"), None);
 }
+
+#[test]
+fn a_plain_address_is_read_only_when_every_part_is_known_and_in_order() {
+    use Label::*;
+    let tagger = LatticeTagger::new(
+        Dictionaries::from_entries([
+            (Field::Street, "main street", entry(100, "US")),
+            (Field::Locality, "melrose", entry(10, "US")),
+            (Field::Locality, "bremen", entry(10, "DE")),
+            (Field::Region, "bremen", entry(10, "DE")),
+            (Field::Region, "ma", entry(10, "US")),
+            (Field::Country, "ma", entry(10, "MA")),
+            (Field::Country, "germany", entry(10, "DE")),
+        ]),
+        Weights::built_in(),
+    );
+    let read = |query: &str| {
+        tagger.plain(query).map(|parsed| {
+            parsed
+                .tokens
+                .iter()
+                .map(|tagged| tagged.label)
+                .collect::<Vec<_>>()
+        })
+    };
+    let street = [HouseNumber, Street, Street];
+    for (query, places) in [
+        (
+            "7 Main Street, Melrose, MA 02176",
+            vec![Locality, Region, Postcode],
+        ),
+        ("7 Main Street, Bremen", vec![Locality]),
+        (
+            "7 Main Street, Bremen, Bremen, Germany",
+            vec![Locality, Region, Country],
+        ),
+        ("7 Main Street, 28359 Bremen", vec![Postcode, Locality]),
+    ] {
+        assert_eq!(
+            read(query),
+            Some([&street[..], &places].concat()),
+            "{query}"
+        );
+    }
+    for query in [
+        "7 Main Street",
+        "7 Main Street Melrose",
+        "7 Mian Street, Melrose",
+        "7 Main Street, Melrsoe",
+        "7 Main Street, MA, Melrose",
+        "Main Street, Melrose",
+        "Main Street 521,523, Melrose",
+        "7-9 Main Street, Melrose",
+    ] {
+        assert_eq!(read(query), None, "{query}");
+    }
+}
