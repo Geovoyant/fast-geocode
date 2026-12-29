@@ -3591,7 +3591,7 @@ pub(super) mod tests {
             let read = readings(&searcher.queries(), "Riverton IN", &[], Parses::All)?;
             let (hits, _, _) = searcher
                 .place_search(&Request::new(Budget::DEFAULT))
-                .coarse_read("Riverton IN", read, &Filters::default(), None, 5, typing)?
+                .coarse_read("Riverton IN", &read, &Filters::default(), None, 5, typing)?
                 .expect("both namesakes");
             for (id, country, region) in [
                 ("osm:relation:8305", None, Some(PartMatch::Matched)),
@@ -3819,7 +3819,7 @@ pub(super) mod tests {
                 .place_search(&Request::new(Budget::DEFAULT))
                 .coarse_read(
                     "mountain view ca",
-                    read,
+                    &read,
                     &Filters::default(),
                     None,
                     5,

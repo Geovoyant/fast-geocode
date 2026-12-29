@@ -641,7 +641,6 @@ impl ReverseFeature {
 pub struct Contexts<'a> {
     pack: &'a Reader,
     areas: HashMap<RowIndex, Option<ContextArea>>,
-    keys: HashMap<RowIndex, Vec<String>>,
 }
 
 impl<'a> Contexts<'a> {
@@ -649,7 +648,6 @@ impl<'a> Contexts<'a> {
         Self {
             pack,
             areas: HashMap::new(),
-            keys: HashMap::new(),
         }
     }
 
@@ -679,23 +677,6 @@ impl<'a> Contexts<'a> {
                     .split_once('-')
                     .is_some_and(|(_, short)| short.eq_ignore_ascii_case(stated))
         })
-    }
-
-    fn names_area(&mut self, record_id: RowIndex, stated: &str) -> Result<bool> {
-        let Some(stated) = crate::util::fold::search_key(stated) else {
-            return Ok(false);
-        };
-        if !self.keys.contains_key(&record_id) {
-            let names = self.pack.records().names(record_id)?;
-            let keys = names
-                .iter()
-                .map(String::as_str)
-                .chain(self.pack.language_names(record_id))
-                .filter_map(crate::util::fold::search_key)
-                .collect();
-            self.keys.insert(record_id, keys);
-        }
-        Ok(self.keys[&record_id].contains(&stated))
     }
 
     fn code(&self, record_id: RowIndex) -> Option<String> {
@@ -1460,7 +1441,7 @@ pub fn reverse_collection(pack: &Reader, response: &GeocodeResponse) -> Result<R
             record_id,
         )?;
         let mut common = common(&mut contexts, record_id, summary, accuracy, Some(context))?;
-        name_stated_parts(&mut contexts, &mut common)?;
+        name_stated_parts(&contexts, &mut common)?;
         let properties = ReverseProperties {
             common,
             distance_m: result.distance_m,
@@ -1655,7 +1636,7 @@ fn common(
     })
 }
 
-fn name_stated_parts(contexts: &mut Contexts, common: &mut Common) -> Result<Vec<Moved>> {
+fn name_stated_parts(contexts: &Contexts, common: &mut Common) -> Result<Vec<Moved>> {
     let areas = common
         .context
         .areas()
@@ -1669,8 +1650,11 @@ fn name_stated_parts(contexts: &mut Contexts, common: &mut Common) -> Result<Vec
         {
             continue;
         }
+        let Some(key) = crate::util::fold::search_key(part) else {
+            continue;
+        };
         for (record_id, name) in &areas {
-            if contexts.names_area(*record_id, part)? {
+            if contexts.pack.goes_by(*record_id, &key)? {
                 renamed.push((std::mem::replace(part, name.clone()), name.clone()));
                 break;
             }

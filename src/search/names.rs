@@ -775,7 +775,7 @@ impl TextSearcher {
                 .collect::<HashSet<_>>();
             let on_line = self.numbers_on_line(record, &names, &part.stating)?;
             if let Some(point) = densest(&on_line) {
-                let stretch = PostcodeArea::new(on_line, 0.0);
+                let stretch = PostcodeArea::new(on_line);
                 let outside = summary.point.is_some_and(|own| {
                     stretch.distance_m(own.lon, own.lat) / stretch.reach_m
                         > POSTCODE_CONTRADICTING_REACHES
