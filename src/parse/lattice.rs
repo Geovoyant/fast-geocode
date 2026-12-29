@@ -8,6 +8,7 @@ mod features;
 mod forward_backward;
 pub mod postcode;
 pub(crate) mod training;
+mod typos;
 pub mod weights;
 
 use std::{
@@ -19,7 +20,7 @@ use std::{
 };
 
 use crate::error::Result;
-use levenshtein_automata::{DFA, LevenshteinAutomatonBuilder};
+use levenshtein_automata::LevenshteinAutomatonBuilder;
 use unicode_script::{Script, UnicodeScript};
 
 use self::{
@@ -27,6 +28,7 @@ use self::{
     dictionary::{Dictionaries, Field, Match},
     features::{FeatureSet, TokenInfo},
     postcode::Table,
+    typos::Typos,
     weights::Weights,
 };
 use super::types::{Label, Tagged};
@@ -1090,11 +1092,11 @@ impl LatticeTagger {
             return None;
         }
         let edits = if field == Field::Poi { 1 } else { key.edits() };
-        let dfa = key.dfa(edits)?;
+        let typos = key.typos(edits)?;
         let first = key.expanded.chars().next().map_or(0, char::len_utf8);
         let (name, hit) = self
             .dictionaries
-            .fuzzy(field, &dfa, &key.expanded[..first])?;
+            .fuzzy(field, &typos, &key.expanded[..first])?;
         Some((hit, Some(name)))
     }
 
@@ -1360,7 +1362,7 @@ struct SpanKey {
     fuzzy: bool,
     tokens: usize,
     chars: usize,
-    dfas: [Option<Rc<DFA>>; 2],
+    typos: [Option<Rc<Typos>>; 2],
 }
 
 impl SpanKey {
@@ -1378,7 +1380,7 @@ impl SpanKey {
             expanded,
             fuzzy,
             chars,
-            dfas: [None, None],
+            typos: [None, None],
         }
     }
 
@@ -1390,14 +1392,15 @@ impl SpanKey {
         }
     }
 
-    fn dfa(&mut self, edits: u8) -> Option<Rc<DFA>> {
+    fn typos(&mut self, edits: u8) -> Option<Rc<Typos>> {
         if !self.fuzzy {
             return None;
         }
-        let expanded = &self.expanded;
-        let dfa = self.dfas[usize::from(edits - 1)]
-            .get_or_insert_with(|| Rc::new(automaton_builder(edits).build_dfa(expanded)));
-        Some(Rc::clone(dfa))
+        let held = &mut self.typos[usize::from(edits - 1)];
+        if held.is_none() {
+            *held = Typos::new(&self.expanded, edits).map(Rc::new);
+        }
+        held.clone()
     }
 }
 

@@ -24,12 +24,20 @@ impl Span {
         &self,
         country: Option<CountryCode>,
     ) -> impl Iterator<Item = u32> + '_ {
-        self.features.iter().copied().chain(
-            self.country_features
-                .iter()
-                .filter(move |(code, _)| Some(*code) == country)
-                .map(|(_, feature)| *feature),
-        )
+        self.features
+            .iter()
+            .copied()
+            .chain(self.features_only_in(country))
+    }
+
+    pub(super) fn features_only_in(
+        &self,
+        country: Option<CountryCode>,
+    ) -> impl Iterator<Item = u32> + '_ {
+        self.country_features
+            .iter()
+            .filter(move |(code, _)| Some(*code) == country)
+            .map(|(_, feature)| *feature)
     }
 }
 
@@ -333,14 +341,16 @@ fn every_country(
     k: usize,
     allows: Option<Allows<'_>>,
 ) -> Vec<Path> {
+    let shared = shared_edges(lattice, weights);
     let mut paths = countries(lattice)
         .into_iter()
-        .flat_map(|country| decode(lattice, weights, country, k, allows))
+        .flat_map(|country| decode_from(lattice, weights, &shared, country, k, allows))
         .collect::<Vec<_>>();
     paths.sort_by(|left, right| right.score.total_cmp(&left.score));
     paths
 }
 
+#[cfg(test)]
 pub(super) fn decode(
     lattice: &Lattice,
     weights: &Weights,
@@ -348,30 +358,61 @@ pub(super) fn decode(
     k: usize,
     allows: Option<Allows<'_>>,
 ) -> Vec<Path> {
+    decode_from(
+        lattice,
+        weights,
+        &shared_edges(lattice, weights),
+        country,
+        k,
+        allows,
+    )
+}
+
+fn shared_edges(lattice: &Lattice, weights: &Weights) -> Vec<[f32; LABELS]> {
+    lattice
+        .spans
+        .iter()
+        .map(|span| weights.shared_edges(span))
+        .collect()
+}
+
+fn decode_from(
+    lattice: &Lattice,
+    weights: &Weights,
+    shared: &[[f32; LABELS]],
+    country: Option<CountryCode>,
+    k: usize,
+    allows: Option<Allows<'_>>,
+) -> Vec<Path> {
     let k = k.max(1);
     let transitions = weights.transitions(country);
-    let mut cells = vec![vec![Vec::<Entry>::new(); STATES]; lattice.len + 1];
-    cells[0][START].push(Entry {
+    let mut cells = vec![Vec::<Entry>::new(); STATES * (lattice.len + 1)];
+    cells[START].push(Entry {
         score: 0.0,
         hash: HASH_SEED,
         back: None,
     });
     for end in 1..=lattice.len {
+        let (before, reached) = cells.split_at_mut(end * STATES);
         for &span_index in &lattice.by_end[end] {
             let span = &lattice.spans[span_index];
-            let starts = previous_states(span.start);
-            let edges = weights.edges(span, country);
+            let from = &before[span.start * STATES..][..STATES];
+            let edges = weights.edges_from(shared[span_index], span, country);
             for label in Label::ALL {
                 if allows.is_some_and(|allows| !allows(span, label)) {
                     continue;
                 }
                 let next = label as usize;
-                for previous in starts.clone() {
+                let cell = &mut reached[next];
+                for previous in previous_states(span.start) {
                     let transition = transitions.get(previous, next);
-                    for rank in 0..cells[span.start][previous].len() {
-                        let entry = &cells[span.start][previous][rank];
+                    for (rank, entry) in from[previous].iter().enumerate() {
+                        let score = entry.score + transition + edges[next];
+                        if cell.len() == k && cell[k - 1].score >= score {
+                            break;
+                        }
                         let candidate = Entry {
-                            score: entry.score + transition + edges[next],
+                            score,
                             hash: extend_hash(entry.hash, next, span.end - span.start),
                             back: Some(Back {
                                 span: span_index,
@@ -379,14 +420,18 @@ pub(super) fn decode(
                                 rank,
                             }),
                         };
-                        insert(&mut cells[end][next], candidate, k);
+                        insert(cell, candidate, k);
                     }
                 }
             }
         }
     }
     let mut finals = Vec::new();
-    for (label, cell) in cells[lattice.len].iter().enumerate().take(LABELS) {
+    for (label, cell) in cells[lattice.len * STATES..]
+        .iter()
+        .enumerate()
+        .take(LABELS)
+    {
         for (rank, entry) in cell.iter().enumerate() {
             finals.push((entry.score + transitions.get(label, END), label, rank));
         }
@@ -398,7 +443,7 @@ pub(super) fn decode(
         .map(|(score, label, rank)| {
             let mut segments = Vec::new();
             let (mut position, mut state, mut rank) = (lattice.len, label, rank);
-            while let Some(back) = cells[position][state][rank].back {
+            while let Some(back) = cells[position * STATES + state][rank].back {
                 segments.push(Segment {
                     span: back.span,
                     label: Label::ALL[state],
@@ -441,21 +486,14 @@ fn extend_hash(hash: u64, label: usize, tokens: usize) -> u64 {
 }
 
 fn insert(cell: &mut Vec<Entry>, candidate: Entry, k: usize) {
-    if let Some(same) = cell.iter_mut().find(|entry| entry.hash == candidate.hash) {
-        if candidate.score > same.score {
-            *same = candidate;
-            cell.sort_by(|left, right| right.score.total_cmp(&left.score));
+    if let Some(same) = cell.iter().position(|entry| entry.hash == candidate.hash) {
+        if candidate.score <= cell[same].score {
+            return;
         }
-        return;
+        cell.remove(same);
+    } else if cell.len() == k {
+        cell.pop();
     }
-    if cell.len() == k
-        && cell
-            .last()
-            .is_some_and(|last| last.score >= candidate.score)
-    {
-        return;
-    }
-    cell.push(candidate);
-    cell.sort_by(|left, right| right.score.total_cmp(&left.score));
-    cell.truncate(k);
+    let at = cell.partition_point(|entry| entry.score.total_cmp(&candidate.score).is_ge());
+    cell.insert(at, candidate);
 }

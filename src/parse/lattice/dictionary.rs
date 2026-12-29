@@ -17,12 +17,14 @@ use fst::{
     Map, MapBuilder, Streamer,
     raw::{Fst, Node, Output},
 };
-use levenshtein_automata::{DFA, Distance, SINK_STATE};
 use rustc_hash::FxHashMap;
 
 use unicode_script::{Script, UnicodeScript};
 
-use super::{CountryCode, dictionary_key, is_numeral, is_unspaced, mask_numerals};
+use super::{
+    CountryCode, dictionary_key, is_numeral, is_unspaced, mask_numerals,
+    typos::{State, Typos},
+};
 use crate::{
     container::{Bytes, Container, Writer},
     extsort::Scratch,
@@ -385,24 +387,29 @@ impl Dictionaries {
         keys
     }
 
-    pub fn fuzzy(&self, field: Field, dfa: &DFA, prefix: &str) -> Option<(String, Match)> {
+    pub(super) fn fuzzy(
+        &self,
+        field: Field,
+        typos: &Typos,
+        prefix: &str,
+    ) -> Option<(String, Match)> {
         let fst = self.map(field).as_fst();
         let mut node = fst.root();
-        let mut state = dfa.initial_state();
+        let mut state = typos.start();
         let mut out = Output::zero();
         for &byte in prefix.as_bytes() {
             let transition = node.transition(node.find_input(byte)?);
-            state = dfa.transition(state, byte);
+            state = typos.step(&state, byte);
             out = out.cat(transition.out);
             node = fst.node(transition.addr);
         }
         let mut walk = Walk {
             fst,
-            dfa,
+            typos,
             key: prefix.as_bytes().to_vec(),
             best: None,
         };
-        walk.visit(node, state, out);
+        walk.visit(node, &state, out);
         walk.best
             .map(|(key, hit)| (String::from_utf8_lossy(&key).into_owned(), hit))
     }
@@ -468,15 +475,15 @@ impl Dictionaries {
 
 struct Walk<'a> {
     fst: &'a Fst<Bytes>,
-    dfa: &'a DFA,
+    typos: &'a Typos,
     key: Vec<u8>,
     best: Option<(Vec<u8>, Match)>,
 }
 
 impl Walk<'_> {
-    fn visit(&mut self, node: Node<'_>, state: u32, out: Output) {
+    fn visit(&mut self, node: Node<'_>, state: &State, out: Output) {
         if node.is_final()
-            && let Distance::Exact(distance) = self.dfa.distance(state)
+            && let Some(distance) = self.typos.edits(state)
         {
             let found = Match {
                 entry: Entry::decode(out.cat(node.final_output()).value()),
@@ -490,14 +497,14 @@ impl Walk<'_> {
             }
         }
         for transition in node.transitions() {
-            let next = self.dfa.transition(state, transition.inp);
-            if next == SINK_STATE {
+            let next = self.typos.step(state, transition.inp);
+            if next.is_dead() {
                 continue;
             }
             self.key.push(transition.inp);
             self.visit(
                 self.fst.node(transition.addr),
-                next,
+                &next,
                 out.cat(transition.out),
             );
             self.key.pop();
@@ -1512,10 +1519,10 @@ mod tests {
             (Field::Locality, "torino", entry(50, "IT")),
             (Field::Locality, "trenton", entry(20, "CA")),
         ]);
-        let one = levenshtein_automata::LevenshteinAutomatonBuilder::new(1, true);
-        let two = levenshtein_automata::LevenshteinAutomatonBuilder::new(2, true);
+        let one = |word| Typos::new(word, 1).expect("a short word");
+        let two = |word| Typos::new(word, 2).expect("a short word");
         let (name, hit) = dictionaries
-            .fuzzy(Field::Locality, &one.build_dfa("torontoo"), "t")
+            .fuzzy(Field::Locality, &one("torontoo"), "t")
             .expect("one edit");
         assert_eq!(name, "toronto");
         assert_eq!(
@@ -1526,29 +1533,29 @@ mod tests {
             }
         );
         let (_, hit) = dictionaries
-            .fuzzy(Field::Locality, &one.build_dfa("tornoto"), "t")
+            .fuzzy(Field::Locality, &one("tornoto"), "t")
             .expect("transposed");
         assert_eq!(hit.distance, 1);
         assert!(
             dictionaries
-                .fuzzy(Field::Locality, &one.build_dfa("toront0x"), "t")
+                .fuzzy(Field::Locality, &one("toront0x"), "t")
                 .is_none()
         );
         let (name, hit) = dictionaries
-            .fuzzy(Field::Locality, &two.build_dfa("toroino"), "t")
+            .fuzzy(Field::Locality, &two("toroino"), "t")
             .expect("nearer");
         assert_eq!((name.as_str(), hit.distance), ("torino", 1));
         let (name, hit) = dictionaries
-            .fuzzy(Field::Locality, &two.build_dfa("toranio"), "t")
+            .fuzzy(Field::Locality, &two("toranio"), "t")
             .expect("tie");
         assert_eq!((name.as_str(), hit.distance), ("toronto", 2));
         let (_, hit) = dictionaries
-            .fuzzy(Field::Locality, &two.build_dfa("torino"), "t")
+            .fuzzy(Field::Locality, &two("torino"), "t")
             .expect("exact");
         assert_eq!(hit.distance, 0);
         assert!(
             dictionaries
-                .fuzzy(Field::Street, &two.build_dfa("toronto"), "t")
+                .fuzzy(Field::Street, &two("toronto"), "t")
                 .is_none()
         );
         let tied = Dictionaries::from_entries([
@@ -1556,7 +1563,7 @@ mod tests {
             (Field::Locality, "bern", entry(5, "")),
         ]);
         let (name, _) = tied
-            .fuzzy(Field::Locality, &one.build_dfa("berx"), "b")
+            .fuzzy(Field::Locality, &one("berx"), "b")
             .expect("one edit");
         assert_eq!(name, "berm");
         assert_eq!(
