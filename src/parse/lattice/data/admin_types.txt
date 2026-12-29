@@ -4,6 +4,9 @@
 # (libpostal/qualifiers.txt) lack. A phrase is a word of its own before or
 # after the name; "-phrase" is written attached after the name and
 # "phrase-" attached before it. Vocabulary, not place data.
+# da, nb, sv: a municipality
+~ kommune
+~ kommun
 # de
 freistaat
 bundesland
