@@ -199,6 +199,8 @@ Latin forms of names in kana, Cyrillic and Greek come from small hand tables rea
 Kana use Hepburn with long vowels written short as signs and maps write them (とうきょう is tokyo).
 Han characters have no one reading, so a name holding any is left alone, as is a name of any script without a table.
 The result is folded to ASCII like every other Latin name.
+A Latin form finds its place, and it labels the place only when the place's own name is in a script the query is not.
+Typing "Frederik" would otherwise label Fredericia by the Latin form of its Serbian name, "frederikija".
 
 Rejected.
 

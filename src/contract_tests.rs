@@ -1049,3 +1049,28 @@ async fn lang_names_results_and_areas_in_the_languages_asked() {
     );
     assert_eq!(results[2]["error"]["invalid_params"][0]["name"], "lang");
 }
+
+#[tokio::test]
+async fn a_name_romanised_from_another_script_labels_only_a_place_of_that_script() {
+    let dir = TempDir::new("romanised");
+    let pack = dir.join("pack");
+    let mut writer = PackFixture::create(&pack).expect("writer");
+    for (id, name, alt_names) in [
+        (1, "Fredericia", ["Фредерикија", "frederikija"]),
+        (2, "Москва", ["Moscou", "moskva"]),
+    ] {
+        let town = PlaceRecord {
+            alt_names: alt_names.map(str::to_string).to_vec(),
+            ..place(id, name, "town", [9.75, 55.57])
+        };
+        writer
+            .add(&Record::Place(PlaceLayer::Locality, town), None)
+            .expect("place");
+    }
+    writer.finish().expect("finish");
+    let router = served(&pack, &dir.join("jobs"));
+    for (query, name) in [("frederiki", "Fredericia"), ("moskv", "moskva")] {
+        let answer = get(&router, &format!("/autocomplete?q={query}")).await;
+        assert_eq!(answer["features"][0]["properties"]["name"], name, "{query}");
+    }
+}
