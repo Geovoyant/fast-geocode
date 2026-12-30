@@ -67,12 +67,12 @@ impl Listing<'_> {
                     Occur::Must,
                     self.queries.layer_query(Layer::Address.as_str()),
                 ),
-                if parcels {
-                    (Occur::Must, self.queries.layer_query(PARCEL_LAYER))
-                } else {
-                    self.queries.parcel_clause()
-                },
             ];
+            if parcels {
+                clauses.push((Occur::Must, self.queries.layer_query(PARCEL_LAYER)));
+            } else {
+                clauses.extend(self.queries.exclude_parcels());
+            }
             let japan: &[String] = if japan_only { &["JP".to_owned()] } else { &[] };
             clauses.extend(
                 self.queries

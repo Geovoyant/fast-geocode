@@ -17,19 +17,17 @@ impl<'a> Documents<'a> {
     pub(super) fn numbered_docs(
         &self,
         searcher: &Searcher,
-        docs: &[DocId],
+        supported: &[(DocId, usize)],
         number: &HouseNumber,
         unit: Option<&str>,
     ) -> Result<Vec<(DocId, bool)>> {
-        let mut docs = docs.to_vec();
-        docs.sort_unstable();
-        docs.dedup();
-        let mut terms = number.forms.terms().cloned().collect::<Vec<_>>();
-        terms.extend(unit.map(|unit| number.flat_text(unit)));
+        let flat = unit.map(|unit| number.flat_text(unit));
         let plain = number.plain().map(u64::from);
         let mut numbered = Vec::new();
         for (ord, &(_, base, end)) in self.segments.iter().enumerate() {
-            let local = segment_docs(&docs, base, end);
+            let from = supported.partition_point(|(doc, _)| *doc < base);
+            let to = supported.partition_point(|(doc, _)| *doc < end);
+            let local = &supported[from..to];
             if local.is_empty() {
                 continue;
             }
@@ -38,13 +36,14 @@ impl<'a> Documents<'a> {
             let columns = segment_columns(self.columns, segment)?;
             let index = segment.inverted_index(self.queries.fields.address_number)?;
             let mut postings = Vec::new();
-            for text in &terms {
+            for text in number.forms.terms().chain(flat.as_ref()) {
                 let term = Term::from_field_text(self.queries.fields.address_number, text);
                 if let Some(found) = index.read_postings(&term, IndexRecordOption::Basic)? {
                     postings.push(found);
                 }
             }
-            for doc in local {
+            for &(global, _) in local {
+                let doc = global - base;
                 let mut stated = false;
                 for found in &mut postings {
                     if found.doc() < doc {
@@ -63,7 +62,7 @@ impl<'a> Documents<'a> {
                             .is_some_and(|end| number <= end)
                 });
                 if stated || ranged {
-                    numbered.push((base + doc, stated));
+                    numbered.push((global, stated));
                 }
             }
         }

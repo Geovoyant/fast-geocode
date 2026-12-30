@@ -55,8 +55,12 @@ impl Cells {
         }
     }
 
+    pub(super) fn ranges(self, data: &[u8]) -> impl Iterator<Item = RangeInclusive<u32>> + '_ {
+        (0..self.spans()).map(move |index| self.span(data, index))
+    }
+
     pub(crate) fn values(self, data: &[u8]) -> impl Iterator<Item = u32> + '_ {
-        (0..self.spans()).flat_map(move |index| self.span(data, index))
+        self.ranges(data).flatten()
     }
 
     pub(crate) fn holds(self, data: &[u8], cell: u32) -> bool {

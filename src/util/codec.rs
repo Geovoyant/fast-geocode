@@ -163,6 +163,13 @@ pub struct Delta {
     bytes: Vec<u8>,
 }
 
+impl Delta {
+    pub(crate) fn reset(&mut self) {
+        self.int = 0;
+        self.bytes.clear();
+    }
+}
+
 pub(crate) fn put_delta(out: &mut Vec<u8>, delta: &mut Delta, value: i64) {
     put_i64(out, value.wrapping_sub(delta.int));
     delta.int = value;

@@ -1176,19 +1176,14 @@ impl Autocomplete<'_> {
         else {
             return Ok(Vec::new());
         };
-        let layers = [Layer::Street, Layer::Interpolation]
-            .into_iter()
-            .map(|layer| {
-                (
-                    Occur::Should,
-                    self.documents.queries.layer_query(layer.as_str()),
-                )
-            })
-            .collect();
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![
-            (Occur::Must, street_query),
-            (Occur::Must, Box::new(BooleanQuery::new(layers))),
-        ];
+        let layers =
+            [Layer::Street, Layer::Interpolation].map(|layer| queries.layer_query(layer.as_str()));
+        let layers: Box<dyn Query> = if town.is_none() && filters.bbox.is_none() {
+            Box::new(Union::sum(layers.into()))
+        } else {
+            Box::new(BooleanQuery::union(layers.into()))
+        };
+        let mut clauses = vec![(Occur::Must, street_query), (Occur::Must, layers)];
         if let Some(town) = town {
             clauses.push((
                 Occur::Must,
@@ -1243,6 +1238,7 @@ impl Autocomplete<'_> {
                 !named_town(hit),
             )
         });
+        hits.truncate(limit);
         let words = street
             .iter()
             .cloned()
@@ -1254,7 +1250,6 @@ impl Autocomplete<'_> {
             hit.fallback = hit.record.layer == Layer::Street.as_str();
             hit.highlights = highlighter.ranges(&hit.record.label);
         }
-        hits.truncate(limit);
         Ok(hits)
     }
 
@@ -1362,8 +1357,37 @@ impl Autocomplete<'_> {
 }
 
 impl TextSearcher {
+    pub(crate) fn autocomplete_places(
+        &self,
+        options: &TextAutocompleteOptions,
+    ) -> Result<(Option<Vec<TextSearchHit>>, TypedPlaces<'_>)> {
+        let mut placed = None;
+        let mut parsed = None;
+        if options.layer.is_none() {
+            let request = Request::new(self.budget);
+            if let Some((hits, false)) = self.place_page(options, true, &request)? {
+                placed = Some(hits);
+            }
+            parsed = request.read_as.take();
+        }
+        let typed = self.typed_from(&options.query, &options.countries, parsed)?;
+        Ok((placed, typed))
+    }
+
     pub fn typed_places(&self, query: &str, countries: &[String]) -> Result<TypedPlaces<'_>> {
-        let text = clean_query(query.trim());
+        self.typed_from(query, countries, None)
+    }
+
+    fn typed_from(
+        &self,
+        query: &str,
+        countries: &[String],
+        parsed: Option<(String, Readings)>,
+    ) -> Result<TypedPlaces<'_>> {
+        let (text, parsed) = match parsed {
+            Some((text, parsed)) => (text, Some(parsed)),
+            None => (clean_query(query.trim()), None),
+        };
         let mut typed = TypedPlaces {
             searcher: self,
             first: None,
@@ -1380,7 +1404,10 @@ impl TextSearcher {
         if typed.text.split_whitespace().nth(1).is_none() {
             return Ok(typed);
         }
-        let mut parsed = readings(&self.queries(), &typed.text, &[], Parses::All)?;
+        let mut parsed = match parsed {
+            Some(parsed) => parsed,
+            None => readings(&self.queries(), &typed.text, &[], Parses::All)?,
+        };
         typed.first = parsed.plans.first().map(|plan| Reading {
             text: plan.text(),
             plan: plan.clone(),
@@ -1965,6 +1992,35 @@ mod tests {
             .expect("suggest")
             .first()
             .map(|hit| hit.record.id.clone())
+    }
+
+    #[test]
+    fn checking_for_a_place_first_preserves_address_completions() {
+        let searcher = TextSearcher::open(&*AUTOCOMPLETE).expect("searcher");
+        for query in ["12 kerkst", "kerkstraat 12 amsterdam", "kerkstraat 29 amst"] {
+            let options = TextAutocompleteOptions::new(query, 5);
+            let expected = searcher.autocomplete_text(&options).expect("autocomplete");
+            let (_, typed) = searcher.autocomplete_places(&options).expect("places");
+            let found = searcher
+                .autocomplete(&options, &typed)
+                .expect("autocomplete");
+            assert_eq!(found, expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_full_address_page_keeps_the_walk_budget_for_the_next_product() {
+        let mut searcher = TextSearcher::open(&*AUTOCOMPLETE).expect("searcher");
+        searcher.best_first = None;
+        let options = TextAutocompleteOptions::new("zandweide 73", 1);
+        for (walked, expected) in [(3, "osm:node:2093"), (2, "osm:node:2091")] {
+            let addresses = searcher.clone().with_budget(Budget {
+                walked,
+                ..Budget::UNLIMITED
+            });
+            let found = suggest_text(&addresses, &addresses.places(), &options).expect("suggest");
+            assert_eq!(hit_ids(&found), [expected], "budget {walked}");
+        }
     }
 
     #[test]

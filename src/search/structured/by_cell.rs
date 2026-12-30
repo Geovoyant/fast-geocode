@@ -65,7 +65,7 @@ impl CellStreetsWriter {
         if self.names.is_multiple_of(BUCKET as u64) {
             self.buckets
                 .extend_from_slice(&u32::try_from(self.names_bytes)?.to_le_bytes());
-            self.delta = Delta::default();
+            self.delta.reset();
         }
         self.entry.clear();
         put_front(&mut self.entry, &mut self.delta, street);
@@ -266,31 +266,33 @@ impl CellStreets {
         Some(())
     }
 
-    fn street_names(&self, ordinals: &[u32]) -> Vec<String> {
-        let mut found = Vec::with_capacity(ordinals.len());
-        let mut cursor: Option<(usize, usize, &[u8], Delta)> = None;
+    fn street_names<T>(&self, ordinals: &[u32], select: impl Fn(&str) -> Option<T>) -> Vec<T> {
+        let mut found = Vec::new();
+        let mut cursor: Option<(usize, usize, &[u8])> = None;
+        let mut delta = Delta::default();
         for ordinal in ordinals {
             let ordinal = *ordinal as usize;
             let (bucket, index) = (ordinal / BUCKET, ordinal % BUCKET);
             if cursor
                 .as_ref()
-                .is_none_or(|(held, next, _, _)| *held != bucket || *next > index)
+                .is_none_or(|(held, next, _)| *held != bucket || *next > index)
             {
-                cursor = self
-                    .bucket(bucket)
-                    .map(|input| (bucket, 0, input, Delta::default()));
+                delta.reset();
+                cursor = self.bucket(bucket).map(|input| (bucket, 0, input));
             }
-            let Some((_, next, input, delta)) = cursor.as_mut() else {
+            let Some((_, next, input)) = cursor.as_mut() else {
                 continue;
             };
             loop {
-                let Ok(name) = get_front(input, delta) else {
+                let Ok(name) = get_front(input, &mut delta) else {
                     cursor = None;
                     break;
                 };
                 *next += 1;
                 if *next > index {
-                    found.push(String::from_utf8_lossy(name).into_owned());
+                    if let Some(street) = select(&String::from_utf8_lossy(name)) {
+                        found.push(street);
+                    }
                     break;
                 }
             }
@@ -307,7 +309,12 @@ impl CellStreets {
         self.bytes.get(at..self.lists)
     }
 
-    pub(super) fn streets_in(&self, cells: &[u32], wanted: impl Fn(&[u8]) -> bool) -> Vec<String> {
+    pub(super) fn matching<T: Ord>(
+        &self,
+        cells: &[u32],
+        wanted: impl Fn(&[u8]) -> bool,
+        select: impl Fn(&str) -> Option<T>,
+    ) -> Vec<T> {
         let mut ordinals = Vec::new();
         for cell in cells {
             let held = ordinals.len();
@@ -317,22 +324,26 @@ impl CellStreets {
         }
         ordinals.sort_unstable();
         ordinals.dedup();
-        let mut country = None;
+        let mut country_end = 0;
+        let mut keep = false;
         ordinals.retain(|ordinal| {
             let name = *ordinal as usize;
             if name >= self.names {
                 return false;
             }
-            let after = self.countries.partition_point(|(first, _)| *first <= name);
-            if country.is_none_or(|(at, _)| at != after) {
-                let keep = after
+            if name >= country_end {
+                let after = self.countries.partition_point(|(first, _)| *first <= name);
+                country_end = self
+                    .countries
+                    .get(after)
+                    .map_or(self.names, |&(first, _)| first);
+                keep = after
                     .checked_sub(1)
                     .is_some_and(|at| wanted(&self.countries[at].1));
-                country = Some((after, keep));
             }
-            country.is_some_and(|(_, keep)| keep)
+            keep
         });
-        let mut found = self.street_names(&ordinals);
+        let mut found = self.street_names(&ordinals, select);
         found.sort_unstable();
         found.dedup();
         found
@@ -343,6 +354,12 @@ impl CellStreets {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    impl CellStreets {
+        fn streets_in(&self, cells: &[u32], wanted: impl Fn(&[u8]) -> bool) -> Vec<String> {
+            self.matching(cells, wanted, |name| Some(name.to_owned()))
+        }
+    }
 
     fn build(entries: &[(u32, &str, &str)]) -> CellStreets {
         let mut names = entries
@@ -384,6 +401,21 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         move |country| super::super::country_wanted(&countries, country)
+    }
+
+    #[test]
+    fn matching_streets_rank_once_even_when_the_name_spans_cells_and_countries() {
+        let index = build(&[
+            (1, "via siena", "IT"),
+            (1, "brændevej", "DK"),
+            (2, "brændevej", "DK"),
+            (2, "brændevej", "SE"),
+            (2, "brændesti", "DK"),
+        ]);
+        let streets = index.matching(&[2, 1, 2], wanted(&[]), |street| {
+            street.strip_prefix("brænde").map(str::to_owned)
+        });
+        assert_eq!(streets, ["sti", "vej"]);
     }
 
     #[test]

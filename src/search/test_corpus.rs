@@ -432,6 +432,8 @@ fn write_tiger_street(writer: &mut PackFixture) -> RowIndex {
         .expect("street")
 }
 
+pub(super) const TIED_CODES: usize = 2 * POSTCODE_AREA_RECORDS;
+
 pub(super) static POSTCODES: LazyLock<TempDir> =
     LazyLock::new(|| corpus("search-postcodes", write_postcodes));
 
@@ -579,6 +581,47 @@ fn write_postcodes(writer: &mut PackFixture) {
     writer
         .add(&postcode_record("E4E 1E1", None, [-69.9, 43.0]), None)
         .expect("postcode");
+
+    let island = [158.95, -54.6];
+    for index in 0..=TIED_CODES {
+        let code = format!("Q9Q {index:03}");
+        writer
+            .add(&postcode_record(&code, None, island), None)
+            .expect("postcode");
+        if index < TIED_CODES {
+            let house = address_record(
+                &format!("osm:node:{}", 61_000 + index),
+                "7",
+                "Landing Road",
+                None,
+                Some(&code),
+            );
+            write_located(writer, house, island, None);
+        }
+    }
+
+    let point = [4.8, 52.1];
+    for code in [
+        "2523CK", "1013GA", "6211HL", "6211 HL", "2523RX", "2524CK", "2525CK",
+    ] {
+        writer
+            .add(&postcode_record(code, Some("NL"), point), None)
+            .expect("Dutch postcode");
+    }
+    let house = address_record("osm:node:802", "1013GA", "Singel", None, Some("2523CK"));
+    write_located(writer, house, point, None);
+
+    let alias = address_record("osm:node:837", "2524CKAMP", "Singel", None, None);
+    write_located(writer, alias, point, None);
+    writer
+        .add(&street_at("osm:way:838", "2525c Kamp", point).into(), None)
+        .expect("street");
+    writer
+        .add(
+            &street_at("osm:way:839", "2523c Singel", point).into(),
+            None,
+        )
+        .expect("street");
 
     writer.set_postcode_areas(PostcodeAreas::new([(
         "A1A 1A1".to_string(),
@@ -1117,6 +1160,16 @@ fn write_autocomplete(writer: &mut PackFixture) {
         let record = address_record(id, number, "Bahnhofstrasse", Some("Zurzach"), postcode);
         write_located(writer, record, [lon, 47.59], None);
     }
+    let point = [5.73, 52.12];
+    let house = address_record("osm:node:2091", "73", "Zandweide", None, None);
+    write_located(writer, house, point, None);
+    writer
+        .add(&street_at("osm:way:2092", "Zandweide", point).into(), None)
+        .expect("street");
+    writer
+        .add(&poi(2093, "Zandweide 73", cafe, point).into(), None)
+        .expect("poi");
+
     let pier = address_record("osm:node:2004", "39", "Pier Street", None, None);
     write_located(writer, pier, [-89.0, 41.0], None);
 
@@ -1404,7 +1457,7 @@ pub(super) fn reading_plan(searcher: &TextSearcher, reading: &str) -> QueryPlan 
     .expect("plan");
     searcher
         .queries()
-        .with_number_forms(plan)
+        .with_number_forms(plan, &[])
         .expect("number forms")
 }
 

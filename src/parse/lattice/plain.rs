@@ -1,7 +1,7 @@
 use super::{
     Label, LatticeTagger, ParsedQuery, PlaceNesting, Tagged, Tokens,
     dictionary::Field,
-    features::{Shape, TokenInfo},
+    features::{Shape, TokenShape},
     is_unspaced, names_a_place_of, nested, postcode,
 };
 use crate::util::street_words::expand_street_name;
@@ -16,7 +16,7 @@ const AREAS: [(Field, Label); 3] = [
 
 struct Written<'a> {
     words: &'a [String],
-    infos: &'a [TokenInfo],
+    infos: &'a [TokenShape],
 }
 
 impl Written<'_> {
@@ -38,14 +38,22 @@ impl Written<'_> {
 
 impl LatticeTagger {
     pub(crate) fn plain(&self, query: &str) -> Option<ParsedQuery> {
-        if query.contains('#') || query.chars().any(is_unspaced) {
+        if (query.is_ascii() && !query.contains(super::FIELD_BREAKS))
+            || query.contains('#')
+            || query.chars().any(is_unspaced)
+        {
             return None;
         }
         let tokens = Tokens::new(query);
+        let mut starts = vec![0];
+        starts.extend((1..tokens.len()).filter(|&at| tokens.breaks[at]));
+        if !FIELDS.contains(&starts.len()) {
+            return None;
+        }
         let infos = tokens
             .words
             .iter()
-            .map(|word| TokenInfo::new(word, &self.dictionaries))
+            .map(|word| TokenShape::new(word))
             .collect::<Vec<_>>();
         let joined = |at: usize| match tokens.joiners[at] {
             None => true,
@@ -53,11 +61,6 @@ impl LatticeTagger {
             Some(_) => false,
         };
         if !(0..tokens.len()).all(joined) {
-            return None;
-        }
-        let mut starts = vec![0];
-        starts.extend((1..tokens.len()).filter(|&at| tokens.breaks[at]));
-        if !FIELDS.contains(&starts.len()) {
             return None;
         }
         let written = Written {
@@ -71,7 +74,7 @@ impl LatticeTagger {
             let part = written.part(start, end);
             if field == 1
                 && labels.last() == Some(&Label::HouseNumber)
-                && part.infos.iter().all(TokenInfo::is_number)
+                && part.infos.iter().all(|info| info.shape.is_number())
             {
                 return None;
             }
@@ -101,13 +104,13 @@ impl LatticeTagger {
 
     fn plain_street(&self, field: &Written<'_>) -> Option<Vec<Label>> {
         let last = field.words.len().checked_sub(1).filter(|&last| last > 0)?;
-        let (number, street) = if field.infos[0].is_number() {
+        let (number, street) = if field.infos[0].shape.is_number() {
             (0, field.part(1, last + 1))
         } else {
             (last, field.part(0, last))
         };
         let info = &field.infos[number];
-        if !info.is_number() || info.chars > MAX_NUMBER_CHARS || !street.is_spelt_out() {
+        if !info.shape.is_number() || info.chars > MAX_NUMBER_CHARS || !street.is_spelt_out() {
             return None;
         }
         let names_part = |word: &String| {
@@ -189,7 +192,7 @@ impl LatticeTagger {
     }
 
     fn plain_nesting(&self, words: &[String], labels: &[Label]) -> Option<PlaceNesting> {
-        let mut placed = Vec::new();
+        let mut areas = Vec::new();
         for label in [
             Label::Locality,
             Label::Region,
@@ -205,17 +208,24 @@ impl LatticeTagger {
                 return None;
             }
             if label != Label::Postcode {
-                let mut ids = self.place_ids(&words[start..end].join(" "));
-                ids.retain(|&id| {
-                    self.places.as_ref().is_some_and(|table| {
-                        table
-                            .entry(id)
-                            .is_ok_and(|entry| names_a_place_of(label, entry.tier))
-                    })
-                });
-                if !ids.is_empty() {
-                    placed.push(ids);
-                }
+                areas.push((label, start..end));
+            }
+        }
+        if areas.len() < 2 {
+            return Some(PlaceNesting::Unchecked);
+        }
+        let mut placed = Vec::new();
+        for (label, range) in areas {
+            let mut ids = self.place_ids(&words[range].join(" "));
+            ids.retain(|&id| {
+                self.places.as_ref().is_some_and(|table| {
+                    table
+                        .entry(id)
+                        .is_ok_and(|entry| names_a_place_of(label, entry.tier))
+                })
+            });
+            if !ids.is_empty() {
+                placed.push(ids);
             }
         }
         let table = self.places.as_deref();

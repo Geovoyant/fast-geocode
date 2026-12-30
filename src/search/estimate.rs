@@ -6,7 +6,7 @@ use std::{
 use tantivy::{
     DocAddress, Searcher,
     index::SegmentId,
-    query::{BooleanQuery, EnableScoring, Query},
+    query::{BooleanQuery, EnableScoring, Occur, Query},
 };
 
 use super::{
@@ -15,7 +15,7 @@ use super::{
     rank_window::{document_records, segment_columns},
     road,
     text_search::Reach,
-    top,
+    top, union_clauses,
 };
 use crate::{
     error::Result,
@@ -92,6 +92,11 @@ impl TextSearcher {
     ) -> Result<(Vec<Neighbour>, Vec<Neighbour>)> {
         let searcher = self.reader.searcher();
         let mut clauses = self.queries().subject_clauses(plan, pass, areas);
+        if let [required @ .., (Occur::Should, _), (Occur::Should, _)] = clauses.as_slice()
+            && required.iter().all(|(occur, _)| *occur == Occur::Must)
+        {
+            clauses = union_clauses(Occur::Should, clauses);
+        }
         clauses.extend(self.queries().scope_clauses(&Filters::new(
             Some(Layer::Address.as_str()),
             filters.countries,
@@ -361,9 +366,11 @@ impl Estimator<'_> {
     ) -> Result<(Vec<Neighbour>, Vec<Neighbour>)> {
         let mut lower = Vec::new();
         let mut higher = Vec::new();
+        let documents = docs.len();
         for doc in docs {
             let columns = segment_columns(self.columns, searcher.segment_reader(doc.segment_ord))?;
-            let postcode_agreement = columns.postcode_agreement(doc.doc_id, &ranking.postcode)?;
+            let postcode_agreement =
+                columns.postcode_agreement(doc.doc_id, &ranking.postcode, documents, || None)?;
             let mut consider = |record_id: RowIndex, stated: &str| {
                 if !inside(record_id) {
                     return;

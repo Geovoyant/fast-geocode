@@ -157,16 +157,26 @@ impl SegmentColumns {
         })
     }
 
-    fn postcode_agreement(&self, doc: DocId, stated: &QueryPostcode) -> Result<u8> {
+    fn postcode_agreement(
+        &self,
+        doc: DocId,
+        stated: &QueryPostcode,
+        documents: usize,
+        band: impl FnOnce() -> Option<u8>,
+    ) -> Result<u8> {
         let agreement = |column: &Option<PostcodeColumn>, most| -> Result<_> {
             let Some(column) = column else {
                 return Ok(None);
             };
-            Ok(column.stated(stated)?.agreement(doc, most))
+            column.agreement(stated, doc, most, documents)
         };
         let own = agreement(&self.rank_postcode, usize::MAX)?;
-        let area = agreement(&self.area_postcode, 1)?;
-        Ok(QueryPostcode::rank(own, area, || None))
+        let area = if own.is_none() {
+            agreement(&self.area_postcode, 1)?
+        } else {
+            None
+        };
+        Ok(QueryPostcode::rank(own, area, band))
     }
 }
 
@@ -521,16 +531,6 @@ impl TextSearcher {
         request: &Request,
     ) -> Result<Vec<TextSearchHit>> {
         let asked = effective_limit(options.limit);
-        let window;
-        let options = if asked < CHOOSER_HITS {
-            window = TextSearchOptions {
-                limit: CHOOSER_HITS,
-                ..options.clone()
-            };
-            &window
-        } else {
-            options
-        };
         let mut hits = self.search_at_with(options, depth, request)?;
         rate(self.confidence.as_ref(), &mut hits);
         hits.truncate(asked);
@@ -542,9 +542,22 @@ impl TextSearcher {
         options: &TextSearchOptions,
         typing: bool,
     ) -> Result<Option<(Vec<TextSearchHit>, bool)>> {
+        self.place_page(options, typing, &Request::new(self.budget))
+    }
+
+    fn place_page(
+        &self,
+        options: &TextSearchOptions,
+        typing: bool,
+        request: &Request,
+    ) -> Result<Option<(Vec<TextSearchHit>, bool)>> {
         let limit = effective_limit(options.limit);
+        let written = options.query.trim();
+        if limit == 0 || written.is_empty() {
+            return Ok(None);
+        }
         let Some((mut places, bare, plan)) =
-            self.place_only_within(options, typing, &Request::new(self.budget))?
+            self.place_only_within(options, &clean_query(written), typing, request)?
         else {
             return Ok(None);
         };
@@ -558,21 +571,17 @@ impl TextSearcher {
     fn place_only_within(
         &self,
         options: &TextSearchOptions,
+        query_text: &str,
         typing: bool,
         request: &Request,
     ) -> Result<Option<(Vec<TextSearchHit>, bool, QueryPlan)>> {
         let limit = effective_limit(options.limit);
-        let written = options.query.trim();
-        if limit == 0 || written.is_empty() {
-            return Ok(None);
-        }
         let typing = typing
             && !options
                 .query
                 .ends_with(|end: char| end.is_whitespace() || end == ',');
-        let query_text = clean_query(written);
         let Some((mut places, plan, bare)) = self.place_search(request).coarse(
-            &query_text,
+            query_text,
             &Filters::of(options),
             options.focus,
             limit,
@@ -591,6 +600,17 @@ impl TextSearcher {
         depth: Depth,
         request: &Request,
     ) -> Result<Vec<TextSearchHit>> {
+        let asked = effective_limit(options.limit);
+        let window;
+        let options = if asked < CHOOSER_HITS {
+            window = TextSearchOptions {
+                limit: CHOOSER_HITS,
+                ..options.clone()
+            };
+            &window
+        } else {
+            options
+        };
         let limit = effective_limit(options.limit);
         let written = options.query.trim();
         if written.is_empty() {
@@ -629,7 +649,7 @@ impl TextSearcher {
         let mut lead = Vec::new();
         if depth == Depth::Query
             && let Some((mut places, bare, plan)) =
-                self.place_only_within(options, false, request)?
+                self.place_only_within(options, query_text, false, request)?
         {
             let below_town = places.first().is_some_and(|place| {
                 matches!(
@@ -639,6 +659,16 @@ impl TextSearcher {
             });
             if !(bare || below_town) || places.len() >= limit {
                 self.stated_after(&mut places, &[plan], options, limit)?;
+                return Ok(places);
+            }
+            if (places.len() >= asked && places.first().is_some_and(|hit| !hit.fallback))
+                || (bare && self.postcode_only(query_text, &filters, &places, request)?)
+            {
+                crate::stop::check()?;
+                if !self.places && plan.subject_part.label == Some(Label::Postcode) {
+                    self.postcodes()
+                        .postcode_areas(&plan.subject_texts().join(" "))?;
+                }
                 return Ok(places);
             }
             lead = places;
@@ -1396,12 +1426,6 @@ thread_local! {
 
 const STRUCTURED_CANDIDATES: usize = 4_000;
 
-fn segment_docs(docs: &[DocId], base: DocId, end: DocId) -> Vec<DocId> {
-    let from = docs.partition_point(|doc| *doc < base);
-    let to = docs.partition_point(|doc| *doc < end);
-    docs[from..to].iter().map(|doc| doc - base).collect()
-}
-
 const STRUCTURED_READINGS: usize = 5;
 const STRUCTURED_SPOTS: usize = 8;
 const CHOOSER_HITS: usize = 10;
@@ -1501,18 +1525,10 @@ fn densest(points: &[[f64; 2]]) -> Option<[f64; 2]> {
     ])
 }
 
-fn street_words_match(
-    query: &[&str],
-    name: &str,
-    describes_street: impl Fn(&str) -> bool,
-) -> Option<usize> {
-    let words = name.split_whitespace().collect::<Vec<_>>();
-    let mut used = vec![false; words.len()];
+fn street_words_match(query: &[&str], name: &str) -> Option<usize> {
+    let mut used = Vec::new();
     let mut letters = 0;
     for word in query {
-        if describes_street(word) {
-            continue;
-        }
         let chars = word.chars().count();
         let digit = word.chars().any(|character| character.is_ascii_digit());
         let names = |other: &str| {
@@ -1520,9 +1536,13 @@ fn street_words_match(
                 || (chars >= 4 && typo_distance(word, other).is_some())
                 || ((2..=4).contains(&chars) && !digit && abbreviates(word, other))
         };
-        match (0..words.len()).find(|&at| !used[at] && names(words[at])) {
-            Some(at) => {
-                used[at] = true;
+        match name
+            .split_whitespace()
+            .enumerate()
+            .find(|(at, other)| !used.contains(at) && names(other))
+        {
+            Some((at, _)) => {
+                used.push(at);
                 letters += chars;
             }
             None if chars <= 3 && !digit => {}
@@ -1534,6 +1554,7 @@ fn street_words_match(
 
 fn street_named_in(
     query: &[&str],
+    first: usize,
     name: &str,
     describes_street: impl Fn(&str) -> bool,
     places: &[String],
@@ -1561,8 +1582,7 @@ fn street_named_in(
             None => return None,
         }
     }
-    let first = (0..query.len()).find(|&at| !describes_street(query[at]));
-    (own && letters >= 4 && first.is_some_and(|at| used[at])).then_some(letters)
+    (own && letters >= 4 && used[first]).then_some(letters)
 }
 
 fn context_words(plan: &QueryPlan) -> Vec<String> {
@@ -1827,9 +1847,8 @@ impl QueryPostcode {
             .min_by(f64::total_cmp)
     }
 
-    fn placement(&self, lon: f64, lat: f64) -> Option<bool> {
-        let reaches = self
-            .areas
+    fn placement(areas: &[PostcodeArea], lon: f64, lat: f64) -> Option<bool> {
+        let reaches = areas
             .iter()
             .map(|area| area.distance_m(lon, lat) / area.reach_m)
             .min_by(f64::total_cmp)?;
@@ -2332,21 +2351,20 @@ struct Search<'a> {
     limit: usize,
 }
 
-fn optional_union(clauses: Vec<(Occur, Box<dyn Query>)>) -> Vec<(Occur, Box<dyn Query>)> {
-    let optional = clauses
-        .iter()
-        .filter(|(occur, _)| *occur == Occur::Should)
-        .count();
-    if optional < 2 || !clauses.iter().any(|(occur, _)| *occur == Occur::Must) {
+fn union_clauses(
+    group: Occur,
+    clauses: Vec<(Occur, Box<dyn Query>)>,
+) -> Vec<(Occur, Box<dyn Query>)> {
+    let matching = clauses.iter().filter(|(occur, _)| *occur == group).count();
+    if matching < 2 || !clauses.iter().any(|(occur, _)| *occur == Occur::Must) {
         return clauses;
     }
-    let (should, mut kept): (Vec<_>, Vec<_>) = clauses
-        .into_iter()
-        .partition(|(occur, _)| *occur == Occur::Should);
+    let (members, mut kept): (Vec<_>, Vec<_>) =
+        clauses.into_iter().partition(|(occur, _)| *occur == group);
     kept.push((
-        Occur::Should,
+        group,
         Box::new(Union::sum(
-            should.into_iter().map(|(_, query)| query).collect(),
+            members.into_iter().map(|(_, query)| query).collect(),
         )),
     ));
     kept

@@ -27,6 +27,17 @@ pub(super) struct StatedPostcode {
     held: Vec<Range<u64>>,
 }
 
+impl QueryPostcode {
+    pub(super) fn compare_directly(&self, documents: usize) -> bool {
+        documents
+            <= self
+                .forms
+                .iter()
+                .map(|form| form.chars().count())
+                .sum::<usize>()
+    }
+}
+
 impl PostcodeColumn {
     pub(super) fn new(column: StrColumn) -> Self {
         Self {
@@ -57,6 +68,29 @@ impl PostcodeColumn {
             forms,
             held,
         })
+    }
+
+    pub(super) fn agreement(
+        &self,
+        postcode: &QueryPostcode,
+        doc: DocId,
+        most: usize,
+        documents: usize,
+    ) -> Result<Option<(bool, u8)>> {
+        let mut ords = self.column.term_ords(doc).take(most);
+        let Some(ord) = ords.next() else {
+            return Ok(None);
+        };
+        if postcode.compare_directly(documents) && ords.next().is_none() {
+            let mut written = String::new();
+            if self.column.ord_to_str(ord, &mut written)? {
+                return Ok(Some((
+                    postcode.holds(&written),
+                    postcode.agreement(&written),
+                )));
+            }
+        }
+        Ok(self.stated(postcode)?.agreement(doc, most))
     }
 
     fn prefix(&self, prefix: &str) -> Result<Prefix> {
@@ -159,6 +193,15 @@ mod tests {
                             .max()
                             .unwrap_or_default(),
                     );
+                    for most in [1, usize::MAX] {
+                        assert_eq!(
+                            column
+                                .agreement(&stated, doc as DocId, most, 1)
+                                .expect("one document"),
+                            ranked.agreement(doc as DocId, most),
+                            "{asked:?} {pair:?} {most}"
+                        );
+                    }
                     assert_eq!(
                         ranked.agreement(doc as DocId, usize::MAX),
                         Some(expected),

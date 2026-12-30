@@ -1002,14 +1002,8 @@ fn autocomplete_answer(state: &AppState, named: AutocompleteRequest) -> Result<F
         (Some([lon, lat]), layer) if layer != Some(Layer::Poi) => state.caller(lon, lat)?,
         _ => Arc::default(),
     };
-    let placed = match layer {
-        None => state.searcher.place_only(&options, true)?,
-        Some(_) => None,
-    };
-    let typed = state
-        .searcher
-        .typed_places(&options.query, &options.countries)?;
-    let mut collection = if let Some((hits, false)) = placed {
+    let (placed, typed) = state.searcher.autocomplete_places(&options)?;
+    let mut collection = if let Some(hits) = placed {
         let mut found = api::forward_collection(&state.pack, options.query.clone(), hits)?;
         found.features.truncate(asked);
         found

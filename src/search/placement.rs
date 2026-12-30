@@ -91,13 +91,20 @@ pub(super) struct Stated {
     pub(super) names: Vec<Vec<String>>,
     pub(super) ids: Vec<Area>,
     pub(super) known_forms: Vec<Vec<String>>,
-    pub(super) postal: bool,
+    postal_code: Option<Box<str>>,
     pub(super) unnamed: Vec<String>,
     pub(super) crowded: Vec<RowIndex>,
     pub(super) adopted: bool,
 }
 
 impl Stated {
+    pub(super) fn is_postal_town(&self, queries: &queries::Queries<'_>) -> Result<bool> {
+        match self.postal_code.as_deref() {
+            Some(code) => queries.postal_town(&self.names, code),
+            None => Ok(false),
+        }
+    }
+
     fn best_stand(&self, judge: impl Fn(&Self) -> Result<Stand>) -> Result<Stand> {
         let stand = judge(self)?;
         if stand == Stand::Holds || self.ids.is_empty() || self.known_forms.is_empty() {
@@ -118,7 +125,7 @@ impl Stated {
             names,
             ids,
             known_forms: Vec::new(),
-            postal: false,
+            postal_code: None,
             unnamed: Vec::new(),
             crowded: Vec::new(),
             adopted: false,
@@ -858,11 +865,7 @@ impl Placer<'_, '_> {
         if let Some(town) = &mut places.town
             && !places.postcode.forms.is_empty()
         {
-            town.postal = self
-                .judging
-                .postcodes
-                .queries
-                .postal_town(&town.names, &places.postcode.exact)?;
+            town.postal_code = Some(places.postcode.exact.as_str().into());
         }
         Ok(Some(places))
     }
@@ -1321,7 +1324,11 @@ impl Placer<'_, '_> {
             )
         };
         let town_stand = |town: &Stated| {
-            town.best_stand(|form| self.town_stand(form, postcode, &record, session))
+            town.best_stand(|form| {
+                self.town_stand(form, postcode, &record, session, || {
+                    town.is_postal_town(&self.judging.postcodes.queries)
+                })
+            })
         };
         let region = match stated.region.as_ref() {
             Some(region) => {
@@ -1564,6 +1571,7 @@ impl Placer<'_, '_> {
         postcode: Option<Stand>,
         record: &Record<'_>,
         session: &Request,
+        postal: impl FnOnce() -> Result<bool>,
     ) -> Result<Stand> {
         if record.finer(Tier::Town) {
             return Ok(Stand::Silent);
@@ -1580,8 +1588,8 @@ impl Placer<'_, '_> {
         if holds {
             return Ok(Stand::Holds);
         }
-        if town.postal
-            && postcode.is_some_and(Stand::holds)
+        if postcode.is_some_and(Stand::holds)
+            && postal()?
             && (record.hit.record.layer != Layer::Street.as_str()
                 || record.chain.districts.is_empty()
                 || self.home_areas(town, session)?.is_empty()

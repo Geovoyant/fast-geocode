@@ -671,11 +671,12 @@ impl TextSearcher {
             known: self.queries().known_area_words(plan.locality_words())?,
             postcodes: self.postcodes().postcode_weights(&plan.area_terms())?,
             stand_ins: self.queries().stand_in_weights(plan)?,
-            postal: stated
-                .town
-                .as_ref()
-                .filter(|town| town.postal)
-                .map(|_| stated.postcode.exact.clone()),
+            postal: match &stated.town {
+                Some(town) if town.is_postal_town(&self.queries())? => {
+                    Some(stated.postcode.exact.clone())
+                }
+                _ => None,
+            },
         };
         let judging = self.judging();
         let placer = judging.placer();

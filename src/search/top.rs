@@ -148,7 +148,15 @@ impl<'a> Ranked<'a> {
         let Some((_, keys, focus)) = &mut self.segment else {
             return Ok(());
         };
-        let mut key = keys.score(address.doc_id, score);
+        let worst = self.bound.as_ref().and(self.top.worst.as_ref());
+        let minimum = worst
+            .filter(|key| key.house_level)
+            .map_or(0, |key| key.postcode_agreement);
+        let key = keys.address_key(address.doc_id, score, minimum);
+        if worst.is_some_and(|worst| key.cmp_evidence(worst).is_lt()) {
+            return Ok(());
+        }
+        let mut key = keys.complete(address.doc_id, key);
         if let Some(focus) = focus {
             key.nearness = u8::MAX;
             if !self.top.admits(&key) {

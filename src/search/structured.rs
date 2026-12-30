@@ -7,6 +7,7 @@ use std::{
     collections::HashSet,
     fs,
     io::{BufWriter, Read, Seek, SeekFrom, Write},
+    ops::RangeInclusive,
     path::Path,
     sync::{Arc, OnceLock},
 };
@@ -117,14 +118,25 @@ pub(crate) fn ring(cell: u32) -> Vec<u32> {
 }
 
 fn neighbours(cell: u32) -> impl Iterator<Item = u32> {
-    let (row, column) = (cell >> 16, cell & 0xFFFF);
+    neighbours_of_run(cell..=cell)
+}
+
+fn neighbours_of_run(run: RangeInclusive<u32>) -> impl Iterator<Item = u32> {
+    let (start, end) = run.into_inner();
+    let row = start >> 16;
+    let west = u64::from(start & 0xFFFF);
+    let east = u64::from(end & 0xFFFF);
     let count = u64::from(columns(row));
     (row.saturating_sub(1)..=(row + 1).min(ROWS - 1)).flat_map(move |near| {
         let near_count = u64::from(columns(near));
-        let first = u64::from(column) * near_count / count;
-        let last = ((u64::from(column) + 1) * near_count).div_ceil(count);
+        let first = west * near_count / count;
+        let last = ((east + 1) * near_count).div_ceil(count);
         (first as i64 - 1..=last as i64).map(move |at| {
-            let wrapped = at.rem_euclid(near_count as i64) as u32;
+            let wrapped = if (0..near_count as i64).contains(&at) {
+                at as u32
+            } else {
+                at.rem_euclid(near_count as i64) as u32
+            };
             (near << 16) | wrapped
         })
     })
@@ -216,8 +228,6 @@ impl Place {
     }
 }
 
-type Visit<'a> = dyn FnMut(&[u8], &[u8], u64) + 'a;
-
 fn map_file(path: &Path) -> Result<Mmap> {
     let file = fs::File::open(path).at("failed to open", path)?;
     // SAFETY: a build's scratch file, written before it is mapped and
@@ -250,7 +260,7 @@ impl StructuredIndex {
         }))
     }
 
-    pub(crate) fn street_lists(&self, street: &str, countries: &[String]) -> Vec<StreetList> {
+    pub(crate) fn street_lists(&self, street: &str, countries: &[&str]) -> Vec<StreetList> {
         let mut found = self.street_lists_keyed(street, countries);
         for other in direction_spellings(street) {
             for list in self.street_lists_keyed(&other, countries) {
@@ -262,29 +272,24 @@ impl StructuredIndex {
         found
     }
 
-    fn street_lists_keyed(&self, street: &str, countries: &[String]) -> Vec<StreetList> {
-        let mut found = Vec::new();
-        scan(
-            &self.streets,
-            street,
-            countries,
-            &mut |named, country, value| {
-                let (Ok(offset), Ok(len)) = (
-                    usize::try_from(value >> LENGTH_BITS),
-                    usize::try_from(value & ((1 << LENGTH_BITS) - 1)),
-                ) else {
-                    return;
-                };
-                if let Some(docs) = List::open(&self.lists, offset, len) {
-                    found.push(StreetList {
-                        country: String::from_utf8_lossy(country).into_owned(),
-                        street: String::from_utf8_lossy(named).into_owned(),
-                        docs,
-                    });
-                }
-            },
-        );
-        found
+    fn street_lists_keyed(&self, street: &str, countries: &[&str]) -> Vec<StreetList> {
+        let mut key = street.as_bytes().to_vec();
+        key.push(SEPARATOR);
+        countries
+            .iter()
+            .filter_map(|country| {
+                key.truncate(street.len() + 1);
+                key.extend_from_slice(country.as_bytes());
+                let value = self.streets.get(&key)?;
+                let offset = usize::try_from(value >> LENGTH_BITS).ok()?;
+                let len = usize::try_from(value & ((1 << LENGTH_BITS) - 1)).ok()?;
+                Some(StreetList {
+                    country: (*country).to_string(),
+                    street: street.to_string(),
+                    docs: List::open(&self.lists, offset, len)?,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn list_doc(&self, list: &StreetList, index: usize) -> DocId {
@@ -292,29 +297,41 @@ impl StructuredIndex {
     }
 
     pub(crate) fn places(&self, name: &str, countries: &[String]) -> Vec<Place> {
+        let mut lower = name.as_bytes().to_vec();
+        lower.push(SEPARATOR);
+        let mut upper = lower.clone();
+        upper[name.len()] = SEPARATOR + 1;
+        let mut stream = self.places.range().ge(&lower).lt(&upper).into_stream();
         let mut found = Vec::new();
-        scan(&self.places, name, countries, &mut |_, country, value| {
-            let Some(entry) = self
-                .place_table
-                .get(&self.place_records, &self.place_cells, value)
-            else {
-                return;
-            };
-            found.push(Place {
-                country: String::from_utf8_lossy(country).into_owned(),
-                extent: entry.extent,
-                cells: entry.cells,
-            });
-        });
+        while let Some((key, value)) = stream.next() {
+            let country = &key[lower.len()..];
+            if country_wanted(countries, country)
+                && let Some(entry) =
+                    self.place_table
+                        .get(&self.place_records, &self.place_cells, value)
+            {
+                found.push(Place {
+                    country: String::from_utf8_lossy(country).into_owned(),
+                    extent: entry.extent,
+                    cells: entry.cells,
+                });
+            }
+        }
         found
+    }
+
+    pub(super) fn has_at_least_cells(&self, place: &Place, count: usize) -> bool {
+        place
+            .cells
+            .is_some_and(|cells| cells.values(&self.place_cells).take(count).count() == count)
     }
 
     pub(super) fn place_ring(&self, place: &Place) -> impl Iterator<Item = u32> + '_ {
         place
             .cells
             .into_iter()
-            .flat_map(|cells| cells.values(&self.place_cells))
-            .flat_map(neighbours)
+            .flat_map(|cells| cells.ranges(&self.place_cells))
+            .flat_map(neighbours_of_run)
     }
 
     pub(crate) fn place_holds(&self, place: &Place, cell: u32, lon: i32, lat: i32) -> bool {
@@ -322,12 +339,18 @@ impl StructuredIndex {
             let [west, south, east, north] = place.extent;
             return (west..=east).contains(&lon) && (south..=north).contains(&lat);
         };
-        neighbours(cell).any(|near| cells.holds(&self.place_cells, near))
+        cells.holds(&self.place_cells, cell)
+            || neighbours(cell).any(|near| near != cell && cells.holds(&self.place_cells, near))
     }
 
-    pub(crate) fn streets_in(&self, cells: &[u32], countries: &[String]) -> Vec<String> {
+    pub(super) fn matching_streets<T: Ord>(
+        &self,
+        cells: &[u32],
+        countries: &[String],
+        select: impl Fn(&str) -> Option<T>,
+    ) -> Vec<T> {
         self.cell_streets
-            .streets_in(cells, |country| country_wanted(countries, country))
+            .matching(cells, |country| country_wanted(countries, country), select)
     }
 }
 
@@ -362,21 +385,6 @@ pub(super) fn cell_ranges(
         low
     };
     move |first, last| (bound(first), bound(last.saturating_add(1)))
-}
-
-fn scan(map: &Map<Bytes>, word: &str, countries: &[String], visit: &mut Visit<'_>) {
-    let mut lower = word.as_bytes().to_vec();
-    lower.push(SEPARATOR);
-    let mut upper = lower.clone();
-    *upper.last_mut().expect("separator pushed") = SEPARATOR + 1;
-    let mut stream = map.range().ge(&lower).lt(&upper).into_stream();
-    while let Some((key, value)) = stream.next() {
-        if let Some(at) = key.iter().rposition(|byte| *byte == SEPARATOR)
-            && country_wanted(countries, &key[at + 1..])
-        {
-            visit(&key[..at], &key[at + 1..], value);
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -1021,6 +1029,21 @@ mod tests {
             ] {
                 let near = cell(lon.saturating_add(step_lon), lat.saturating_add(step_lat));
                 assert!(ring.contains(&near), "{near} of {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_place_run_reaches_exactly_the_neighbours_of_its_cells() {
+        for row in [0, 1, 2, ROWS / 4, ROWS / 2, ROWS - 3, ROWS - 2, ROWS - 1] {
+            let first = row << 16;
+            let last = first | (columns(row) - 1);
+            let width = (last - first).min(64);
+            for start in [first, first + (last - first - width) / 2, last - width] {
+                let run = start..=start + width;
+                let expected = run.clone().flat_map(neighbours).collect::<HashSet<_>>();
+                let actual = neighbours_of_run(run.clone()).collect::<HashSet<_>>();
+                assert_eq!(actual, expected, "{run:?}");
             }
         }
     }

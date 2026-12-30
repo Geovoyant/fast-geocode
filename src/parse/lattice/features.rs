@@ -400,8 +400,14 @@ pub(super) struct TokenInfo {
     pub unspaced: bool,
 }
 
-impl TokenInfo {
-    pub(super) fn new(word: &str, dictionaries: &Dictionaries) -> Self {
+pub(super) struct TokenShape {
+    pub(super) shape: Shape,
+    pub(super) chars: usize,
+    pub(super) has_digit: bool,
+}
+
+impl TokenShape {
+    pub(super) fn new(word: &str) -> Self {
         let chars = word.chars().count();
         let digits = word
             .chars()
@@ -428,24 +434,41 @@ impl TokenInfo {
         };
         Self {
             shape,
+            chars,
+            has_digit: digits > 0,
+        }
+    }
+}
+
+impl Shape {
+    pub(super) fn is_number(self) -> bool {
+        matches!(self, Self::Digits | Self::DigitsLetter)
+    }
+}
+
+impl TokenInfo {
+    pub(super) fn new(word: &str, dictionaries: &Dictionaries) -> Self {
+        let TokenShape {
+            shape,
+            chars,
+            has_digit,
+        } = TokenShape::new(word);
+        let street_type = dictionaries.contains(Field::StreetType, word);
+        let unit_word = dictionaries.contains(Field::Unit, word);
+        Self {
+            shape,
             script: word
                 .chars()
                 .find(|character| character.is_alphabetic())
                 .map(script),
             chars,
-            has_digit: digits > 0,
-            street_type: dictionaries.contains(Field::StreetType, word),
-            unit_word: dictionaries.contains(Field::Unit, word),
+            has_digit,
+            street_type,
+            unit_word,
             street_type_suffix: shape == Shape::Alpha && has_street_type_suffix(word, dictionaries),
-            known_word: dictionaries.contains(Field::Word, word)
-                || dictionaries.contains(Field::StreetType, word)
-                || dictionaries.contains(Field::Unit, word),
+            known_word: dictionaries.contains(Field::Word, word) || street_type || unit_word,
             unspaced: word.chars().any(super::is_unspaced),
         }
-    }
-
-    pub(super) fn is_number(&self) -> bool {
-        matches!(self.shape, Shape::Digits | Shape::DigitsLetter)
     }
 
     fn is_alpha(&self) -> bool {
@@ -524,11 +547,11 @@ impl FeatureSet {
         let next = infos.get(end);
         let neighbour = [
             prev.is_some_and(|info| info.unit_word),
-            prev.is_some_and(TokenInfo::is_number),
+            prev.is_some_and(|info| info.shape.is_number()),
             prev.is_some_and(|info| info.street_type),
             prev.is_some_and(TokenInfo::is_alpha),
             next.is_some_and(|info| info.street_type),
-            next.is_some_and(TokenInfo::is_number),
+            next.is_some_and(|info| info.shape.is_number()),
             next.is_some_and(|info| info.unit_word),
             next.is_some_and(TokenInfo::is_alpha),
         ];
@@ -565,7 +588,7 @@ impl FeatureSet {
             };
             self.push(Block::Digits, digits);
         }
-        if info.is_number() {
+        if info.shape.is_number() {
             self.flags(
                 Block::NumberPosition,
                 &[position[0], position[1], neighbour[0], neighbour[5]],

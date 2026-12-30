@@ -152,6 +152,101 @@ impl NameOrder {
 }
 
 impl TextSearcher {
+    pub(super) fn postcode_only(
+        &self,
+        query_text: &str,
+        filters: &Filters<'_>,
+        places: &[TextSearchHit],
+        request: &Request,
+    ) -> Result<bool> {
+        let [place] = places else {
+            return Ok(false);
+        };
+        if self.places
+            || place.fallback
+            || place.record.layer != Layer::Postcode.as_str()
+            || !place.record.label.eq_ignore_ascii_case(query_text)
+            || filters.layer.is_some()
+            || !filters.countries.is_empty()
+            || filters.bbox.is_some()
+            || !query_text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            || !query_text.bytes().any(|byte| byte.is_ascii_digit())
+        {
+            return Ok(false);
+        }
+        let parsed = request.read_as.borrow();
+        let Some((text, read)) = parsed.as_ref().filter(|(text, _)| text == query_text) else {
+            return Ok(false);
+        };
+        let (Some(plan), Some([piece])) =
+            (read.plans.first(), read.pieces.first().map(Vec::as_slice))
+        else {
+            return Ok(false);
+        };
+        let key = &piece.token;
+        if piece.label != Label::Postcode
+            || !key.eq_ignore_ascii_case(text)
+            || !matches!(plan.subject.as_slice(), [word] if word.required && &word.text == key)
+            || read
+                .plans
+                .iter()
+                .any(|reading| reading.house_number.is_some() || !reading.context.is_empty())
+            || !self.queries().area_rows(key)?.is_empty()
+        {
+            return Ok(false);
+        }
+        let searcher = self.reader.searcher();
+        let [segment] = searcher.segment_readers() else {
+            return Ok(false);
+        };
+        let names = segment.inverted_index(self.fields.name_text)?;
+        let content = segment.inverted_index(self.fields.content_text)?;
+        let numbers = segment.inverted_index(self.fields.address_number)?;
+        let rows = &segment_columns(&self.columns, segment)?.rows;
+        for index in [&names, &content] {
+            let Some(record) = index.terms().get(key.as_bytes())? else {
+                return Ok(false);
+            };
+            if record.doc_freq != 1 {
+                return Ok(false);
+            }
+            let doc = index
+                .read_postings_from_terminfo(&record, IndexRecordOption::Basic)?
+                .doc();
+            if doc == tantivy::TERMINATED
+                || segment.is_deleted(doc)
+                || rows.record_id(doc) != place.record_id
+            {
+                return Ok(false);
+            }
+        }
+        if numbers.terms().get(key.as_bytes())?.is_some() {
+            return Ok(false);
+        }
+        for full in plan.full_forms(key) {
+            for index in [&names, &content, &numbers] {
+                if index.terms().get(full.as_bytes())?.is_some() {
+                    return Ok(false);
+                }
+            }
+        }
+        for alias in self.asked_keys(key).into_iter().skip(1) {
+            let words = in_any_spelling(&alias);
+            for first in words.first().into_iter().flatten() {
+                if names.terms().get(first.as_bytes())?.is_none() {
+                    continue;
+                }
+                let query = BooleanQuery::new(self.place_search(request).name_clauses(&words));
+                let scoring = tantivy::query::EnableScoring::disabled_from_searcher(&searcher);
+                if query.weight(scoring)?.scorer(segment, 1.0)?.doc() != tantivy::TERMINATED {
+                    return Ok(false);
+                }
+                break;
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn name_order(
         &self,
         query_text: &str,
@@ -615,13 +710,7 @@ impl TextSearcher {
             .collect();
         let named = hits.iter().map(|hit| hit.record_id).collect();
         let postcode = match label {
-            Label::Postcode => {
-                let mut postcode = QueryPostcode::of(words);
-                if !postcode.forms.is_empty() {
-                    postcode.areas = self.postcodes().postcode_areas(&postcode.exact)?;
-                }
-                Some(postcode)
-            }
+            Label::Postcode => Some(self.postcodes().with_areas(QueryPostcode::of(words))?),
             _ => None,
         };
         Ok(Some((

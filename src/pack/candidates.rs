@@ -276,6 +276,24 @@ impl Rows {
         ])
     }
 
+    #[inline]
+    pub(crate) fn narrow_block_extent(&self, doc: DocId) -> Option<[i32; 4]> {
+        let block = (doc / BLOCK_DOCS) as usize;
+        let start = self.blocks.get(block)?.wide as usize;
+        let end = self
+            .blocks
+            .get(block + 1)
+            .map_or(self.wide.len() / BOX_BYTES, |next| next.wide as usize);
+        if start != end {
+            return None;
+        }
+        self.boxes
+            .as_chunks::<BOX_BYTES>()
+            .0
+            .get(block)
+            .map(get_box)
+    }
+
     pub(crate) fn boxes(&self) -> Vec<[i32; 4]> {
         self.boxes
             .as_chunks::<BOX_BYTES>()
@@ -645,6 +663,8 @@ mod tests {
             assert_eq!(rows.extent(doc), extents[doc as usize % 7], "{doc}");
         }
         assert_eq!(rows.boxes().len(), 2);
+        assert_eq!(rows.narrow_block_extent(0), None);
+        assert_eq!(rows.narrow_block_extent(BLOCK_DOCS), None);
         assert!(Rows::new(rows.rows.clone(), rows.wide.clone(), rows.boxes, BLOCK_DOCS).is_err());
     }
 }
