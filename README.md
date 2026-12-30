@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/fast-geocode.svg" width="76" height="76" alt="">
+  <img src="assets/fast-geocode.svg" width="104" height="104" alt="">
 </p>
 <h1 align="center">FastGeoCode</h1>
 <p align="center">Search addresses and places in Rust, from a single city to the planet.</p>
@@ -14,8 +14,8 @@ FastGeoCode is a fast, memory-efficient geocoder built on OpenStreetMap.
 It serves address search, autocomplete, reverse geocoding and batches from a memory-mapped index called a **Pack**.
 Copy the binary and Pack to a Linux machine and start serving. No database or search cluster is required.
 
-On **10,000 distinct US queries** the latest search optimization delivered **1.22× throughput** and used **17.6% less CPU time** than the previous version.
-A small Monaco server used **40 MiB** of resident memory in a separate test.
+On a **1 CPU, 2 GB** server, FastGeoCode sustained **100 address searches per second** across Denmark with **2.6 ms p95 latency**.
+See the [small-server measurements](bench/rivals/results/denmark-1c-2g.jsonl) and [six-engine comparison](#benchmarks).
 
 [Hosted US geocoder](#hosted-us-geocoder) · [Self-host](#self-host-one-country) · [Server sizing](#server-sizing) · [Benchmarks](#benchmarks) · [Clients](clients/README.md) · [AI agents](llms.txt)
 
@@ -100,10 +100,11 @@ Start with the smallest region that covers your users. The operating system read
 | Deployment | CPU | Memory | Disk |
 | --- | --- | --- | --- |
 | Monaco HTTP test | 1 logical CPU | 40 MiB peak process RSS | About 2.3 MiB for the two index files |
+| Denmark HTTP test | 1 logical CPU | 338 MiB peak in a 2 GB instance | 118 MiB index |
 | US benchmark, 48.9 million records | 1 logical CPU | 2.0 GiB peak process RSS | 3.17 GB for the two index files |
 | US service configuration | 2 vCPUs | 4 GB RAM | 5 GB persistent volume |
 
-The first two rows are measurements, and the last is a deployed configuration.
+The first three rows are measurements, and the last is a deployed configuration.
 Allow room for the OS, concurrent requests, CSV jobs and index updates.
 For Monaco, the server answered 377 distinct sequential address requests with `country=MC&limit=1`.
 Its peak resident set was 40,716 KiB. This is a light workload, not a minimum VM size.
@@ -114,24 +115,38 @@ Keep the Pack files together and check `/readyz` after startup.
 
 ## Benchmarks
 
-[The search optimization](https://github.com/Geovoyant/fast-geocode/pull/43) compared `8a04940` with `7bd4abc` using one pinned CPU on the same US Pack.
-Each of two paired trials used 3,000 full federal addresses, 3,000 shortened addresses, 2,000 localities and 2,000 ZIP codes.
-Each query requested one result. These are direct engine times, excluding startup, HTTP and serialization.
+### Six geocoders on the same machine
 
-| Metric | Before | After |
-| --- | ---: | ---: |
-| 10,000 distinct queries | 408.3 s | 335.7 s |
-| Median lookup | 7.37 ms | 1.56 ms |
-| 95th percentile | 200 ms | 174 ms |
-| CPU time per query | 39.95 ms | 32.92 ms |
-| Peak resident memory | 2,055 MiB | 2,047 MiB |
+Each engine served the same Denmark OpenStreetMap extract on one AMD EPYC 7R13 host with 32 GB RAM.
+Four CPUs ran the server and four ran 64 concurrent clients. Each engine ran alone, with a warm-up and two timed rounds in opposite order.
 
-ZIP codes and localities benefited most. Full addresses still account for most of the work.
-In a separate trial on 100,000 addresses, CPU time rose from 88.00 to 91.57 ms per query. The mixed workload gain depends on the query mix.
-Both builds returned identical ordered results in 757,936 comparisons.
-Both scored **271/389 (69.7%)** on the US quality check, below the 70% target.
-For the official-address subset, 64/170 had the right house number within 50 metres.
-Coverage depends on local address data. Run the [country benchmarks](bench/countries) on your own Pack before deploying.
+| Engine | Addresses/s | Autocomplete/s | Reverse/s | Serving MiB | Correct / 1,000 | With a typo / 1,000 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tachyon | 15,008 | 18,375 | 39,877 | 56 | 1,000 | 784 |
+| **FastGeoCode** | 2,845 | 2,405 | 7,967 | 486 | 1,000 | 995 |
+| open-geocode | 2,651 | 2,311 | 7,195 | 442 | 1,000 | 995 |
+| Photon | 763 | 639 | 845 | 2,635 | 999 | 767 |
+| Pelias | 579 | 1,219 | 1,026 | 10,009 | 547 | 50 |
+| Nominatim | 100 | — | 290 | 2,780 | 995 | 13 |
+
+**Tachyon** served the most requests and used the least memory. **FastGeoCode** and **open-geocode** tied for the most correct first results on misspelled addresses.
+All three got every clean address in the sample right.
+
+- **Speed** is the mean HTTP 200 responses per second across two rounds. The load generator drew from 500,000 address records. Requests can repeat, and an empty response can count toward throughput.
+- **Accuracy** is scored separately. The first result must match the street and house number within 100 metres. The typo test changes the street spelling. Both use addresses from the indexed data.
+- **Memory** is the higher of two end-of-round readings including mapped files. Nominatim had four failed address requests and varied from 31 to 170 responses/s. It lacks autocomplete. Pelias ran without its optional interpolation service.
+
+[Raw results](bench/rivals/results/denmark-8c-32g.jsonl) · [Reproduce the benchmark and review engine settings](bench/rivals/README.md)
+
+### US performance on distinct queries
+
+FastGeoCode processed **10,000 distinct US queries in 335.7 seconds** on one pinned CPU.
+Median latency was **1.56 ms** and p95 was **174 ms**. These direct engine timings exclude HTTP, startup and serialization.
+The workload included 3,000 full federal addresses, 3,000 shortened addresses, 2,000 localities and 2,000 ZIP codes, each requesting one result.
+
+On a separate US quality check, **271 of 389** first results were correct (69.7%).
+For official addresses, 64 of 170 had the right house number within 50 metres.
+The Denmark results do not predict US accuracy. Run the [country benchmarks](bench/countries) on your own Pack before deploying.
 
 ## Reference and licensing
 
