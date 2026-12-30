@@ -30,7 +30,8 @@ def geocode_dataframe(frame, column="address", *, client: Geocoder | None = None
     """Return a new pandas or Polars DataFrame with five geocoding columns."""
     check_columns(frame.columns, column)
     client = client or Geocoder()
-    if type(frame).__module__.startswith("polars."):
+    library = type(frame).__module__.partition(".")[0]
+    if library == "polars":
         import polars as pl
 
         rows = [fields(f) for f in client.batch(frame[column].to_list())]
@@ -40,7 +41,7 @@ def geocode_dataframe(frame, column="address", *, client: Geocoder | None = None
             )
             for i, name in enumerate(COLUMNS)
         )
-    if type(frame).__module__.startswith("pandas."):
+    if library == "pandas":
         import pandas as pd
 
         queries = (None if pd.isna(value) else value for value in frame[column])
