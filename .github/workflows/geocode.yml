@@ -1,0 +1,153 @@
+name: Hosted geocoding clients
+on:
+  pull_request:
+    paths: ['clients/**', '.github/workflows/geocode.yml']
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name != 'release' || (github.repository == 'Geovoyant/fast-geocode' && startsWith(github.ref_name, 'geocode-v') && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - if: github.event_name == 'release'
+        run: git merge-base --is-ancestor HEAD origin/main
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: stable
+          cache: false
+      - id: version
+        run: |
+          version=$(python clients/check-version.py)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test clients and build distributions
+        run: |
+          python -m pip install build pandas polars
+          clients/check.sh
+          mkdir -p dist/npm
+          npm pack ./clients/javascript --ignore-scripts --pack-destination dist/npm
+          python -m build clients/python --outdir "$PWD/dist/pypi"
+          clients/openapi/generate.sh
+          clients/openapi/check.sh
+          git diff --exit-code -- clients/go
+          test -z "$(git ls-files --others --exclude-standard clients/go)"
+          (cd clients/go && go test ./...)
+          generated=clients/openapi/generated
+          mv "$generated/java" "$generated/rust" dist/
+          mvn -B -f dist/java/pom.xml verify
+          cargo +stable package --allow-dirty --manifest-path dist/rust/Cargo.toml --target-dir "$RUNNER_TEMP/rust"
+          dotnet pack "$generated/csharp/src/Geovoyant.Geocode/Geovoyant.Geocode.csproj" -c Release -o dist/nuget
+      - if: github.event_name == 'release'
+        run: python clients/check-hosted.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: geocode
+          path: |
+            dist/npm
+            dist/pypi
+            dist/nuget
+            dist/rust
+            dist/java
+            !dist/java/target
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        registry: [npm, pypi, crates, nuget, central]
+    environment: ${{ matrix.registry }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: geocode
+      - if: matrix.registry == 'npm'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+      - if: matrix.registry == 'npm'
+        run: npm publish npm/*.tgz --access public --provenance
+      - if: matrix.registry == 'pypi'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+        with:
+          packages-dir: pypi/
+      - if: matrix.registry == 'crates'
+        id: crates
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
+      - if: matrix.registry == 'crates'
+        run: cargo +stable publish --manifest-path rust/Cargo.toml
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates.outputs.token }}
+      - if: matrix.registry == 'nuget'
+        id: nuget
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841
+        with:
+          user: ${{ vars.NUGET_USER }}
+      - if: matrix.registry == 'nuget'
+        run: dotnet nuget push "nuget/*.nupkg" --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY"
+        env:
+          NUGET_API_KEY: ${{ steps.nuget.outputs.NUGET_API_KEY }}
+      - if: matrix.registry == 'central'
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: 21
+          server-id: central
+          server-username: CENTRAL_USERNAME
+          server-password: CENTRAL_PASSWORD
+          gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+      - if: matrix.registry == 'central'
+        run: mvn -B -f java/pom.xml -Pcentral deploy
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+
+  go:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Tag the Go submodule at the verified release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          ref="tags/clients/go/v$VERSION"
+          if current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/$ref" --jq .object.sha 2>/dev/null); then
+            test "$current" = "$GITHUB_SHA"
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/$ref" -f sha="$GITHUB_SHA"
+          fi
