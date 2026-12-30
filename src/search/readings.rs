@@ -223,7 +223,15 @@ pub(super) fn readings(
         ),
     };
     let mut from_text = Vec::<bool>::new();
-    let breaks = Tokens::new(parsing_text).breaks;
+    let original;
+    let breaks = if parsed.is_empty() {
+        &[][..]
+    } else if let Some(breaks) = explanation.as_ref().and_then(Explanation::token_breaks) {
+        breaks
+    } else {
+        original = Tokens::new(parsing_text).breaks;
+        original.as_slice()
+    };
     let codes = parsed
         .first()
         .map(|first| code_readings(queries, first))
@@ -234,7 +242,7 @@ pub(super) fn readings(
         let written = written_country(queries.tagger, &parsed.pieces);
         let read = country_not_town(parsed.pieces, written, parsed.country);
         let mut plan =
-            QueryPlan::from_tagged(&read, &parsed.corrections, &breaks, context, |word| {
+            QueryPlan::from_tagged(&read, &parsed.corrections, breaks, context, |word| {
                 queries.tagger.dictionaries().describes_street(word)
             });
         if let Some(plan) = &mut plan
@@ -245,7 +253,7 @@ pub(super) fn readings(
             plan.unit_words = unit.split_whitespace().map(str::to_owned).collect();
         }
         if let Some(plan) = plan
-            .map(|plan| queries.with_number_forms(plan))
+            .map(|plan| queries.with_number_forms(plan, &plans))
             .transpose()?
             && !plans.contains(&plan)
         {
@@ -268,7 +276,7 @@ pub(super) fn readings(
             .map(|plan| !numbered || plan.house_number.is_some())
             .collect::<Vec<_>>();
         if units {
-            prefer_separate_units(&pieces, &breaks, &mut kept);
+            prefer_separate_units(&pieces, breaks, &mut kept);
         }
         let keep = |index: usize| kept[index];
         plans = filter_by(plans, keep);
@@ -417,65 +425,67 @@ pub(super) fn query_fields<T>(
 }
 
 pub(super) fn clean_query(query: &str) -> String {
-    let query = query.replace('\u{fffd}', "");
-    let mut words = Vec::<String>::new();
-    for word in query.split_whitespace() {
-        let characters = word.chars().collect::<Vec<_>>();
-        let mut piece = String::new();
-        for (at, &character) in characters.iter().enumerate() {
-            if at > 0 {
-                let before = characters[at - 1];
-                let run_before = characters[..at]
-                    .iter()
-                    .rev()
-                    .take_while(|character| character.is_alphabetic())
-                    .count();
-                let run_after = characters[at..]
-                    .iter()
-                    .take_while(|character| character.is_alphabetic())
-                    .count();
-                let lower_before = characters[..at]
-                    .iter()
-                    .rev()
-                    .take_while(|character| character.is_lowercase())
-                    .count();
-                let spaced = |character: char| {
-                    use unicode_script::{Script, UnicodeScript};
-                    !lattice::is_unspaced(character) && character.script() != Script::Hangul
-                };
-                let split = (before.is_alphabetic()
-                    && spaced(before)
-                    && character.is_ascii_digit()
-                    && run_before >= 3)
-                    || (before.is_ascii_digit()
-                        && character.is_alphabetic()
-                        && spaced(character)
-                        && run_after >= 4
-                        && !number_reading::is_french_suffix(&characters[at..at + run_after]))
-                    || (before.is_lowercase() && character.is_uppercase() && lower_before >= 4);
-                if split && !piece.is_empty() {
-                    words.push(std::mem::take(&mut piece));
-                }
-            }
-            piece.push(character);
-        }
-        if !piece.is_empty() {
-            words.push(piece);
-        }
-    }
-    let key = |word: &String| {
+    fn key(word: &str) -> impl Iterator<Item = char> {
         word.chars()
             .filter(|character| character.is_alphanumeric())
             .flat_map(char::to_lowercase)
-            .collect::<String>()
+    }
+    fn spaced(character: char) -> bool {
+        use unicode_script::{Script, UnicodeScript};
+        !lattice::is_unspaced(character) && character.script() != Script::Hangul
+    }
+    let cleaned;
+    let query = if query.contains(char::REPLACEMENT_CHARACTER) {
+        cleaned = query.replace(char::REPLACEMENT_CHARACTER, "");
+        &cleaned
+    } else {
+        query
     };
+    let mut words = Vec::new();
+    for word in query.split_whitespace() {
+        let mut previous = ' ';
+        let mut letters = 0usize;
+        let mut lower = 0usize;
+        let mut start = 0;
+        for (at, character) in word.char_indices() {
+            let split = (letters >= 3 && character.is_ascii_digit() && spaced(previous))
+                || (lower >= 4 && character.is_uppercase())
+                || (previous.is_ascii_digit()
+                    && character.is_alphabetic()
+                    && spaced(character)
+                    && {
+                        let tail = &word[at..];
+                        let end = tail
+                            .find(|ch: char| !ch.is_alphabetic())
+                            .unwrap_or(tail.len());
+                        let run = &tail[..end];
+                        run.chars().nth(3).is_some() && !number_reading::is_french_suffix(run)
+                    });
+            if split {
+                words.push(&word[start..at]);
+                start = at;
+            }
+            letters = if character.is_alphabetic() {
+                letters + 1
+            } else {
+                0
+            };
+            lower = if character.is_lowercase() {
+                lower + 1
+            } else {
+                0
+            };
+            previous = character;
+        }
+        words.push(&word[start..]);
+    }
     let mut at = 0;
     while at < words.len() {
         let longest = (words.len() - at) / 2;
         let repeated = (2..=longest).rev().find(|&len| {
             (0..len).all(|offset| {
-                let word = key(&words[at + offset]);
-                !word.is_empty() && word == key(&words[at + len + offset])
+                let mut word = key(words[at + offset]).peekable();
+                word.peek().is_some() && word.eq(key(words[at + len + offset]))
             })
         });
         match repeated {
@@ -1267,6 +1277,29 @@ mod tests {
                 assert_eq!(only, [true, false]);
             }
         }
+    }
+
+    #[test]
+    fn a_glued_number_keeps_a_french_suffix_but_separates_a_street_word() {
+        assert_eq!(
+            clean_query("12QUATER 12Quinquies 12quatre"),
+            "12QUATER 12Quinquies 12 quatre"
+        );
+        assert_eq!(
+            clean_query("Ångström44Nästa abcdeRue"),
+            "Ångström 44 Nästa abcde Rue"
+        );
+        assert_eq!(clean_query("Via 5, VIA 5  Ort"), "Via 5, Ort");
+    }
+
+    #[test]
+    fn cleaning_respects_script_changes_and_expanding_lowercase_letters() {
+        assert_eq!(
+            clean_query("Öland7東京 광역시777Köln"),
+            "Öland 7東京 광역시777 Köln"
+        );
+        assert_eq!(clean_query("İ 7, i 7"), "İ 7, i 7");
+        assert_eq!(clean_query("İ 7, İ 7"), "İ 7,");
     }
 
     #[test]

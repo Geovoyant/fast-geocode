@@ -381,14 +381,10 @@ static FRENCH_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid French house-number suffix pattern")
 });
 
-pub(super) fn is_french_suffix(letters: &[char]) -> bool {
-    ["quater", "quinquies"].iter().any(|suffix| {
-        letters.len() == suffix.len()
-            && letters
-                .iter()
-                .map(char::to_ascii_lowercase)
-                .eq(suffix.chars())
-    })
+pub(super) fn is_french_suffix(letters: &str) -> bool {
+    ["quater", "quinquies"]
+        .iter()
+        .any(|suffix| letters.eq_ignore_ascii_case(suffix))
 }
 
 pub(super) fn french_variant(query: &str) -> Option<AddressVariant> {

@@ -134,6 +134,10 @@ pub(super) fn typo_distance(word: &str, other: &str) -> Option<u8> {
     if !other.starts_with(first_chars(word)) {
         return None;
     }
+    let gap = word.chars().count().abs_diff(other.chars().count());
+    if gap > 1 && gap > usize::from(allowed_edits(word)?) {
+        return None;
+    }
     typo_table(word)?.edits(other)
 }
 
@@ -185,6 +189,21 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn extra_letters_cost_one_edit_each_including_multibyte_letters() {
+        for (word, other, expected) in [
+            ("michael", "michael町", Some(1)),
+            ("michael", "michael町町", Some(2)),
+            ("michael", "michael町町町", None),
+            ("michael", "micha", Some(2)),
+            ("michael", "mich", None),
+            ("baker", "bakers", Some(1)),
+            ("baker", "bakerst", None),
+        ] {
+            assert_eq!(typo_distance(word, other), expected, "{word} {other}");
         }
     }
 

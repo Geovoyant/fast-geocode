@@ -11,8 +11,8 @@ use tantivy::{
 };
 
 use super::{
-    BIAS_BANDS, NEAR_MARGIN_DEGREES, POSTCODE_NEARNESS_BANDS_M, QueryPostcode, Ranking, Request,
-    SegmentColumns, TextSearchHit, bias_bounds,
+    BIAS_BANDS, NEAR_MARGIN_DEGREES, POSTCODE_HELD, POSTCODE_NEARNESS_BANDS_M, QueryPostcode,
+    Ranking, Request, SegmentColumns, TextSearchHit, bias_bounds, bounds_around,
     context::internal,
     estimate::{Estimator, NEIGHBOUR_STREET_RADIUS_M},
     known_abroad, near, number_runs,
@@ -23,7 +23,7 @@ use crate::country::CountryCode;
 use crate::{
     confidence::Features,
     error::Result,
-    geo::{dequantize, quantize},
+    geo::{Extent, dequantize, quantize},
     pack::{Point, PointPrecision, RowIndex, Summary, candidates::Rows},
     parse::lattice,
     rank::Signals,
@@ -31,7 +31,8 @@ use crate::{
     text_index::{address_number_terms, flat_number_term, street_search_text},
     util::{
         fold::{exact_key, search_key},
-        geo::haversine_m,
+        geo::{COORDINATE_SCALE, haversine_m},
+        street_words::is_numeric_token,
     },
 };
 
@@ -193,16 +194,31 @@ impl RankWindow<'_> {
         scored: Vec<(Score, DocAddress)>,
     ) -> Result<Vec<(RankKey, DocAddress)>> {
         let keys = self.keys();
+        let documents = scored.len();
+        let postcode = &self.ranking.postcode;
+        let direct = postcode.compare_directly(documents);
         let mut tweakers = HashMap::<u32, SegmentRankKeys>::new();
-        let mut top_docs = Vec::with_capacity(scored.len());
+        let mut top_docs = Vec::with_capacity(documents);
         for (text_score, doc) in scored {
+            let segment = self.searcher.segment_reader(doc.segment_ord);
+            let columns = direct
+                .then(|| segment_columns(keys.columns, segment))
+                .transpose()?;
             let tweaker = match tweakers.entry(doc.segment_ord) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    entry.insert(keys.segment(self.searcher.segment_reader(doc.segment_ord))?)
-                }
+                Entry::Vacant(entry) => entry.insert(match columns {
+                    Some(columns) => keys.without_postcodes(segment, columns)?,
+                    None => keys.segment(segment)?,
+                }),
             };
-            top_docs.push((tweaker.score(doc.doc_id, text_score), doc));
+            let mut key = tweaker.score(doc.doc_id, text_score);
+            if let Some(columns) = columns {
+                key.postcode_agreement =
+                    columns.postcode_agreement(doc.doc_id, postcode, documents, || {
+                        postcode.band(&columns.rows, doc.doc_id)
+                    })?;
+            }
+            top_docs.push((key, doc));
         }
         top_docs.sort_by(|(left, left_doc), (right, right_doc)| {
             right
@@ -453,18 +469,24 @@ impl RankWindow<'_> {
         }
         let mut matched = Vec::new();
         let mut units = Vec::new();
-        let sought = |term: &String| {
-            self.ranking.number_texts.contains(term)
-                || self
-                    .ranking
-                    .flat_text
-                    .as_ref()
-                    .is_some_and(|flat| term == flat)
+        let sought = |term: &str| {
+            self.ranking.number_texts.iter().any(|text| text == term)
+                || self.ranking.flat_text.as_deref() == Some(term)
         };
         self.estimator.pack.records().address_numbers(
             first,
             count,
             |record_id, stated, unit| {
+                if unit.is_none()
+                    && self.ranking.abbreviated_numbers.is_empty()
+                    && !stated.is_empty()
+                    && is_numeric_token(stated)
+                {
+                    if sought(stated) {
+                        matched.push((record_id, None, false));
+                    }
+                    return Ok(());
+                }
                 let mut abbreviated = None;
                 let mut under = false;
                 for term in address_number_terms(stated) {
@@ -590,7 +612,7 @@ impl RankKey {
         }
     }
 
-    fn cmp_evidence(&self, other: &Self) -> std::cmp::Ordering {
+    pub(super) fn cmp_evidence(&self, other: &Self) -> std::cmp::Ordering {
         (
             self.fame,
             self.house_level,
@@ -773,16 +795,20 @@ struct SegmentPostcodes {
 }
 
 impl SegmentPostcodes {
-    fn rank(&self, doc: DocId) -> u8 {
+    fn rank(&mut self, doc: DocId, minimum: u8) -> u8 {
         let own = self
             .own
             .as_ref()
             .and_then(|own| own.agreement(doc, usize::MAX));
-        let area = self.area.as_ref().and_then(|area| area.agreement(doc, 1));
+        let area = if own.is_none() {
+            self.area.as_ref().and_then(|area| area.agreement(doc, 1))
+        } else {
+            None
+        };
         QueryPostcode::rank(own, area, || {
             self.nearness
-                .as_ref()
-                .and_then(|nearness| nearness.band(doc))
+                .as_mut()
+                .and_then(|nearness| nearness.competitive_band(doc, minimum))
         })
     }
 }
@@ -790,12 +816,62 @@ impl SegmentPostcodes {
 struct PostcodeNearness {
     rows: Rows,
     postcode: QueryPostcode,
+    minimum: u8,
+    bounds: Option<Extent>,
+}
+
+impl QueryPostcode {
+    fn competitive_bounds(&self, minimum: u8) -> Option<Extent> {
+        let band = (POSTCODE_HELD - 2).checked_sub(minimum)?;
+        let radius = *POSTCODE_NEARNESS_BANDS_M.get(usize::from(band))?;
+        let mut bounds = None::<Extent>;
+        for &[lon, lat] in self.areas.iter().flat_map(|area| &area.points) {
+            if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
+                return None;
+            }
+            let sides = quantized_bounds(bounds_around([lon, lat], radius));
+            let area = Extent::from_sides(sides.map(|side| side as i32));
+            bounds = Some(bounds.map_or(area, |held| held.union(area)));
+        }
+        bounds
+    }
 }
 
 impl PostcodeNearness {
-    fn band(&self, doc: DocId) -> Option<u8> {
-        let [lon, lat] = super::extent_middle(self.rows.extent(doc)?).map(dequantize);
-        let distance = self.postcode.distance_m(lon, lat)?;
+    fn competitive_band(&mut self, doc: DocId, minimum: u8) -> Option<u8> {
+        const LON: i32 = (180.0 * COORDINATE_SCALE) as i32;
+        const LAT: i32 = (90.0 * COORDINATE_SCALE) as i32;
+        if minimum > POSTCODE_HELD - 2 {
+            return None;
+        }
+        if self.minimum != minimum {
+            self.minimum = minimum;
+            self.bounds = self.postcode.competitive_bounds(minimum);
+        }
+        if let Some(bounds) = self.bounds
+            && let Some([west, south, east, north]) = self.rows.narrow_block_extent(doc)
+            && west >= -LON
+            && south >= -LAT
+            && east <= LON
+            && north <= LAT
+            && (west > bounds.east
+                || south > bounds.north
+                || east < bounds.west
+                || north < bounds.south)
+        {
+            return None;
+        }
+        self.postcode.band(&self.rows, doc)
+    }
+}
+
+impl QueryPostcode {
+    fn band(&self, rows: &Rows, doc: DocId) -> Option<u8> {
+        if self.areas.is_empty() {
+            return None;
+        }
+        let [lon, lat] = super::extent_middle(rows.extent(doc)?).map(dequantize);
+        let distance = self.distance_m(lon, lat)?;
         POSTCODE_NEARNESS_BANDS_M
             .iter()
             .position(|band| distance <= *band)
@@ -845,18 +921,27 @@ impl RankKeys<'_> {
                 .map(|column| column.stated(named).map_err(|error| internal(&error)))
                 .transpose()
         };
-        let postcode = if named.forms.is_empty() {
-            None
-        } else {
-            Some(SegmentPostcodes {
+        let mut keys = self.without_postcodes(segment, columns)?;
+        if !named.forms.is_empty() {
+            keys.postcode = Some(SegmentPostcodes {
                 own: stated(&columns.rank_postcode)?,
                 area: stated(&columns.area_postcode)?,
                 nearness: (!named.areas.is_empty()).then(|| PostcodeNearness {
                     rows: columns.rows.clone(),
                     postcode: named.clone(),
+                    minimum: 0,
+                    bounds: None,
                 }),
-            })
-        };
+            });
+        }
+        Ok(keys)
+    }
+
+    fn without_postcodes(
+        &self,
+        segment: &SegmentReader,
+        columns: &SegmentColumns,
+    ) -> tantivy::Result<SegmentRankKeys> {
         Ok(SegmentRankKeys {
             numbered: self.ranking.numbered,
             near_first: self.ranking.near_first,
@@ -873,7 +958,7 @@ impl RankKeys<'_> {
             name_words: columns.name_words.clone(),
             prominence: columns.prominence.clone(),
             place_rank: columns.place_rank.clone(),
-            postcode,
+            postcode: None,
             focus: SegmentFocus::of(self.ranking.focus, columns),
         })
     }
@@ -881,7 +966,23 @@ impl RankKeys<'_> {
 
 impl SegmentRankKeys {
     pub(super) fn score(&mut self, doc: DocId, text_score: Score) -> RankKey {
+        let key = self.address_key(doc, text_score, 0);
+        self.complete(doc, key)
+    }
+
+    pub(super) fn address_key(&mut self, doc: DocId, text_score: Score, minimum: u8) -> RankKey {
         let mut key = RankKey::text(text_score);
+        if self.numbered && !self.house_number.index.has_value(doc) {
+            key.house_level = self.interpolation_start.index.has_value(doc);
+            key.stated = false;
+        }
+        if let Some(postcode) = &mut self.postcode {
+            key.postcode_agreement = postcode.rank(doc, minimum);
+        }
+        key
+    }
+
+    pub(super) fn complete(&mut self, doc: DocId, mut key: RankKey) -> RankKey {
         let small =
             |value: Option<u64>| value.map_or(u8::MAX, |value| value.min(u64::from(u8::MAX)) as u8);
         key.name_words = small(self.name_words.first(doc));
@@ -894,13 +995,6 @@ impl SegmentRankKeys {
         }
         if self.fame_first {
             key.fame = prominence >> 8;
-        }
-        if self.numbered && self.house_number.first(doc).is_none() {
-            key.house_level = self.interpolation_start.first(doc).is_some();
-            key.stated = false;
-        }
-        if let Some(postcode) = &self.postcode {
-            key.postcode_agreement = postcode.rank(doc);
         }
         if let Some(focus) = &self.focus {
             key.nearness = focus.nearness(doc);
@@ -1467,6 +1561,79 @@ mod tests {
             assert!(none.is_empty());
             assert!(misses <= direct_reads);
         }
+    }
+
+    #[test]
+    fn a_single_postcode_window_wraps_only_where_the_band_requires_it() {
+        use crate::search::PostcodeArea;
+        use crate::util::geo::EARTH_RADIUS_M;
+
+        for (index, radius) in POSTCODE_NEARNESS_BANDS_M.into_iter().enumerate() {
+            let minimum = POSTCODE_HELD - 2 - index as u8;
+            let delta = (radius / EARTH_RADIUS_M).to_degrees();
+            for (centre, inside, outside) in [
+                (
+                    [179.999, 0.0],
+                    [-180.001 + delta, 0.0],
+                    [179.999, 2.0 * delta],
+                ),
+                (
+                    [-179.999, 0.0],
+                    [180.001 - delta, 0.0],
+                    [-179.999, -2.0 * delta],
+                ),
+                ([0.0, 89.999], [180.0, 89.999], [0.0, 89.999 - 2.0 * delta]),
+                (
+                    [0.0, -89.999],
+                    [-180.0, -89.999],
+                    [0.0, -89.999 + 2.0 * delta],
+                ),
+                ([0.0, 60.0], [2.0 * delta, 60.0], [4.0 * delta, 60.0]),
+            ] {
+                let postcode = QueryPostcode {
+                    areas: [PostcodeArea::new(vec![centre])].into(),
+                    ..QueryPostcode::default()
+                };
+                let bounds = postcode.competitive_bounds(minimum).expect("band");
+                let contains = |[lon, lat]: [f64; 2]| {
+                    (bounds.west..=bounds.east).contains(&quantize(lon).expect("longitude"))
+                        && (bounds.south..=bounds.north).contains(&quantize(lat).expect("latitude"))
+                };
+                assert!(contains(inside), "{centre:?} {radius} {bounds:?}");
+                assert!(!contains(outside), "{centre:?} {radius} {bounds:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn postcode_windows_include_the_outer_band_at_the_date_line_and_the_poles() {
+        use crate::search::PostcodeArea;
+        use crate::util::geo::EARTH_RADIUS_M;
+
+        let postcode = QueryPostcode {
+            areas: [
+                PostcodeArea::new(vec![[179.999, 0.0]]),
+                PostcodeArea::new(vec![[179.0, 89.999], [-179.0, -89.999]]),
+            ]
+            .into(),
+            ..QueryPostcode::default()
+        };
+        for (index, radius) in POSTCODE_NEARNESS_BANDS_M.into_iter().enumerate() {
+            let minimum = POSTCODE_HELD - 2 - index as u8;
+            let bounds = postcode.competitive_bounds(minimum).expect("band");
+            let delta = (radius / EARTH_RADIUS_M).to_degrees();
+            for [lon, lat] in [[-180.001 + delta, 0.0], [0.0, 90.0], [0.0, -90.0]] {
+                let lon = quantize(lon).expect("longitude");
+                let lat = quantize(lat).expect("latitude");
+                assert!((bounds.west..=bounds.east).contains(&lon));
+                assert!((bounds.south..=bounds.north).contains(&lat));
+            }
+        }
+        assert!(
+            postcode
+                .competitive_bounds(POSTCODE_HELD - 2 - POSTCODE_NEARNESS_BANDS_M.len() as u8)
+                .is_none()
+        );
     }
 
     #[test]

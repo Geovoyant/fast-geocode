@@ -47,6 +47,41 @@ That difference selected Nantes instead of Toulouse on the same street and chang
 Changing only the HTTP route would leave the library and its other callers ranking different sets.
 The same-name postcode fixture checks the returned prefix and the planet properties compare the first record, fallback mark and accuracy at several limits.
 
+### A place can fill the requested page before text retrieval
+
+Where. `TextSearcher::search_at_with` in `src/search/mod.rs` and `postcode_only` in `src/search/names.rs`.
+
+On the Dutch Pack from 28 December 2026, `search_variants` accounted for 79% of the CPU samples for 1,021 distinct town names and 83% for 2,048 compact postcodes at limit one.
+The chooser still has its ordinary window.
+Once accepted places fill the requested page and the first needs no fallback explanation, text retrieval can only add results below that page.
+A single unscoped compact postcode can also settle a longer page if its one required term leads only to that record in both text fields and there is no competing reading, number, area or spelling.
+A shared code, a street named like the code or a second segment leaves the ordinary search in charge.
+
+Skipping a lookup can change what a later request can afford.
+The postcode still populates its areas so that a two-read request for 1161 Dundas Street East after M4M 1L2 can find the house.
+Autocomplete still spends the street search budget before adding places.
+Skipping that search allowed a café to displace the house at Zandweide 73.
+
+### Narrow number and postcode lookups before scoring
+
+Where. `queries.rs`, `structured_search.rs`, `rank_window.rs` and `postcodes.rs` under `src/search`.
+
+Expanding house numbers accounted for 55% of CPU samples on 4,096 Dutch addresses with suffixes.
+A digit run must agree in full and a letter abbreviation must start with the same character.
+These requirements bound the dictionary ranges for joined and separated spellings.
+The usual matcher decides which terms qualify, and readings with the same number and base reuse the expansion.
+Street and country keys narrow the structured search to the relevant lists.
+Neighbouring cells share a scan, but a place with a capped set of cells still needs an exact point check.
+
+On 4,096 full Dutch addresses, reading postcode areas accounted for 40% of CPU samples.
+For a bounded exact term the live postcode documents tie, so document order suffices.
+For a bounded prefix in one segment the dictionary walk already supplies the term frequencies.
+Each postcode document has one exact code and one layer, both indexed without field norms or term frequencies.
+Terms of equal document frequency therefore share a BM25 weight.
+Offer the matches in document order to preserve ties and score the entire bounded list.
+Stopping at the first full page would miss the rarer last code in the test with 128 tied codes.
+Broader searches still use the ordinary collector.
+
 ### Street words and unit fields need independent evidence
 
 Where. `readings.rs`, `plan.rs`, `judging.rs`, `names.rs` and `structured_search.rs` under `src/search`.

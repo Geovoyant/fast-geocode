@@ -92,6 +92,8 @@ struct UnionScorer {
     scorers: Vec<Box<dyn Scorer>>,
     combine: Combine,
     doc: DocId,
+    next: DocId,
+    first: usize,
 }
 
 impl UnionScorer {
@@ -100,17 +102,45 @@ impl UnionScorer {
             scorers,
             combine,
             doc: TERMINATED,
+            next: TERMINATED,
+            first: 0,
         };
-        union.doc = union.lowest();
+        union.position(|scorer| scorer.doc());
         union
     }
 
-    fn lowest(&self) -> DocId {
-        self.scorers
-            .iter()
-            .map(tantivy::DocSet::doc)
-            .min()
-            .unwrap_or(TERMINATED)
+    fn position(&mut self, locate: impl Fn(&mut (dyn Scorer + 'static)) -> DocId) -> DocId {
+        self.doc = TERMINATED;
+        self.next = TERMINATED;
+        for (index, scorer) in self.scorers.iter_mut().enumerate() {
+            let doc = locate(scorer.as_mut());
+            if doc < self.doc {
+                self.next = self.doc;
+                self.doc = doc;
+                self.first = index;
+            } else {
+                self.next = self.next.min(doc);
+            }
+        }
+        self.doc
+    }
+
+    fn move_before(
+        &mut self,
+        target: DocId,
+        step: impl Fn(&mut (dyn Scorer + 'static)) -> DocId,
+    ) -> DocId {
+        if target <= self.next {
+            self.doc = step(self.scorers[self.first].as_mut());
+            if self.doc <= self.next {
+                return self.doc;
+            }
+            return self.position(|scorer| scorer.doc());
+        }
+        self.position(|scorer| {
+            let doc = scorer.doc();
+            if doc < target { step(scorer) } else { doc }
+        })
     }
 }
 
@@ -119,26 +149,14 @@ impl DocSet for UnionScorer {
         if self.doc == TERMINATED {
             return TERMINATED;
         }
-        for scorer in &mut self.scorers {
-            if scorer.doc() == self.doc {
-                scorer.advance();
-            }
-        }
-        self.doc = self.lowest();
-        self.doc
+        self.move_before(self.doc + 1, DocSet::advance)
     }
 
     fn seek(&mut self, target: DocId) -> DocId {
         if self.doc >= target {
             return self.doc;
         }
-        for scorer in &mut self.scorers {
-            if scorer.doc() < target {
-                scorer.seek(target);
-            }
-        }
-        self.doc = self.lowest();
-        self.doc
+        self.move_before(target, |scorer| scorer.seek(target))
     }
 
     fn doc(&self) -> DocId {
@@ -156,20 +174,20 @@ impl DocSet for UnionScorer {
 
 impl Scorer for UnionScorer {
     fn score(&mut self) -> Score {
-        let doc = self.doc;
-        let mut sum = 0.0;
-        let mut max: Score = 0.0;
+        let combine = |held: Score, score: Score| match self.combine {
+            Combine::Sum => held + score,
+            Combine::Max => held.max(score),
+        };
+        if self.doc < self.next {
+            return combine(0.0, self.scorers[self.first].score());
+        }
+        let mut total = 0.0;
         for scorer in &mut self.scorers {
-            if scorer.doc() == doc {
-                let score = scorer.score();
-                sum += score;
-                max = max.max(score);
+            if scorer.doc() == self.doc {
+                total = combine(total, scorer.score());
             }
         }
-        match self.combine {
-            Combine::Sum => sum,
-            Combine::Max => max,
-        }
+        total
     }
 }
 
@@ -264,6 +282,23 @@ pub(super) mod tests {
                 &nested(Box::new(Union::max(clauses(text, other, words)))),
             );
             assert_eq!(ours, expected, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn excluding_a_union_preserves_every_score_and_match_of_separate_exclusions() {
+        let (searcher, text, other) = index();
+        for word in ["rare", "a", "e"] {
+            let separate = || {
+                let excluded = clauses(text, other, &["d", "g", "c"]);
+                let mut parts = vec![(Occur::Must, term(text, word))];
+                parts.extend(excluded.into_iter().map(|term| (Occur::MustNot, term)));
+                parts
+            };
+            let expected = scored(&searcher, &BooleanQuery::new(separate()));
+            let grouped =
+                BooleanQuery::new(crate::search::union_clauses(Occur::MustNot, separate()));
+            assert_eq!(scored(&searcher, &grouped), expected, "{word}");
         }
     }
 

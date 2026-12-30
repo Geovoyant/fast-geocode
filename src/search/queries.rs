@@ -1,5 +1,30 @@
 use super::*;
 
+struct SpellingWalk<'a> {
+    word: &'a str,
+    edits: Edits,
+    corrected: Option<&'a str>,
+    automaton: std::cell::OnceCell<DFA>,
+}
+
+impl<'a> SpellingWalk<'a> {
+    fn new(word: &'a str, edits: Edits, corrected: Option<&'a str>) -> Self {
+        Self {
+            word,
+            edits,
+            corrected,
+            automaton: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn dfa(&self) -> &DFA {
+        self.automaton.get_or_init(|| match self.edits {
+            Edits::Whole(most) => automaton_builder(most).build_dfa(self.word),
+            Edits::Prefix(most) => automaton_builder(most).build_prefix_dfa(self.word),
+        })
+    }
+}
+
 pub(super) struct Queries<'a> {
     pub(super) fields: &'a Fields,
     pub(super) context: &'a Arc<ContextPostings>,
@@ -120,10 +145,12 @@ impl<'a> Queries<'a> {
         for word in &plan.optional {
             clauses.push((Occur::Should, self.word_query(word, &plan.spellings)));
         }
-        clauses.push(self.product_clause());
-        clauses.push(self.parcel_clause());
+        clauses.extend(self.product_clauses());
         clauses.extend(self.scope_clauses(filters));
-        Ok(Box::new(BooleanQuery::new(optional_union(clauses))))
+        Ok(Box::new(BooleanQuery::new(union_clauses(
+            Occur::Should,
+            clauses,
+        ))))
     }
 
     pub(super) fn bounded(&self, query: Box<dyn Query>, boxes: &[BoundingBox]) -> Bounded {
@@ -451,6 +478,9 @@ impl<'a> Queries<'a> {
 
     fn read_postal_town(&self, names: &[Vec<String>], postcode: &str) -> Result<bool> {
         let searcher = self.reader.searcher();
+        if searcher.doc_freq(&Term::from_field_text(self.fields.postcode_exact, postcode))? == 0 {
+            return Ok(false);
+        }
         for name in names {
             let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![
                 (
@@ -539,14 +569,18 @@ impl<'a> Queries<'a> {
         let mut alternatives = part
             .words
             .iter()
-            .map(|word| (Occur::Should, self.area_query(word, spellings, areas)))
+            .map(|word| self.area_query(word, spellings, areas))
             .collect::<Vec<_>>();
         if part.words.len() > 1
             && let Some(postcode) = self.postcode_query(&part.words.join(" "), &areas.postcodes)
         {
-            alternatives.push((Occur::Should, postcode));
+            alternatives.push(postcode);
         }
-        Box::new(BooleanQuery::new(alternatives))
+        match alternatives.len() {
+            1 => alternatives.remove(0),
+            2 => Box::new(Union::sum(alternatives)),
+            _ => Box::new(BooleanQuery::union(alternatives)),
+        }
     }
 
     pub(super) fn word_query(&self, word: &str, spellings: &Spellings) -> Box<dyn Query> {
@@ -726,8 +760,9 @@ impl<'a> Queries<'a> {
                 );
             for (word, correction, fields) in words {
                 let variants = numbered_area::respellings(word);
-                let edits = allowed_edits(word);
                 let correction = correction.filter(|text| typo_distance(word, text).is_some());
+                let walk = allowed_edits(word)
+                    .map(|most| SpellingWalk::new(word, Edits::Whole(most), correction));
                 for &field in fields {
                     let std::collections::hash_map::Entry::Vacant(slot) =
                         spellings.words.entry((field, word.to_owned()))
@@ -743,16 +778,10 @@ impl<'a> Queries<'a> {
                         .cloned()
                         .collect::<Vec<_>>();
                     let spelt = if respelt.is_empty() {
-                        let Some(most) = edits else {
+                        let Some(walk) = &walk else {
                             continue;
                         };
-                        let near = self.near_terms(
-                            &searcher,
-                            field,
-                            word,
-                            Edits::Whole(most),
-                            correction,
-                        )?;
+                        let near = self.near_terms(&searcher, field, walk)?;
                         if near.is_empty() && correction.is_none() {
                             continue;
                         }
@@ -773,18 +802,21 @@ impl<'a> Queries<'a> {
         Ok(Arc::new(spellings))
     }
 
-    pub(super) fn near_terms(
+    fn near_terms(
         &self,
         searcher: &Searcher,
         field: Field,
-        word: &str,
-        edits: Edits,
-        corrected: Option<&str>,
+        walk: &SpellingWalk<'_>,
     ) -> Result<Vec<String>> {
-        let key = (field, Box::from(word), corrected.map(Box::from), edits);
-        let found = self.near_words.get_or(key, || {
-            self.walk_near_terms(searcher, field, word, edits, corrected)
-        })?;
+        let key = (
+            field,
+            Box::from(walk.word),
+            walk.corrected.map(Box::from),
+            walk.edits,
+        );
+        let found = self
+            .near_words
+            .get_or(key, || self.walk_near_terms(searcher, field, walk))?;
         Ok(found.to_vec())
     }
 
@@ -792,15 +824,11 @@ impl<'a> Queries<'a> {
         &self,
         searcher: &Searcher,
         field: Field,
-        word: &str,
-        edits: Edits,
-        corrected: Option<&str>,
+        walk: &SpellingWalk<'_>,
     ) -> Result<Arc<[String]>> {
-        let dfa = match edits {
-            Edits::Whole(most) => automaton_builder(most).build_dfa(word),
-            Edits::Prefix(most) => automaton_builder(most).build_prefix_dfa(word),
-        };
-        let dfa = &dfa;
+        let word = walk.word;
+        let corrected = walk.corrected;
+        let dfa = walk.dfa();
         let prefix = first_chars(word);
         let written = self.doc_freq(searcher, &Term::from_field_text(field, word))?;
         let upper = utf8_prefix_end(prefix);
@@ -842,29 +870,52 @@ impl<'a> Queries<'a> {
             .collect())
     }
 
-    pub(super) fn with_number_forms(&self, mut plan: QueryPlan) -> Result<QueryPlan> {
+    pub(super) fn with_number_forms(
+        &self,
+        mut plan: QueryPlan,
+        readings: &[QueryPlan],
+    ) -> Result<QueryPlan> {
         let Some(number) = plan.house_number.as_mut() else {
             return Ok(plan);
         };
         if number.plain().is_some() {
             return Ok(plan);
         }
+        if let Some(previous) = readings
+            .iter()
+            .filter_map(|reading| reading.house_number.as_ref())
+            .find(|held| held.text == number.text && held.base == number.base)
+        {
+            number.forms.clone_from(&previous.forms);
+            return Ok(plan);
+        }
         let sought = number_runs(&number.text);
+        let [first, second, ..] = sought.as_slice() else {
+            return Ok(plan);
+        };
         let base = number.base.to_string();
-        let letters_end = utf8_prefix_end(&base);
-        let ranges = [
-            (
-                format!("{base} ").into_bytes(),
-                format!("{base}!").into_bytes(),
-            ),
-            (format!("{base}:").into_bytes(), letters_end),
-        ];
+        if *first != base {
+            return Ok(plan);
+        }
+        let initial = second.chars().next().expect("number runs are nonempty");
+        let suffix = if initial.is_ascii_digit() {
+            *second
+        } else {
+            &second[..initial.len_utf8()]
+        };
+        let separated = format!("{base} {suffix}");
+        let attached = (initial > '9').then(|| format!("{base}{suffix}"));
         let mut forms = NumberForms::of(&number.text);
         let searcher = self.reader.searcher();
         for segment in searcher.segment_readers() {
             let index = segment.inverted_index(self.fields.address_number)?;
-            for (from, to) in &ranges {
-                let mut terms = index.terms().range().ge(from).lt(to).into_stream()?;
+            for prefix in std::iter::once(&separated).chain(&attached) {
+                let mut terms = index
+                    .terms()
+                    .range()
+                    .ge(prefix)
+                    .lt(utf8_prefix_end(prefix))
+                    .into_stream()?;
                 while terms.advance() {
                     let Ok(term) = std::str::from_utf8(terms.key()) else {
                         continue;
@@ -946,13 +997,14 @@ impl<'a> Queries<'a> {
         Ok(Box::new(BooleanQuery::new(alternatives)))
     }
 
-    pub(super) fn product_clause(&self) -> (Occur, Box<dyn Query>) {
+    pub(super) fn product_clauses(&self) -> impl Iterator<Item = (Occur, Box<dyn Query>)> + use<> {
         let occur = if self.places {
             Occur::Must
         } else {
             Occur::MustNot
         };
-        (occur, self.layer_query(Layer::Poi.as_str()))
+        std::iter::once((occur, self.layer_query(Layer::Poi.as_str())))
+            .chain(self.exclude_parcels())
     }
 
     pub(super) fn house_search<C: tantivy::collector::Collector>(
@@ -982,8 +1034,9 @@ impl<'a> Queries<'a> {
         }
     }
 
-    pub(super) fn parcel_clause(&self) -> (Occur, Box<dyn Query>) {
-        (Occur::MustNot, self.layer_query(PARCEL_LAYER))
+    pub(super) fn exclude_parcels(&self) -> Option<(Occur, Box<dyn Query>)> {
+        (self.parcel_statistics.documents > 0)
+            .then(|| (Occur::MustNot, self.layer_query(PARCEL_LAYER)))
     }
 
     pub(super) fn layer_query(&self, layer: &str) -> Box<dyn Query> {
@@ -1064,14 +1117,16 @@ impl<'a> Queries<'a> {
                     let Some((most, typos)) = allowed_edits(typed).zip(typo_table(typed)) else {
                         continue;
                     };
-                    let mut terms =
-                        self.near_terms(&searcher, field, typed, Edits::Whole(most), None)?;
+                    let mut terms = self.near_terms(
+                        &searcher,
+                        field,
+                        &SpellingWalk::new(typed, Edits::Whole(most), None),
+                    )?;
                     keep_fewest_edits(&mut terms, |term| typos.edits(term));
                     if terms.is_empty() && at == last && typing {
-                        let dfa = automaton_builder(most).build_prefix_dfa(typed);
-                        terms =
-                            self.near_terms(&searcher, field, typed, Edits::Prefix(most), None)?;
-                        keep_fewest_edits(&mut terms, |term| exact_edits(&dfa, term));
+                        let walk = SpellingWalk::new(typed, Edits::Prefix(most), None);
+                        terms = self.near_terms(&searcher, field, &walk)?;
+                        keep_fewest_edits(&mut terms, |term| exact_edits(walk.dfa(), term));
                     }
                     if !terms.is_empty() {
                         near.insert((field, at), terms);
@@ -1182,8 +1237,7 @@ impl<'a> Queries<'a> {
             bbox: None,
             ..*filters
         }));
-        clauses.push(self.product_clause());
-        clauses.push(self.parcel_clause());
+        clauses.extend(self.product_clauses());
         let query: Box<dyn Query> = Box::new(BooleanQuery::new(clauses));
         Ok(Some(match filters.bbox {
             Some(bbox) => Box::new(self.bounded(query, &[bbox])),
@@ -1226,6 +1280,43 @@ mod tests {
     use crate::text_index::{
         MAX_LAT_FIELD, MAX_LON_FIELD, MIN_LAT_FIELD, MIN_LON_FIELD, RECORD_ID_FIELD,
     };
+
+    #[test]
+    fn optional_context_pairs_keep_the_scores_of_shared_and_separate_terms() {
+        let searcher = TextSearcher::open(&*POSTCODES).expect("searcher");
+        let queries = searcher.queries();
+        let held = searcher.reader.searcher();
+        let spellings = Spellings::default();
+        let areas = AreaWords::default();
+        for words in [
+            "belleville belleville",
+            "absent belleville",
+            "belleville absent",
+        ] {
+            let part = ContextPart::of(Label::Region, Some(words)).expect("context");
+            let expected: Box<dyn Query> = Box::new(BooleanQuery::union(
+                part.words
+                    .iter()
+                    .map(|word| queries.area_query(word, &spellings, &areas))
+                    .collect(),
+            ));
+            let actual = queries.context_part_query(&part, &spellings, &areas);
+            let score = |optional| {
+                let query = BooleanQuery::new(vec![
+                    (Occur::Must, queries.layer_query(Layer::Address.as_str())),
+                    (Occur::Should, optional),
+                ]);
+                held.search(&query, &TopDocs::with_limit(256))
+                    .expect("scores")
+                    .into_iter()
+                    .map(|(score, doc)| (score.to_bits(), doc))
+                    .collect::<Vec<_>>()
+            };
+            let found = score(actual);
+            assert!(!found.is_empty());
+            assert_eq!(found, score(expected), "{words}");
+        }
+    }
 
     fn extent_index() -> (
         Searcher,
@@ -1294,6 +1385,37 @@ mod tests {
         [-1, -1, 50_000, 2_000],
         [9_990, 850, 10_010, 870],
     ];
+
+    #[test]
+    fn postcode_windows_keep_tied_and_late_winners_across_blocks() {
+        let (searcher, _, columns, _) = extent_index();
+        for lon in [-0.0085, 0.012] {
+            let ranking = Ranking {
+                postcode: QueryPostcode {
+                    areas: [PostcodeArea::new(vec![[lon, 0.0]])].into(),
+                    forms: vec!["0001".to_string()],
+                    ..QueryPostcode::default()
+                },
+                ..Ranking::default()
+            };
+            let keys = rank_window::RankKeys {
+                ranking: &ranking,
+                columns: &columns,
+            };
+            let mut full = top::Top::new(3);
+            let mut ranked = top::Ranked::new(&keys, &searcher, 3);
+            for (ord, reader) in searcher.segment_readers().iter().enumerate() {
+                let mut segment = keys.segment(reader).expect("keys");
+                for doc in 0..reader.max_doc() {
+                    let address = DocAddress::new(ord as u32, doc);
+                    let score = (doc % 7) as Score;
+                    full.offer(segment.score(doc, score), address);
+                    ranked.offer(address, score).expect("rank");
+                }
+            }
+            assert_eq!(ranked.into_sorted(), full.into_sorted());
+        }
+    }
 
     #[test]
     fn a_bounded_query_skips_blocks_and_keeps_every_match_overlapping_any_box() {
@@ -1394,13 +1516,13 @@ mod tests {
         let field = searcher.fields.content_text;
         let walk = |word: &str, edits| -> Vec<String> {
             queries
-                .walk_near_terms(&held, field, word, edits, None)
+                .walk_near_terms(&held, field, &SpellingWalk::new(word, edits, None))
                 .expect("walk")
                 .to_vec()
         };
         let near = |word: &str, edits| {
             queries
-                .near_terms(&held, field, word, edits, None)
+                .near_terms(&held, field, &SpellingWalk::new(word, edits, None))
                 .expect("near")
         };
         for _ in 0..2 {

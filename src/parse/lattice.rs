@@ -66,16 +66,30 @@ pub struct Tokens {
 
 impl Tokens {
     pub fn new(text: &str) -> Self {
+        Self::read(text, |_| {})
+    }
+
+    fn signed(text: &str) -> (Self, Vec<bool>) {
+        let mut signed = Vec::new();
+        let tokens = Self::read(text, |sign| signed.push(sign));
+        (tokens, signed)
+    }
+
+    fn read(text: &str, mut signed: impl FnMut(bool)) -> Self {
         let mut tokens = Self::default();
+        let mut sign = false;
         let mut pending_break = false;
         let mut gap = Gap::None;
         search_pieces(text, |piece| match piece {
             Piece::Word(word) => {
+                signed(sign && !tokens.is_empty());
+                sign = false;
                 tokens.push(word.to_string(), pending_break, gap.joiner());
                 pending_break = false;
                 gap = Gap::None;
             }
             Piece::Gap(character) => {
+                sign = character == '#' || (sign && character.is_whitespace());
                 gap = match gap {
                     Gap::None if JOINERS.contains(&character) => Gap::Joiner(character),
                     _ => Gap::Other,
@@ -165,18 +179,9 @@ pub fn is_numeral(character: char) -> bool {
             .contains(&character)
 }
 
+#[cfg(test)]
 fn after_number_sign(text: &str) -> Vec<bool> {
-    let mut signed = Vec::new();
-    let mut sign = false;
-    search_pieces(text, |piece| match piece {
-        Piece::Word(_) => {
-            signed.push(sign && !signed.is_empty());
-            sign = false;
-        }
-        Piece::Gap('#') => sign = true,
-        Piece::Gap(character) => sign &= character.is_whitespace(),
-    });
-    signed
+    Tokens::signed(text).1
 }
 
 pub fn mask_numerals(key: &str) -> Option<String> {
@@ -473,6 +478,13 @@ pub struct Explanation {
     pub best: f32,
 }
 
+impl Explanation {
+    pub(crate) fn token_breaks(&self) -> Option<&[bool]> {
+        let units = &self.lattice.units;
+        (units.len() == self.signed.len()).then_some(units.tokens.breaks.as_slice())
+    }
+}
+
 fn signed_allows(lattice: &Lattice, signed: &[bool], span: &decode::Span, label: Label) -> bool {
     label == Label::Unit
         || !(span.start..span.end)
@@ -663,11 +675,10 @@ impl LatticeTagger {
         n: usize,
         suppression: &Suppression,
     ) -> (Vec<ParsedQuery>, Option<Explanation>) {
-        let tokens = Tokens::new(query);
+        let (tokens, signed) = Tokens::signed(query);
         if tokens.is_empty() {
             return (Vec::new(), None);
         }
-        let signed = after_number_sign(query);
         let lattice = self.lattice(&tokens, suppression);
         let mut parsed = self.parse_lattice(&tokens, &lattice, n, &signed);
         let mut explanation = Explanation {

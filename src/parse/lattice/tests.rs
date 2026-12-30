@@ -679,6 +679,38 @@ fn built_in_weights_read_common_address_shapes() {
 }
 
 #[test]
+fn reading_field_breaks_keeps_the_input_words_before_unspaced_text_is_split() {
+    let tagger = tagger();
+    for query in ["Rue du Port, Québec", "경호로 57-4, 산청군"] {
+        let (_, explanation) = tagger.parse_explained_n(query, N_BEST);
+        let explanation = explanation.expect("parse");
+        let tokens = Tokens::new(query);
+        assert_eq!(explanation.token_breaks(), Some(tokens.breaks.as_slice()));
+    }
+    let (_, explanation) = tagger.parse_explained_n("東京都, 6-1", N_BEST);
+    assert_eq!(explanation.expect("parse").token_breaks(), None);
+    assert_eq!(after_number_sign("Main ＃ ２"), [false, true]);
+}
+
+#[test]
+fn compatibility_punctuation_keeps_the_field_and_number_sign_boundaries() {
+    let tagger = tagger();
+    let address = "12 king street west";
+    assert!(tagger.plain(&format!("{address} toronto")).is_none());
+    assert!(tagger.plain(&format!("{address}，toronto")).is_some());
+    for (text, sign) in [("甲 乙，丙 ＃\u{a0}4", true), ("甲 乙；丙 #-4", false)] {
+        let (_, parsed) = tagger.parse_explained_n(text, N_BEST);
+        let parsed = parsed.expect("parse");
+        assert_eq!(parsed.signed, [false, false, false, sign], "{text}");
+        assert_eq!(
+            parsed.token_breaks(),
+            Some([false, false, true, false].as_slice()),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn a_query_ending_in_its_country_is_read_as_the_words_before_it_and_the_country() {
     let tagger = tagger();
     let without = tagger.parse("670 king st w toronto on m5v 1m9");

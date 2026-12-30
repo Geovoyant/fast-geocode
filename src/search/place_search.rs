@@ -920,20 +920,9 @@ impl PlaceSearch<'_> {
         self.by_spelled_name(&name, filters, focus, window, context, except)
     }
 
-    pub(super) fn by_spelled_name(
-        &self,
-        &SpelledName { words, written }: &SpelledName<'_>,
-        filters: &Filters<'_>,
-        focus: Option<[f64; 2]>,
-        window: usize,
-        context: &[String],
-        except: &[Layer],
-    ) -> Result<Vec<(TextSearchHit, ByName)>> {
-        if words.is_empty() {
-            return Ok(Vec::new());
-        }
+    pub(super) fn name_clauses(&self, words: &[Vec<String>]) -> Vec<(Occur, Box<dyn Query>)> {
         let name_text = self.completion.documents.queries.fields.name_text;
-        let mut clauses = words
+        words
             .iter()
             .map(|spellings| {
                 let mut either = spellings
@@ -952,7 +941,22 @@ impl PlaceSearch<'_> {
                 };
                 (Occur::Must, word)
             })
-            .collect::<Vec<_>>();
+            .collect::<Vec<_>>()
+    }
+
+    pub(super) fn by_spelled_name(
+        &self,
+        &SpelledName { words, written }: &SpelledName<'_>,
+        filters: &Filters<'_>,
+        focus: Option<[f64; 2]>,
+        window: usize,
+        context: &[String],
+        except: &[Layer],
+    ) -> Result<Vec<(TextSearchHit, ByName)>> {
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut clauses = self.name_clauses(words);
         clauses.extend(self.completion.documents.queries.scope_clauses(&Filters {
             bbox: None,
             ..*filters
@@ -979,14 +983,14 @@ impl PlaceSearch<'_> {
             });
             clauses.push((Occur::Must, Box::new(Union::sum(either.into()))));
         }
-        clauses.push(self.completion.documents.queries.product_clause());
-        clauses.push(self.completion.documents.queries.parcel_clause());
+        clauses.extend(self.completion.documents.queries.product_clauses());
         let ranking = Ranking {
             query_words: QueryWords::new(written),
             focus,
             ..Ranking::default()
         };
-        let query: Box<dyn Query> = Box::new(BooleanQuery::new(clauses));
+        let query: Box<dyn Query> =
+            Box::new(BooleanQuery::new(union_clauses(Occur::MustNot, clauses)));
         let query = match filters.bbox {
             Some(bbox) => Box::new(self.completion.documents.queries.bounded(query, &[bbox])),
             None => query,
@@ -1977,6 +1981,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_town_or_postcode_keeps_its_entire_answer_when_the_page_fits_just_one() {
+        for (pack, query, id) in [
+            (&*PLACES, "Muskoka Lakes Township", "osm:relation:101"),
+            (&*POSTCODES, "M4M 1L2", "derived:osm:postcode:M4M%201L2"),
+        ] {
+            let searcher = TextSearcher::open(pack).expect("searcher");
+            let page = |limit| {
+                searcher
+                    .search(&TextSearchOptions::new(query, limit))
+                    .expect("search")
+            };
+            let first = page(1);
+            assert_eq!(hit_ids(&first), [id], "{query}");
+            assert_eq!(first, page(2), "{query}");
+        }
+    }
+
+    #[test]
+    fn an_expired_lookup_still_stops_when_a_bare_place_fills_the_page() {
+        use crate::stop::{self, Stop};
+        use std::{sync::atomic::AtomicBool, time::Duration};
+
+        let searcher = TextSearcher::open(&*PLACES).expect("searcher");
+        let options = TextSearchOptions::new("Muskoka Lakes Township", 1);
+        let stop = Stop::new(Duration::ZERO, Arc::new(AtomicBool::new(false)));
+        let result = stop::within(stop, || searcher.search(&options));
+        assert!(matches!(result, Err(Error::TimedOut { after }) if after == Duration::ZERO));
     }
 
     #[test]
