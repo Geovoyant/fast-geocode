@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-labelledby="title">
+  <title id="title">FastGeoCode</title>
+  <rect width="96" height="96" rx="24" fill="#092b45"/>
+  <path d="M14 31h24M10 44h23M18 57h19" stroke="#53ebbe" stroke-width="6" stroke-linecap="round"/>
+  <path d="M54 79C48 72 29 53 29 38a25 25 0 0 1 50 0C79 53 60 72 54 79Z" fill="#53ebbe"/>
+  <circle cx="54" cy="38" r="12" fill="#092b45"/>
+  <circle cx="54" cy="38" r="5" fill="#fff"/>
+</svg>

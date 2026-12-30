@@ -1,0 +1,4 @@
+# The C# project builds directly. Solution GUIDs are randomized on every run.
+*.sln
+git_push.sh
+.travis.yml

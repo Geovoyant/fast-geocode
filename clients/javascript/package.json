@@ -1,0 +1,39 @@
+{
+  "name": "@geovoyant/geocode",
+  "version": "0.1.0",
+  "description": "Forward and reverse geocoding for JavaScript and TypeScript using Geovoyant’s hosted US geocoder",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  },
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "error.js",
+    "error.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test geocode.test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Geovoyant/fast-geocode.git",
+    "directory": "clients/javascript"
+  },
+  "homepage": "https://github.com/Geovoyant/fast-geocode/tree/main/clients/javascript",
+  "bugs": {
+    "url": "https://github.com/Geovoyant/fast-geocode/issues"
+  }
+}

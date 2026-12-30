@@ -1,0 +1,23 @@
+# FastGeoCode by Geovoyant
+
+> Local Rust geocoding engine and clients for the hosted US geocoding service. Hosted routes and registry packages are pending rollout.
+
+## Choose an interface
+
+- [Hosted examples and quotas](https://github.com/Geovoyant/fast-geocode#hosted-us-geocoder)
+- [Hosted OpenAPI](https://raw.githubusercontent.com/Geovoyant/fast-geocode/main/clients/openapi/openapi.yaml)
+- [Hosted clients](https://github.com/Geovoyant/fast-geocode/tree/main/clients)
+- [Self-hosted Rust engine](https://github.com/Geovoyant/fast-geocode#self-host-one-country)
+- [Self-hosted OpenAPI](https://raw.githubusercontent.com/Geovoyant/fast-geocode/main/contract/openapi.json)
+
+## Hosted US geocoding
+
+Use GET https://api.geovoyant.com/api?q=Boston%2C%20MA for a point or add &limit=5 for ranked suggestions.
+Use GET https://api.geovoyant.com/reverse?lat=40.748429&lon=-73.985033 for the nearest address.
+Read features[].geometry.coordinates as [longitude, latitude]. Never infer a match from an empty array.
+For native records use GET https://api.geovoyant.com/v1/places/geocode?q=Boston%2C%20MA and inspect data and meta.sources.
+For MCP connect to https://mcp.geovoyant.com/mcp and discover geocode_place before use.
+Anonymous access allows 30 requests per minute, 1,000 requests and 1,000 results per UTC day, one request at a time, subject to a shared pool.
+A Free account with a bearer token allows 120 requests per minute and 5,000 results per UTC day, subject to organization limits.
+Use a server-side GEOVOYANT_API_KEY in the Authorization bearer header only. Never request a key in chat.
+Respect Retry-After on HTTP 429. Preserve attribution and licenses. Show Geovoyant credit on Free.

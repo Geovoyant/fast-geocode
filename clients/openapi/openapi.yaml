@@ -1,0 +1,352 @@
+openapi: 3.0.3
+info:
+  title: Geovoyant Geocoding API
+  version: 0.1.0
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+  description: >-
+    Find US places and addresses. No API key is required. Supply a bearer token
+    to use your account's allowance. All three routes share geocoding quotas.
+    Keep source attribution and license links, including © OpenStreetMap contributors
+    for OpenStreetMap results. Coverage varies by source.
+  termsOfService: https://geovoyant.com/terms
+externalDocs:
+  url: https://docs.geovoyant.com/geocoding
+servers:
+  - url: https://api.geovoyant.com
+security:
+  - {}
+  - bearerAuth: []
+paths:
+  /api:
+    get:
+      tags: [Geocoding]
+      operationId: geocode
+      summary: Find a place or request suggestions
+      description: >-
+        Photon-compatible search. Include both lat and lon for proximity bias
+        or omit both. A limit of 1 gives the best match. Limits of 2 through
+        10 request ranked autocomplete suggestions. Duplicate and unsupported
+        parameters return 400.
+      parameters:
+        - $ref: '#/components/parameters/Query'
+        - name: lat
+          in: query
+          description: Bias latitude. Requires lon.
+          schema: { $ref: '#/components/schemas/Latitude' }
+        - name: lon
+          in: query
+          description: Bias longitude. Requires lat.
+          schema: { $ref: '#/components/schemas/Longitude' }
+        - $ref: '#/components/parameters/Language'
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 10, default: 1 }
+      responses:
+        '200': { $ref: '#/components/responses/Features' }
+        '400': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        default: { $ref: '#/components/responses/Error' }
+  /reverse:
+    get:
+      tags: [Geocoding]
+      operationId: reverseGeocode
+      summary: Look up an address near a point
+      description: Photon-compatible reverse lookup. Only limit=1 and lang=en are supported.
+      parameters:
+        - name: lat
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/Latitude' }
+          example: 37.7793
+        - name: lon
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/Longitude' }
+          example: -122.4192
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 1, default: 1 }
+        - name: lang
+          in: query
+          schema: { type: string, pattern: '^en$', default: en }
+      responses:
+        '200': { $ref: '#/components/responses/Features' }
+        '400': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        default: { $ref: '#/components/responses/Error' }
+  /v1/places/geocode:
+    get:
+      tags: [Geocoding]
+      operationId: geocodePlace
+      summary: Get native place records with precision and provenance
+      description: >-
+        Include a US state or a bias box for ambiguous names. Explicit county
+        names may return multiple matches. Check geometry_precision.note for
+        estimated positions and meta.sources for required credits.
+      parameters:
+        - $ref: '#/components/parameters/Query'
+        - name: bias
+          in: query
+          description: Prefer nearby matches. Comma-separated west,south,east,north in degrees.
+          schema:
+            type: string
+            pattern: '^-?\d+(?:\.\d+)?(?:,-?\d+(?:\.\d+)?){3}$'
+          example: '-122.5,47.5,-122.2,47.8'
+        - $ref: '#/components/parameters/Language'
+        - name: units
+          in: query
+          schema: { type: string, enum: [metric, imperial], default: metric }
+      responses:
+        '200':
+          description: Ranked places, or an empty list for a completed search with no matches.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlacesResponse' }
+        '304':
+          description: The cached response is still current.
+        '400': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Optional organization API key or access token.
+  parameters:
+    Query:
+      name: q
+      in: query
+      required: true
+      description: Place or address after trimming surrounding whitespace.
+      schema: { type: string, minLength: 1, maxLength: 200 }
+      example: '350 5th Avenue, New York, NY 10118'
+    Language:
+      name: lang
+      in: query
+      description: Preferred two-letter language code where available.
+      schema: { type: string, pattern: '^[a-z]{2}$' }
+      example: en
+  responses:
+    Features:
+      description: GeoJSON features, possibly empty, with source credits.
+      content:
+        application/geo+json:
+          schema: { $ref: '#/components/schemas/FeatureCollection' }
+    Error:
+      description: RFC 9457 problem. A 502 or 503 leaves the lookup unresolved.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    RateLimited:
+      description: Request, concurrency or result allowance exhausted.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying.
+          schema: { type: integer }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+  schemas:
+    Latitude: { type: number, format: double, minimum: -90, maximum: 90 }
+    Longitude: { type: number, format: double, minimum: -180, maximum: 180 }
+    Point:
+      type: object
+      required: [type, coordinates]
+      properties:
+        type: { type: string, enum: [Point] }
+        coordinates:
+          type: array
+          description: WGS 84 longitude, latitude, then optional altitude.
+          minItems: 2
+          maxItems: 3
+          items: { type: number, format: double }
+    FeatureCollection:
+      type: object
+      required: [type, features, attribution, sources]
+      properties:
+        type: { type: string, enum: [FeatureCollection] }
+        features:
+          type: array
+          items: { $ref: '#/components/schemas/Feature' }
+        attribution: { type: string }
+        sources:
+          type: array
+          items: { $ref: '#/components/schemas/FeedSource' }
+    Feature:
+      type: object
+      required: [type, geometry, properties]
+      properties:
+        type: { type: string, enum: [Feature] }
+        geometry: { $ref: '#/components/schemas/Point' }
+        properties: { $ref: '#/components/schemas/FeatureProperties' }
+    FeatureProperties:
+      type: object
+      required: [type, source]
+      properties:
+        type: { type: string }
+        source:
+          { type: string, description: Source ID in the collection's sources. }
+        name: { type: string }
+        label: { type: string, nullable: true }
+        street: { type: string }
+        city: { type: string }
+        state: { type: string }
+        country: { type: string }
+        countrycode: { type: string }
+        osm_type: { type: string }
+        osm_id: { type: integer, format: int64 }
+        osm_key: { type: string }
+        osm_value: { type: string }
+        extent:
+          type: array
+          description: Photon order is west, north, east, south.
+          minItems: 4
+          maxItems: 4
+          items: { type: number, format: double }
+    FeedSource:
+      type: object
+      required: [id, name, fetched_at, status, license, attribution]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        fetched_at: { type: string, format: date-time, nullable: true }
+        status: { type: string }
+        license: { $ref: '#/components/schemas/SourceLicense' }
+        attribution: { type: string, nullable: true }
+        notice: { type: string }
+    SourceLicense:
+      type: object
+      required: [name, url]
+      properties:
+        name: { type: string }
+        url: { type: string, nullable: true }
+    PlacesResponse:
+      type: object
+      required: [data, meta, links]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Place' }
+        meta: { $ref: '#/components/schemas/FeedMeta' }
+        links: { $ref: '#/components/schemas/Links' }
+    Place:
+      type: object
+      required:
+        [
+          id,
+          type,
+          geometry,
+          geometry_precision,
+          name,
+          address,
+          types,
+          primary_type,
+          viewport,
+          distance,
+          provider_id,
+          osm,
+          source,
+          opening_hours,
+          open_now,
+          time_zone,
+          website,
+          phone,
+        ]
+      properties:
+        id: { type: string }
+        type: { type: string, enum: [place] }
+        geometry: { $ref: '#/components/schemas/Point' }
+        geometry_precision: { $ref: '#/components/schemas/GeometryPrecision' }
+        name: { type: string, nullable: true }
+        address: { type: string, nullable: true }
+        types: { type: array, items: { type: string } }
+        primary_type: { type: string, nullable: true }
+        viewport:
+          type: array
+          description: Native order is west, south, east, north.
+          nullable: true
+          minItems: 4
+          maxItems: 4
+          items: { type: number, format: double }
+        distance: { type: number, format: double, nullable: true }
+        provider_id: { type: string, nullable: true }
+        osm: { type: string, nullable: true }
+        ref: { type: object }
+        source: { type: string }
+        opening_hours: { type: string, nullable: true }
+        open_now: { type: boolean, nullable: true }
+        time_zone: { type: string, nullable: true }
+        website: { type: string, nullable: true }
+        phone: { type: string, nullable: true }
+    GeometryPrecision:
+      type: object
+      required: [accuracy, note]
+      properties:
+        accuracy: { type: number, format: double, nullable: true }
+        note: { type: string, nullable: true }
+    FeedMeta:
+      type: object
+      required:
+        [
+          feed,
+          observed_at,
+          received_at,
+          freshness,
+          build,
+          sources,
+          fallback,
+          coverage,
+        ]
+      properties:
+        feed: { type: string }
+        observed_at: { type: string, format: date-time, nullable: true }
+        received_at: { type: string, format: date-time }
+        freshness: { type: string }
+        build: { type: object, nullable: true }
+        sources:
+          type: array
+          items: { $ref: '#/components/schemas/FeedSource' }
+        fallback: { type: boolean }
+        coverage: { $ref: '#/components/schemas/Coverage' }
+        units: { type: object, additionalProperties: { type: string } }
+    Coverage:
+      type: object
+      required: [bbox, complete, note]
+      properties:
+        bbox:
+          type: array
+          nullable: true
+          minItems: 4
+          maxItems: 4
+          items: { type: number, format: double }
+        complete: { type: boolean }
+        note: { type: string, nullable: true }
+    Links:
+      type: object
+      required: [self, next]
+      properties:
+        self: { type: string }
+        next: { type: string, nullable: true }
+        map: { type: string }
+        upgrade: { type: string }
+    Problem:
+      type: object
+      required:
+        [type, title, status, detail, instance, code, retryable, docs_url]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        code: { type: string }
+        retryable: { type: boolean }
+        docs_url: { type: string }
+        request_id: { type: string }
+        budget: { type: string }
+        ceiling: { type: string }
+        limit: { type: integer, format: int64 }
+        retry_after_s: { type: integer }
