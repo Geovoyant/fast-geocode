@@ -706,9 +706,7 @@ impl StructuredSearch<'_> {
             .flatten()
             .copied();
         let mut range = structured::cell_ranges(list.len(), |at| {
-            structured
-                .list_cell(list, at)
-                .unwrap_or_else(|| self.documents.doc_cell(structured.list_doc(list, at)))
+            self.documents.doc_cell(structured.list_doc(list, at))
         });
         if uncapped
             .clone()
@@ -759,16 +757,11 @@ impl StructuredSearch<'_> {
         let mut last = None;
         for (from, to) in merged {
             for at in from..to {
-                let doc = std::cell::LazyCell::new(|| structured.list_doc(list, at));
-                let (cell, [lon, lat]) = match structured.list_cell(list, at) {
-                    Some(cell) if by_cell && cell != structured::cell(0, 0) => (cell, [0, 0]),
-                    _ => {
-                        let Some([lon, lat]) = self.documents.doc_point(*doc) else {
-                            continue;
-                        };
-                        (structured::cell(lon, lat), [lon, lat])
-                    }
+                let doc = structured.list_doc(list, at);
+                let Some([lon, lat]) = self.documents.doc_point(doc) else {
+                    continue;
                 };
+                let cell = structured::cell(lon, lat);
                 let support = if let Some((previous, support)) = last
                     && previous == cell
                 {
@@ -788,7 +781,7 @@ impl StructuredSearch<'_> {
                     support
                 };
                 if support > 0 {
-                    supported.push((*doc, support));
+                    supported.push((doc, support));
                 }
             }
         }
