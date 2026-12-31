@@ -521,11 +521,14 @@ Options:
 $ fast-geocode serve --help
 Serve the Runtime HTTP API and static demo files
 
-Usage: fast-geocode serve [OPTIONS] --pack <PACK>
+Usage: fast-geocode serve [OPTIONS]
 
 Options:
       --pack <PACK>
           Pack directory or Pack file
+
+      --country <COUNTRY>
+          Serve the enriched US bundle from data/us.ogp and its sidecars
 
       --demo <DEMO>
           Static demo directory to serve

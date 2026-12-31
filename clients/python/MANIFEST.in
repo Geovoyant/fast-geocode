@@ -1,0 +1,2 @@
+include examples/qgis_geocode.py
+include tests/test_geovoyant_geocode.py

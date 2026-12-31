@@ -706,6 +706,16 @@ Evidence.
 COUNTRY_PRIOR is 10.0 and POOLED_RIDGE is 1.0.
 A Hessian diagonal of strength plus 1e-9 keeps the system solvable when nothing holds a weight.
 
+### Confidence-only calibration preserves ranking
+
+Where. `src/calibration/independent.rs` and `Model::rescale` in `src/search/confidence.rs`.
+
+For a fixed searcher, fit the existing logistic model on one set of states and estimate a global intercept and positive slope on a second set. Reserve the third set for evaluation. Reject duplicate IDs, points and queries. The caller still needs to audit reference provenance.
+
+For an input vector beginning with 1, the rescaled logit is `a + b * (w · x)`. Multiply the pooled and country weights by `b` and add `a` to each intercept before saving. This keeps the sidecar format and the serving computation unchanged. The confidence tests check that an overconfident fit improves on fresh examples without reversing score order.
+
+The joint calibration command also replaces the ranker. That would change the candidates in a paired comparison. An isotonic table can fit more shapes but needs additional persisted state and a per-hit lookup. This experiment instead measures what a two-parameter correction can achieve within the existing inference budget.
+
 ### The confidence model reads how each stated part matched, and refuses a version 1 fit
 
 Where. `FEATURE_NAMES`, `Features::inputs`, `observe` and `Model::load` in `src/search/confidence.rs`; `rate` in `src/search/mod.rs`; `holdout` and `Report` in `src/calibration.rs`.

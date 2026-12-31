@@ -134,8 +134,9 @@ Pass `layer=` to `/geocode`, `/autocomplete` or `/reverse` to get only one kind.
   It is not a probability, and it can't be compared across queries or packs.
   To judge a single result, use `confidence`, or `accuracy` and `layer`.
 - `confidence` is the probability, from 0 to 1, that the result is the address the query asks for.
-  Of results at 0.8, about 8 in 10 are correct.
-  It is only present on a pack calibrated with `fast-geocode geocode calibrate`, which fits it to held-out address points.
+  A well-calibrated score of 0.8 means about eight out of ten comparable results are correct.
+  Check this on representative data before using a cutoff. The target depends on the reference points and distance threshold used for fitting.
+  A pack can acquire this field through `fast-geocode geocode calibrate` or [confidence-only calibration](confidence.md).
 - `fallback` is `true` when nothing matched and the result is the most precise area the query names instead, such as its postcode or town.
   Its `confidence` is 0.
 

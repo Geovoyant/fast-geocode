@@ -157,9 +157,7 @@ impl RankWindow<'_> {
                 }
                 held.push((score, address));
                 if held.len() >= held_scores {
-                    for (score, address) in std::mem::take(&mut held) {
-                        ranked.offer(address, score)?;
-                    }
+                    ranked.offer_blocks(&std::mem::take(&mut held))?;
                     streaming = true;
                 }
                 Ok(())
@@ -176,9 +174,7 @@ impl RankWindow<'_> {
         }
         let scored = held.len().min(request.room());
         request.walk(scored);
-        for (score, address) in held.into_iter().take(scored) {
-            ranked.offer(address, score)?;
-        }
+        ranked.offer_blocks(&held[..scored])?;
         Ok(ranked.into_sorted())
     }
 
@@ -247,13 +243,16 @@ impl RankWindow<'_> {
         let mut abbreviations = Vec::new();
         let mut placed = 0;
         let mut secured = 0;
-        let ahead = top_docs
-            .iter()
-            .take(limit.saturating_mul(RANK_WINDOW_FACTOR))
-            .map(|(_, doc)| document_records(self.estimator.columns, self.searcher, *doc))
-            .map(|records| records.map(|(first, _)| first))
-            .collect::<Result<Vec<_>>>()?;
-        self.estimator.pack.records().read_ahead(&ahead);
+        let single = top_docs.len() == 1 && limit > 0 && !self.ranking.number_texts.is_empty();
+        if top_docs.len() > 1 {
+            let ahead = top_docs
+                .iter()
+                .take(limit.saturating_mul(RANK_WINDOW_FACTOR))
+                .map(|(_, doc)| document_records(self.estimator.columns, self.searcher, *doc))
+                .map(|records| records.map(|(first, _)| first))
+                .collect::<Result<Vec<_>>>()?;
+            self.estimator.pack.records().read_ahead(&ahead);
+        }
         for (key, doc) in top_docs {
             crate::stop::check()?;
             if let Some(enough) = self.ranking.enough {
@@ -275,8 +274,10 @@ impl RankWindow<'_> {
             }
             let (first, count) = document_records(self.estimator.columns, self.searcher, doc)?;
             let country = document_country(self.estimator.columns, self.searcher, doc)?;
-            for (record_id, abbreviated, under) in self.hit_records(first, count)? {
-                let mut record = self.estimator.pack.record_summary(record_id)?;
+            let matches = self.hit_records(first, count)?;
+            let direct = single && key.stated && matches.len() == 1;
+            for (record_id, abbreviated, under) in matches {
+                let (mut record, header) = self.estimator.pack.summary_with_header(record_id)?;
                 if let Some(number) = self.ranking.house_number
                     && record.layer == Layer::Interpolation.as_str()
                     && !self
@@ -290,7 +291,7 @@ impl RankWindow<'_> {
                         .place_on_street_line(record_id, &mut record)?;
                 }
                 let records = self.estimator.pack.records();
-                let disputed = records.header(record_id)?.disputed;
+                let disputed = header.disputed;
                 let hit = TextSearchHit {
                     score: key.text_score,
                     features: Features {
@@ -303,29 +304,41 @@ impl RankWindow<'_> {
                 if !accept(&hit)? {
                     continue;
                 }
-                let rank = records
-                    .place_type(record_id)?
-                    .as_deref()
-                    .and_then(place_rank);
-                let prominence = records.prominence(record_id)?;
+                let rank = if header.layer.place_layer().is_some() {
+                    records
+                        .place_type(record_id)?
+                        .as_deref()
+                        .and_then(place_rank)
+                } else {
+                    None
+                };
+                let prominence = if header.has_prominence() {
+                    records.prominence(record_id)?
+                } else {
+                    None
+                };
                 if hit.record.layer != Layer::Poi.as_str() || self.ranking.sought.is_empty() {
                     placed += 1;
+                }
+                let tie = TieBreak::new(
+                    &hit.record,
+                    Prior {
+                        place_rank: rank,
+                        prominence,
+                        disputed,
+                    },
+                    &query_words,
+                    self.ranking,
+                );
+                if direct && !under && abbreviated.is_none() && header.layer == Layer::Address {
+                    return Ok(vec![Self::finish_hit(&key, &tie, hit, false, 0)]);
                 }
                 hits.push((
                     RankKey {
                         stated: key.stated && !under,
                         ..key.clone()
                     },
-                    TieBreak::new(
-                        &hit.record,
-                        Prior {
-                            place_rank: rank,
-                            prominence,
-                            disputed,
-                        },
-                        &query_words,
-                        self.ranking,
-                    ),
+                    tie,
                     hit,
                 ));
                 abbreviations.push(abbreviated);
@@ -347,32 +360,42 @@ impl RankWindow<'_> {
             },
         );
         hits.truncate(limit);
-        let small = |value: usize| value.min(usize::from(u8::MAX)) as u8;
         Ok(hits
             .into_iter()
             .enumerate()
-            .map(|(rank, ((key, tie, mut hit), demoted))| {
-                hit.signals = Signals {
-                    house_level: key.house_level,
-                    stated: key.stated,
-                    postcode_agreement: key.postcode_agreement,
-                    name_words: key.name_words,
-                    place_rank: key.place_rank,
-                    extra_street_words: small(tie.extra_street_words),
-                    unit: tie.unit,
-                    extra_name_words: small(tie.extra_name_words),
-                    missing_query_words: small(tie.missing_query_words),
-                    inexact_query_words: small(tie.inexact_query_words),
-                    focus_band: tie.focus_band,
-                    precision: tie.precision,
-                    demoted,
-                    window_rank: rank.min(usize::from(u16::MAX)) as u16,
-                    ..Signals::default()
-                };
-                hit.named_place = key.named_place;
-                hit
+            .map(|(rank, ((key, tie, hit), demoted))| {
+                Self::finish_hit(&key, &tie, hit, demoted, rank)
             })
             .collect())
+    }
+
+    fn finish_hit(
+        key: &RankKey,
+        tie: &TieBreak,
+        mut hit: TextSearchHit,
+        demoted: bool,
+        rank: usize,
+    ) -> TextSearchHit {
+        let small = |value: usize| value.min(usize::from(u8::MAX)) as u8;
+        hit.signals = Signals {
+            house_level: key.house_level,
+            stated: key.stated,
+            postcode_agreement: key.postcode_agreement,
+            name_words: key.name_words,
+            place_rank: key.place_rank,
+            extra_street_words: small(tie.extra_street_words),
+            unit: tie.unit,
+            extra_name_words: small(tie.extra_name_words),
+            missing_query_words: small(tie.missing_query_words),
+            inexact_query_words: small(tie.inexact_query_words),
+            focus_band: tie.focus_band,
+            precision: tie.precision,
+            demoted,
+            window_rank: rank.min(usize::from(u16::MAX)) as u16,
+            ..Signals::default()
+        };
+        hit.named_place = key.named_place;
+        hit
     }
 
     fn demoted<'a>(
@@ -1514,6 +1537,63 @@ mod tests {
             &Ranking::default(),
         );
         assert!(first < known);
+    }
+
+    #[test]
+    fn direct_number_keeps_the_ranked_signals_and_filters() {
+        let dir = corpus("direct-number", |writer| {
+            let address = address_record("osm:node:1", "10", "Birch Road", None, None);
+            writer.add(&address.into(), None).expect("address");
+        });
+        let searcher = TextSearcher::open(&dir).expect("searcher");
+        let reader = searcher.reader.searcher();
+        let ranking = Ranking {
+            numbered: true,
+            number_texts: vec!["10".to_string()],
+            ..Ranking::default()
+        };
+        let documents = searcher.documents();
+        let window = documents.rank_window(&reader, &ranking);
+        let mut key = RankKey::text(1.0);
+        key.stated = true;
+        key.postcode_agreement = 2;
+        let doc = (key, DocAddress::new(0, 0));
+        let run = |copies, limit, accept| {
+            window
+                .rank_documents(vec![doc.clone(); copies], limit, &mut |_| Ok(accept))
+                .expect("ranked")
+        };
+        let direct = run(1, 1, true);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct, run(2, 1, true));
+        assert!(run(1, 1, false).is_empty());
+        assert!(run(1, 0, true).is_empty());
+    }
+
+    #[test]
+    fn ranking_a_single_address_reads_only_its_summary() {
+        let dir = corpus("single-address-reads", |writer| {
+            let address = address_record("osm:node:1", "10", "Birch Road", None, None);
+            writer.add(&address.into(), None).expect("address");
+        });
+        let searcher = TextSearcher::open(&dir).expect("searcher");
+        let reader = searcher.reader.searcher();
+        let before = crate::pack::record_store::reads();
+        let expected = searcher.pack.record_summary(0).expect("summary");
+        let summary_reads = crate::pack::record_store::reads() - before;
+        let before = crate::pack::record_store::reads();
+        let hits = searcher
+            .documents()
+            .rank_window(&reader, &Ranking::default())
+            .rank_documents(
+                vec![(RankKey::text(1.0), DocAddress::new(0, 0))],
+                1,
+                &mut |_| Ok(true),
+            )
+            .expect("ranked");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].record.id, expected.id);
+        assert_eq!(crate::pack::record_store::reads() - before, summary_reads);
     }
 
     #[test]

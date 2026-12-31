@@ -7,6 +7,7 @@ pub(crate) mod house;
 pub(crate) mod jobs;
 pub mod limits;
 pub(crate) mod method;
+mod nad;
 pub(crate) mod openapi;
 pub(crate) mod param;
 pub(crate) mod problem;

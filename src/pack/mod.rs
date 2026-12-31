@@ -1712,7 +1712,15 @@ impl Reader {
     }
 
     pub fn record_summary(&self, record_id: RowIndex) -> Result<Summary> {
-        let mut summary = self.records.summary(record_id)?;
+        self.summary_with_header(record_id)
+            .map(|(summary, _)| summary)
+    }
+
+    pub(crate) fn summary_with_header(
+        &self,
+        record_id: RowIndex,
+    ) -> Result<(Summary, record_store::Header)> {
+        let (mut summary, header) = self.records.summary_with_header(record_id)?;
         if summary.bbox.is_none() {
             summary.bbox = self.extents.get(record_id).map(records::bbox);
         }
@@ -1727,7 +1735,7 @@ impl Reader {
         {
             summary.label = labels::poi_label(&poi.name, poi.address.as_ref(), Some(&locality));
         }
-        Ok(summary)
+        Ok((summary, header))
     }
 
     pub fn locality(&self, record_id: RowIndex) -> Result<Option<String>> {

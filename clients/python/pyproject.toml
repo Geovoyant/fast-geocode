@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "geovoyant-geocode"
+version = "0.1.0"
+description = "Forward and reverse geocoding for Python, CSV, pandas and Polars"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Geovoyant" }]
+keywords = ["geocoding", "reverse-geocoding", "geojson", "csv", "gis"]
+classifiers = [
+  "Programming Language :: Python :: 3 :: Only",
+  "Operating System :: OS Independent",
+  "Topic :: Scientific/Engineering :: GIS",
+]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/Geovoyant/fast-geocode"
+Documentation = "https://github.com/Geovoyant/fast-geocode/tree/main/clients/python"
+Issues = "https://github.com/Geovoyant/fast-geocode/issues"
+
+[project.optional-dependencies]
+pandas = ["pandas>=1.5"]
+polars = ["polars>=1"]
+
+[project.scripts]
+geovoyant-geocode = "geovoyant_geocode.__main__:main"
+
+[tool.setuptools]
+packages = ["geovoyant_geocode"]

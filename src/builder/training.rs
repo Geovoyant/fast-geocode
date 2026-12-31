@@ -2142,6 +2142,54 @@ fn typo(word: &str, random: &mut SplitMix64) -> String {
     chars.into_iter().collect()
 }
 
+pub fn retrain_us_osm(path: &Path, assets: &Path, work: &Path) -> Result<(Vec<u8>, Report)> {
+    let pack = Reader::open(path)?;
+    if pack.container().fingerprint() != 0x5b44_41f8_b112_d46f {
+        return Err(Error::Inconsistent(
+            "expected the original US OSM pack".into(),
+        ));
+    }
+    pack.container().verify()?;
+    let mut corpus = TypedQueriesCorpus::fetch(assets)?;
+    corpus.osm_only = true;
+    let mut sample = Sampler::default();
+    for id in 0..pack.records().record_count() {
+        let record = pack.records().record(id)?;
+        let country = pack
+            .boundary_context(id)?
+            .and_then(|ctx| ctx.admin_context.country_record_id());
+        sample.offer(id, country, &record);
+    }
+    drop(pack);
+    let scratch = Scratch::create(work)?;
+    let (weights, report) = train_with(
+        path,
+        sample,
+        &corpus,
+        &Readings::checked_in()?,
+        &scratch,
+        &Budget::new(5 << 30),
+        256 << 20,
+    )?;
+    scratch.complete();
+    let typed = &report.typed_queries;
+    if typed.lines == 0
+        || typed.credits.len() != 1
+        || typed.credits[0].dataset != "osm"
+        || typed.credits[0].lines != typed.lines
+    {
+        return Err(Error::Inconsistent(
+            "unexpected OSM training credits".into(),
+        ));
+    }
+    Ok((
+        weights
+            .ok_or_else(|| Error::Inconsistent("missing parser weights".into()))?
+            .to_bytes(),
+        report,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

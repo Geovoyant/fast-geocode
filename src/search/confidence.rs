@@ -206,11 +206,15 @@ impl Model {
     }
 
     pub fn rate(&self, features: &Features) -> f32 {
+        sigmoid(self.logit(features)) as f32
+    }
+
+    fn logit(&self, features: &Features) -> f64 {
         let weights = features
             .country
             .and_then(|country| self.countries.get(&country))
             .unwrap_or(&self.pooled);
-        sigmoid(dot(weights, &features.inputs())) as f32
+        dot(weights, &features.inputs())
     }
 
     pub fn fit(examples: &[Example]) -> Self {
@@ -232,6 +236,26 @@ impl Model {
             })
             .collect();
         Self { pooled, countries }
+    }
+
+    pub(crate) fn rescale(&self, calibration: &[Example]) -> Result<Self> {
+        let pairs = calibration
+            .iter()
+            .map(|example| ([1.0, self.logit(&example.features)], example.correct));
+        let [offset, slope] = logistic(&pairs, &[0.0, 0.0], &[0.0, 1.0]);
+        if !offset.is_finite() || !slope.is_finite() || slope <= 0.0 {
+            return Err(crate::Error::BadOptions(
+                "confidence recalibration needs a positive finite slope".into(),
+            ));
+        }
+        let mut scaled = self.clone();
+        for weights in std::iter::once(&mut scaled.pooled).chain(scaled.countries.values_mut()) {
+            for weight in weights.iter_mut() {
+                *weight *= slope;
+            }
+            weights[0] += offset;
+        }
+        Ok(scaled)
     }
 
     pub fn path(pack_file: &Path) -> PathBuf {
@@ -292,7 +316,7 @@ impl Model {
     }
 }
 
-fn dot(weights: &Weights, inputs: &[f64; FEATURES]) -> f64 {
+fn dot<const N: usize>(weights: &[f64; N], inputs: &[f64; N]) -> f64 {
     weights
         .iter()
         .zip(inputs)
@@ -309,22 +333,35 @@ fn fit_logistic<'a>(
     prior: &Weights,
     strength: &Weights,
 ) -> Weights {
+    logistic(
+        &examples
+            .clone()
+            .map(|example| (example.features.inputs(), example.correct)),
+        prior,
+        strength,
+    )
+}
+
+fn logistic<const N: usize>(
+    examples: &(impl Iterator<Item = ([f64; N], bool)> + Clone),
+    prior: &[f64; N],
+    strength: &[f64; N],
+) -> [f64; N] {
     let mut weights = *prior;
     for _ in 0..MAX_NEWTON_STEPS {
-        let mut gradient = [0.0; FEATURES];
-        let mut hessian = [[0.0; FEATURES]; FEATURES];
+        let mut gradient = [0.0; N];
+        let mut hessian = [[0.0; N]; N];
         for (index, strength) in strength.iter().enumerate() {
             gradient[index] = strength * (weights[index] - prior[index]);
             hessian[index][index] = strength + 1e-9;
         }
-        for example in examples.clone() {
-            let inputs = example.features.inputs();
+        for (inputs, correct) in examples.clone() {
             let chance = sigmoid(dot(&weights, &inputs));
-            let error = chance - f64::from(u8::from(example.correct));
+            let error = chance - f64::from(u8::from(correct));
             let curvature = chance * (1.0 - chance);
-            for row in 0..FEATURES {
+            for row in 0..N {
                 gradient[row] += error * inputs[row];
-                for column in 0..FEATURES {
+                for column in 0..N {
                     hessian[row][column] += curvature * inputs[row] * inputs[column];
                 }
             }
@@ -342,9 +379,9 @@ fn fit_logistic<'a>(
     weights
 }
 
-fn solve(mut matrix: [[f64; FEATURES]; FEATURES], mut vector: Weights) -> Weights {
-    for column in 0..FEATURES {
-        let pivot = (column..FEATURES)
+fn solve<const N: usize>(mut matrix: [[f64; N]; N], mut vector: [f64; N]) -> [f64; N] {
+    for column in 0..N {
+        let pivot = (column..N)
             .max_by(|&left, &right| {
                 matrix[left][column]
                     .abs()
@@ -366,9 +403,9 @@ fn solve(mut matrix: [[f64; FEATURES]; FEATURES], mut vector: Weights) -> Weight
             vector[column + 1 + offset] -= factor * vector[column];
         }
     }
-    let mut solution = [0.0; FEATURES];
-    for row in (0..FEATURES).rev() {
-        let known = (row + 1..FEATURES)
+    let mut solution = [0.0; N];
+    for row in (0..N).rev() {
+        let known = (row + 1..N)
             .map(|index| matrix[row][index] * solution[index])
             .sum::<f64>();
         solution[row] = (vector[row] - known) / matrix[row][row];
@@ -409,6 +446,36 @@ mod tests {
             .iter()
             .position(|field| *field == name)
             .expect("feature")
+    }
+
+    #[test]
+    fn recalibration_corrects_overconfidence_in_both_country_and_default_scores() {
+        let us = CountryCode::parse("US").expect("US");
+        let mut weights = [0.0; FEATURES];
+        weights[0] = -4.0;
+        weights[index("margin")] = 12.0;
+        let overstated = Model::new(weights, BTreeMap::from([(us, weights)]));
+        let sample = synthetic(1000, Some(us), 85);
+        let adjusted = overstated.rescale(&sample).expect("recalibrate");
+        for country in [Some(us), None] {
+            let test = synthetic(1000, country, 70);
+            let loss = |model: &Model| {
+                test.iter()
+                    .map(|example| {
+                        (model.rate(&example.features) - f32::from(u8::from(example.correct)))
+                            .powi(2)
+                    })
+                    .sum::<f32>()
+            };
+            assert!(loss(&adjusted) < loss(&overstated));
+            let low = Features {
+                country,
+                margin: 0.1,
+                ..Features::default()
+            };
+            let high = Features { margin: 0.9, ..low };
+            assert!(adjusted.rate(&low) < adjusted.rate(&high));
+        }
     }
 
     #[test]

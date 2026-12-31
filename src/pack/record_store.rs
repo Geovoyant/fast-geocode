@@ -235,6 +235,13 @@ pub struct Header {
 }
 
 impl Header {
+    pub(crate) fn has_prominence(self) -> bool {
+        !matches!(
+            self.layer,
+            Layer::Address | Layer::Interpolation | Layer::Street | Layer::Postcode
+        )
+    }
+
     pub fn lon(&self) -> f64 {
         dequantize(self.lon_e7)
     }
@@ -1714,6 +1721,10 @@ impl Reader {
     }
 
     pub fn summary(&self, id: RowIndex) -> Result<Summary> {
+        self.summary_with_header(id).map(|(summary, _)| summary)
+    }
+
+    pub(crate) fn summary_with_header(&self, id: RowIndex) -> Result<(Summary, Header)> {
         let Entry {
             header,
             mut fields,
@@ -1827,7 +1838,7 @@ impl Reader {
                 )
             }
         };
-        Ok(Summary {
+        let summary = Summary {
             id: record_id,
             layer: header.layer.as_str().to_string(),
             name,
@@ -1846,7 +1857,8 @@ impl Reader {
             building,
             point: Some(header.point()),
             source,
-        })
+        };
+        Ok((summary, header))
     }
 
     pub fn postcode(&self, id: RowIndex) -> Result<Option<String>> {
@@ -1870,10 +1882,10 @@ impl Reader {
         let Entry {
             header, mut fields, ..
         } = self.body(id)?;
-        match header.layer {
-            Layer::Address | Layer::Interpolation | Layer::Street | Layer::Postcode => Ok(None),
-            _ => Ok(Some(place_prominence(&mut fields)?)),
-        }
+        header
+            .has_prominence()
+            .then(|| place_prominence(&mut fields))
+            .transpose()
     }
 
     pub fn wikidata(&self, id: RowIndex) -> Result<Option<u32>> {

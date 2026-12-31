@@ -2,7 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     fmt,
-    ops::{Bound, Range},
+    ops::Range,
     path::Path,
     rc::Rc,
     sync::Arc,
@@ -19,7 +19,7 @@ use tantivy::{
     index::SegmentId,
     query::{
         BooleanQuery, BoostQuery, ConstScoreQuery, Occur, PhrasePrefixQuery, PhraseQuery, Query,
-        RangeQuery, TermQuery,
+        TermQuery,
     },
     schema::{Field, IndexRecordOption},
 };
@@ -125,6 +125,7 @@ struct SegmentColumns {
     rows: Rows,
     record_count: Column<u64>,
     house_number: Column<u64>,
+    house_ranges: house_ranges::Directory,
     interpolation_start: Column<u64>,
     interpolation_end: Column<u64>,
     rank_postcode: Option<PostcodeColumn>,
@@ -142,6 +143,7 @@ impl SegmentColumns {
             rows,
             record_count: fast_fields.u64(RECORD_COUNT_FIELD)?,
             house_number: fast_fields.u64(HOUSE_NUMBER_FIELD)?,
+            house_ranges: house_ranges::Directory::default(),
             interpolation_start: fast_fields.u64(INTERPOLATION_START_FIELD)?,
             interpolation_end: fast_fields.u64(INTERPOLATION_END_FIELD)?,
             rank_postcode: fast_fields
@@ -3506,6 +3508,7 @@ use plan::{
     unit_in,
 };
 
+mod house_ranges;
 mod queries;
 
 impl TextSearcher {

@@ -21,6 +21,7 @@ use crate::{
     util::{fold::search_key, geo::point_lon_lat},
 };
 
+pub mod independent;
 mod variant;
 
 use variant::{abbreviation, typo};
@@ -363,7 +364,25 @@ fn row_examples(
 }
 
 fn is_row(hit: &TextSearchHit, row: &AddressRecord, radius_m: f64) -> bool {
-    let (Some(point), Some([lon, lat])) = (hit.record.point, point_lon_lat(&row.geometry)) else {
+    point_lon_lat(&row.geometry).is_some_and(|point| {
+        matches_address(
+            hit,
+            point,
+            &row.address.number,
+            row.address.street.as_deref(),
+            radius_m,
+        )
+    })
+}
+
+fn matches_address(
+    hit: &TextSearchHit,
+    [lon, lat]: [f64; 2],
+    number: &str,
+    road: Option<&str>,
+    radius_m: f64,
+) -> bool {
+    let Some(point) = hit.record.point else {
         return false;
     };
     let street = |street: Option<&str>| street.and_then(street_search_text);
@@ -374,8 +393,8 @@ fn is_row(hit: &TextSearchHit, row: &AddressRecord, radius_m: f64) -> bool {
             .housenumber
             .as_deref()
             .and_then(search_key)
-            == search_key(&row.address.number)
-        && street(hit.record.address.street.as_deref()) == street(row.address.street.as_deref())
+            == search_key(number)
+        && street(hit.record.address.street.as_deref()) == street(road)
 }
 
 fn messy_query(
