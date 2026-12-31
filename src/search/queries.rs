@@ -969,17 +969,7 @@ impl<'a> Queries<'a> {
             Box::new(Union::max(stated)) as Box<dyn Query>,
         )];
         if let Some(number) = number.plain() {
-            let bound = |field| Bound::Included(Term::from_field_u64(field, number.into()));
-            let in_range = BooleanQuery::intersection(vec![
-                Box::new(RangeQuery::new(
-                    Bound::Unbounded,
-                    bound(self.fields.interpolation_start),
-                )),
-                Box::new(RangeQuery::new(
-                    bound(self.fields.interpolation_end),
-                    Bound::Unbounded,
-                )),
-            ]);
+            let in_range = house_ranges::Houses::new(number, self.columns);
             alternatives.push((
                 Occur::Should,
                 Box::new(ConstScoreQuery::new(Box::new(in_range), RANGE_SCORE)),
@@ -1461,6 +1451,8 @@ mod tests {
 
     #[test]
     fn an_extent_query_matches_what_the_four_range_clauses_matched() {
+        use std::ops::Bound;
+        use tantivy::query::RangeQuery;
         let (searcher, text, columns, blocks) = extent_index();
         let range = |name: &str, lower: Bound<i64>, upper: Bound<i64>| -> Box<dyn Query> {
             let field = searcher.schema().get_field(name).expect("field");

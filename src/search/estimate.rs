@@ -385,8 +385,8 @@ impl Estimator<'_> {
                 }
             };
             let (first, count) = document_records(self.columns, searcher, doc)?;
-            match self.pack.records().record(first)? {
-                Record::Address(_) => {
+            match self.pack.records().header(first)?.layer {
+                Layer::Address => {
                     self.pack
                         .records()
                         .address_numbers(first, count, |record_id, stated, _| {
@@ -394,10 +394,15 @@ impl Estimator<'_> {
                             Ok(())
                         })?;
                 }
-                Record::Poi(PoiRecord {
-                    address: Some(address),
-                    ..
-                }) => consider(first, &address.number),
+                Layer::Poi => {
+                    if let Record::Poi(PoiRecord {
+                        address: Some(address),
+                        ..
+                    }) = self.pack.records().record(first)?
+                    {
+                        consider(first, &address.number);
+                    }
+                }
                 _ => {}
             }
         }

@@ -62,6 +62,7 @@ pub(crate) const SECTIONS: [(&str, &str); 7] = [
     ("streets/by_cell", CELL_STREET_FILE),
 ];
 const SECTION_VERSION: u32 = 3;
+const CELL_LIST_VERSION: u32 = 4;
 const LENGTH_BITS: u32 = 24;
 pub(crate) const PLACE_CELLS: usize = 4096;
 pub(crate) const AREA_CELLS: usize = 1024;
@@ -180,6 +181,7 @@ struct Meta {
 pub struct StructuredIndex {
     streets: Map<Bytes>,
     lists: Bytes,
+    inline_cells: bool,
     places: Map<Bytes>,
     place_records: Bytes,
     place_table: PlaceTable,
@@ -207,6 +209,7 @@ pub(crate) struct StreetList {
     pub(crate) country: String,
     street: String,
     docs: List,
+    cells: Option<usize>,
 }
 
 impl StreetList {
@@ -249,9 +252,19 @@ impl StructuredIndex {
         }
         let section = |at: usize| container.section(SECTIONS[at].0, SECTION_VERSION);
         let place_records = section(4)?;
+        let inline_cells = container
+            .sections()
+            .get(SECTIONS[2].0)
+            .is_some_and(|info| info.version == CELL_LIST_VERSION);
+        let lists = if inline_cells {
+            container.section(SECTIONS[2].0, CELL_LIST_VERSION)?
+        } else {
+            section(2)?
+        };
         Ok(Some(Self {
             streets: Map::new(section(1)?)?,
-            lists: section(2)?,
+            lists,
+            inline_cells,
             places: Map::new(section(3)?)?,
             place_table: PlaceTable::open(&place_records)?,
             place_records,
@@ -283,13 +296,24 @@ impl StructuredIndex {
                 let value = self.streets.get(&key)?;
                 let offset = usize::try_from(value >> LENGTH_BITS).ok()?;
                 let len = usize::try_from(value & ((1 << LENGTH_BITS) - 1)).ok()?;
+                let cells = self.inline_cells.then_some(offset);
+                let start = if self.inline_cells {
+                    offset.checked_add(len.checked_mul(4)?)?
+                } else {
+                    offset
+                };
                 Some(StreetList {
+                    cells,
                     country: (*country).to_string(),
                     street: street.to_string(),
-                    docs: List::open(&self.lists, offset, len)?,
+                    docs: List::open(&self.lists, start, len)?,
                 })
             })
             .collect()
+    }
+
+    pub(super) fn list_cell(&self, list: &StreetList, index: usize) -> Option<u32> {
+        read_u32_le(&self.lists, list.cells? + index * 4)
     }
 
     pub(crate) fn list_doc(&self, list: &StreetList, index: usize) -> DocId {
@@ -524,7 +548,14 @@ pub fn add_to(
     build(&sealed.path(), &out, keys, cells, memory)?;
     let sections = SECTIONS
         .iter()
-        .map(|(section, file)| (*section, SECTION_VERSION, out.join(file)))
+        .map(|(section, file)| {
+            let version = if *file == LISTS_FILE {
+                CELL_LIST_VERSION
+            } else {
+                SECTION_VERSION
+            };
+            (*section, version, out.join(file))
+        })
         .collect::<Vec<_>>();
     sealed.add_section_files(&sections)?;
     fs::remove_dir_all(&out)?;
@@ -760,6 +791,9 @@ impl Writers {
                 placed.truncate((1 << LENGTH_BITS) - 1);
                 let ordered = placed.iter().map(|(_, doc)| *doc).collect::<Vec<_>>();
                 self.encoded.clear();
+                for (cell, _) in &placed {
+                    self.encoded.extend_from_slice(&cell.to_le_bytes());
+                }
                 encode_list(&mut self.encoded, &ordered)?;
                 let offset = self.lists.place(&self.encoded, ordered.len())?;
                 if offset >> (u64::BITS - LENGTH_BITS) != 0 {
@@ -1063,6 +1097,29 @@ mod tests {
                 assert_eq!(near.iter().collect::<HashSet<_>>().len(), near.len());
             }
         }
+    }
+
+    #[test]
+    fn street_cells_match_the_candidate_coordinates_in_document_order() {
+        let searcher = TextSearcher::open(&*crate::search::test_corpus::STRUCTURED).expect("pack");
+        let documents = searcher.documents();
+        let index = searcher.structured.as_ref().expect("structured index");
+        let mut keys = index.streets.stream();
+        let mut checked = 0;
+        while let Some((key, _)) = keys.next() {
+            let (street, country) = std::str::from_utf8(key)
+                .expect("street key")
+                .split_once(char::from(SEPARATOR))
+                .expect("country suffix");
+            for list in index.street_lists_keyed(street, &[country]) {
+                for at in 0..list.len() {
+                    let doc = index.list_doc(&list, at);
+                    assert_eq!(index.list_cell(&list, at), Some(documents.doc_cell(doc)));
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0);
     }
 
     #[test]

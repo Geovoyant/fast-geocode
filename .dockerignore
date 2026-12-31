@@ -11,3 +11,5 @@
 !src
 !catalog
 catalog/upstream
+
+!deploy/us-nad-r24.sha256

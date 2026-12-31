@@ -53,6 +53,7 @@ use crate::{
 
 #[derive(Clone)]
 pub(crate) struct AppState {
+    nad: Option<Arc<super::nad::Index>>,
     pack: Arc<Reader>,
     searcher: Arc<TextSearcher>,
     places: Arc<TextSearcher>,
@@ -118,6 +119,7 @@ impl AppState {
             limits.lookup_timeout(),
         )?;
         Ok(Self {
+            nad: super::nad::Index::open(&pack)?,
             pack,
             places: Arc::new(searcher.places()),
             catalogue,
@@ -1711,7 +1713,26 @@ pub(crate) const GEOCODE: Lookup<
     },
     place: |named| geocode_place(&named.request),
     answer: |state, named| {
-        let mut collection = geocode_answer(state, named.request)?;
+        let mut collection = if named.languages.codes().is_empty()
+            && let GeocodeRequest::Text(options) = &named.request
+            && let Some(hit) = state.nad.as_ref().and_then(|index| index.lookup(options))
+        {
+            hit
+        } else {
+            let retry = match &named.request {
+                GeocodeRequest::Text(options)
+                    if named.languages.codes().is_empty() && state.nad.is_some() =>
+                {
+                    Some(options.clone())
+                }
+                _ => None,
+            };
+            let mut result = geocode_answer(state, named.request)?;
+            if let (Some(index), Some(options)) = (&state.nad, retry) {
+                index.refine(&options, &mut result);
+            }
+            result
+        };
         api::localize_forward(&state.pack, &mut collection, &named.languages);
         Ok(collection)
     },

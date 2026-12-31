@@ -123,6 +123,25 @@ impl<'a> Ranked<'a> {
         }
     }
 
+    pub(super) fn offer_blocks(&mut self, candidates: &[(Score, DocAddress)]) -> Result<()> {
+        for block in candidates.chunks(64) {
+            if let Some(bound) = &mut self.bound
+                && self.top.worst.is_some()
+            {
+                bound.text_score = block
+                    .iter()
+                    .fold(Score::NEG_INFINITY, |best, (score, _)| best.max(*score));
+                if !self.top.admits(bound) {
+                    continue;
+                }
+            }
+            for &(score, address) in block {
+                self.offer(address, score)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn offer(&mut self, address: DocAddress, score: Score) -> Result<()> {
         if let Some(bound) = &mut self.bound {
             bound.text_score = score;

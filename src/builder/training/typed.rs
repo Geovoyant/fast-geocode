@@ -74,12 +74,18 @@ impl TypedQueries {
     }
 }
 
-pub(crate) struct Corpus(Vec<u8>);
+pub(crate) struct Corpus {
+    bytes: Vec<u8>,
+    pub(super) osm_only: bool,
+}
 
 impl Corpus {
     #[cfg(not(test))]
     pub(crate) fn fetch(pack: &Path) -> Result<Self> {
-        crate::pinned::read(&pack.join("typed-queries"), &ASSET).map(Self)
+        Ok(Self {
+            bytes: crate::pinned::read(&pack.join("typed-queries"), &ASSET)?,
+            osm_only: std::env::var_os("FAST_GEOCODE_OSM_ONLY_TYPED_QUERIES").is_some(),
+        })
     }
 
     #[cfg(test)]
@@ -88,7 +94,10 @@ impl Corpus {
         reason = "it stands in for the fetch that reads the downloaded file"
     )]
     pub(crate) fn fetch(_: &Path) -> Result<Self> {
-        Ok(Self(SAMPLE.to_vec()))
+        Ok(Self {
+            bytes: SAMPLE.to_vec(),
+            osm_only: false,
+        })
     }
 }
 
@@ -177,13 +186,14 @@ pub(super) fn rows(
     countries: &Countries,
     each: impl FnMut(Row) -> Result<()>,
 ) -> Result<TypedQueries> {
-    let bytes = &corpus.0;
+    let bytes = &corpus.bytes;
     let decoder = zstd::Decoder::new(&bytes[..])
         .map_err(|error| malformed(&format!("is not zstd: {error}")))?;
     let checksum = xxhash_rust::xxh3::xxh3_64(bytes);
     rows_from(
         checksum,
         countries,
+        corpus.osm_only,
         || BufReader::new(decoder).lines(),
         each,
     )
@@ -192,6 +202,7 @@ pub(super) fn rows(
 fn rows_from<Lines: Iterator<Item = io::Result<String>>>(
     checksum: u64,
     countries: &Countries,
+    osm_only: bool,
     lines: impl FnOnce() -> Lines,
     mut each: impl FnMut(Row) -> Result<()>,
 ) -> Result<TypedQueries> {
@@ -216,7 +227,10 @@ fn rows_from<Lines: Iterator<Item = io::Result<String>>>(
         ) else {
             continue;
         };
-        if text.starts_with('#') || !held(countries, country, territory) {
+        if text.starts_with('#')
+            || (osm_only && dataset != "osm")
+            || !held(countries, country, territory)
+        {
             continue;
         }
         typed.lines += 1;
@@ -251,6 +265,32 @@ fn rows_from<Lines: Iterator<Item = io::Result<String>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osm_only_training_excludes_other_sources_from_rows_and_credits() {
+        let countries = Countries {
+            codes: BTreeSet::from([CountryCode::parse("MC").expect("code")]),
+            ..Countries::default()
+        };
+        let mut count = 0;
+        let typed = rows(
+            &Corpus {
+                bytes: SAMPLE.to_vec(),
+                osm_only: true,
+            },
+            &countries,
+            |_| {
+                count += 1;
+                Ok(())
+            },
+        )
+        .expect("OSM rows");
+        assert_eq!(typed.credits.len(), 1);
+        assert_eq!(typed.credits[0].dataset, "osm");
+        assert_eq!(typed.lines, 50);
+        assert_eq!(typed.rows, count);
+        assert!(count > 0);
+    }
 
     #[test]
     fn a_pack_trains_only_the_typed_queries_of_its_own_countries() {
@@ -331,7 +371,7 @@ mod tests {
             ),
         ];
         for (line, expected) in failures {
-            let outcome = rows_from(0, &monaco, || std::iter::once(line), |_| Ok(()));
+            let outcome = rows_from(0, &monaco, false, || std::iter::once(line), |_| Ok(()));
             match outcome {
                 Err(Error::BadInput(message)) => assert_eq!(message, expected),
                 other => panic!("expected BadInput {expected:?}, got {other:?}"),
@@ -340,10 +380,17 @@ mod tests {
     }
 
     fn rows_of(countries: &Countries, out: &mut Vec<Row>) -> TypedQueries {
-        rows(&Corpus(SAMPLE.to_vec()), countries, |row| {
-            out.push(row);
-            Ok(())
-        })
+        rows(
+            &Corpus {
+                bytes: SAMPLE.to_vec(),
+                osm_only: false,
+            },
+            countries,
+            |row| {
+                out.push(row);
+                Ok(())
+            },
+        )
         .expect("rows")
     }
 }

@@ -82,8 +82,12 @@ enum Commands {
     /// Serve the Runtime HTTP API and static demo files.
     Serve {
         /// Pack directory or Pack file.
-        #[arg(long)]
-        pack: PathBuf,
+        #[arg(long, required_unless_present = "country", conflicts_with = "country")]
+        pack: Option<PathBuf>,
+
+        /// Serve the enriched US bundle from data/us.ogp and its sidecars.
+        #[arg(long, value_parser = ["US"], ignore_case = true, hide_possible_values = true)]
+        country: Option<String>,
 
         /// Static demo directory to serve.
         #[arg(long, default_value = "demo")]
@@ -845,6 +849,7 @@ async fn main() -> Result<()> {
         Commands::Geocode(GeocodeCommand::Batch(args)) => batch_geocode(*args),
         Commands::Serve {
             pack,
+            country,
             demo,
             bind,
             basemap,
@@ -854,6 +859,20 @@ async fn main() -> Result<()> {
             public_url,
             shutdown_timeout,
         } => {
+            let pack = match (pack, country) {
+                (Some(path), None) => path,
+                (None, Some(_)) => {
+                    let path = PathBuf::from("data/us.ogp");
+                    for extension in ["ogp", "ogp.places", "nad.idx", "confidence.json"] {
+                        let file = path.with_extension(extension);
+                        File::open(&file).with_context(|| {
+                            format!("missing or unreadable US bundle file {}", file.display())
+                        })?;
+                    }
+                    path
+                }
+                _ => bail!("provide --pack or --country US"),
+            };
             serve(ServeOptions {
                 pack,
                 demo: Some(demo),

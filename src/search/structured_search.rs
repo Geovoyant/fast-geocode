@@ -249,6 +249,31 @@ impl StructuredSearch<'_> {
                 Vec::new()
             });
         }
+        let numbered_hit =
+            |doc, form, agreement, ranking: &Ranking| -> Result<Option<TextSearchHit>> {
+                let mut key = RankKey::text(0.0);
+                key.stated = form >= FORM_RANGE_START;
+                key.postcode_agreement = agreement;
+                let window = self.documents.rank_window(&searcher, ranking);
+                let Some(address) = self.documents.doc_address(doc) else {
+                    return Ok(None);
+                };
+                Ok(window
+                    .rank_documents(vec![(key, address)], 1, &mut |hit| keep(filters, hit))?
+                    .into_iter()
+                    .next())
+            };
+        if let [(doc, _, FORM_EXACT, false)] = candidates.as_slice()
+            && postcode.forms.is_empty()
+        {
+            if self.documents.doc_point(*doc).is_none() {
+                return Ok(Vec::new());
+            }
+            return Ok(numbered_hit(*doc, FORM_EXACT, 0, ranking)?
+                .filter(|hit| hit.record.point.is_some())
+                .into_iter()
+                .collect());
+        }
         let base_ranking = base_plan.as_ref().map(rank);
         let mut found = Vec::new();
         for spot in self.spots(candidates, postcode)? {
@@ -261,21 +286,7 @@ impl StructuredSearch<'_> {
                 ranking
             };
             let doc = self.best_tied_document(&searcher, plan, ranking, &spot.tied)?;
-            let mut key = RankKey::text(0.0);
-            key.stated = form >= FORM_RANGE_START;
-            key.postcode_agreement = agreement;
-            let window = self.documents.rank_window(&searcher, ranking);
-            let ranked = |doc| -> Result<Option<TextSearchHit>> {
-                let Some(address) = self.documents.doc_address(doc) else {
-                    return Ok(None);
-                };
-                Ok(window
-                    .rank_documents(vec![(key.clone(), address)], 1, &mut |hit| {
-                        keep(filters, hit)
-                    })?
-                    .into_iter()
-                    .next())
-            };
+            let ranked = |doc| numbered_hit(doc, form, agreement, ranking);
             let Some(hit) = ranked(doc)? else { continue };
             for tied in spot.tied.into_iter().filter(|&tied| tied != doc) {
                 if let Some(other) = ranked(tied)?
@@ -299,24 +310,31 @@ impl StructuredSearch<'_> {
         let documents = candidates.len();
         let mut keyed = Vec::with_capacity(documents);
         for (doc, support, form, base) in candidates {
-            let (Some([lon, lat]), Some(layer), Some((columns, local))) = (
-                self.documents.doc_point(doc),
-                self.documents.doc_layer(doc),
-                self.documents.doc_columns(doc),
-            ) else {
+            let Some((columns, local)) = self.documents.doc_columns(doc) else {
                 continue;
+            };
+            let Some([lon, lat]) = self.documents.doc_point(doc) else {
+                continue;
+            };
+            let layer = if form == FORM_STREET {
+                let Some(layer) = self.documents.doc_layer(doc) else {
+                    continue;
+                };
+                Some(layer)
+            } else {
+                None
             };
             let agreement = if postcode.forms.is_empty() {
                 0
             } else {
                 columns.postcode_agreement(local, postcode, documents, || None)?
             };
-            let street = form == FORM_STREET && layer == structured::LAYER_STREET;
+            let street = layer == Some(structured::LAYER_STREET);
             keyed.push(Keyed {
                 order: (support, form, street, agreement),
                 doc,
                 base,
-                address: layer == structured::LAYER_ADDRESS,
+                address: layer == Some(structured::LAYER_ADDRESS),
                 point: [dequantize(lon), dequantize(lat)],
             });
         }
@@ -688,7 +706,9 @@ impl StructuredSearch<'_> {
             .flatten()
             .copied();
         let mut range = structured::cell_ranges(list.len(), |at| {
-            self.documents.doc_cell(structured.list_doc(list, at))
+            structured
+                .list_cell(list, at)
+                .unwrap_or_else(|| self.documents.doc_cell(structured.list_doc(list, at)))
         });
         if uncapped
             .clone()
@@ -739,11 +759,16 @@ impl StructuredSearch<'_> {
         let mut last = None;
         for (from, to) in merged {
             for at in from..to {
-                let doc = structured.list_doc(list, at);
-                let Some([lon, lat]) = self.documents.doc_point(doc) else {
-                    continue;
+                let doc = std::cell::LazyCell::new(|| structured.list_doc(list, at));
+                let (cell, [lon, lat]) = match structured.list_cell(list, at) {
+                    Some(cell) if by_cell && cell != structured::cell(0, 0) => (cell, [0, 0]),
+                    _ => {
+                        let Some([lon, lat]) = self.documents.doc_point(*doc) else {
+                            continue;
+                        };
+                        (structured::cell(lon, lat), [lon, lat])
+                    }
                 };
-                let cell = structured::cell(lon, lat);
                 let support = if let Some((previous, support)) = last
                     && previous == cell
                 {
@@ -763,7 +788,7 @@ impl StructuredSearch<'_> {
                     support
                 };
                 if support > 0 {
-                    supported.push((doc, support));
+                    supported.push((*doc, support));
                 }
             }
         }
@@ -937,6 +962,29 @@ fn unique_hits(mut found: Vec<TextSearchHit>) -> Vec<TextSearchHit> {
 mod tests {
     use super::*;
     use crate::search::test_corpus::*;
+
+    #[test]
+    fn numbered_spots_use_only_index_columns_before_ranking() {
+        let searcher = TextSearcher::open(&*STRUCTURED).expect("searcher");
+        let search = searcher.structured_search();
+        let end = search.documents.segments.last().expect("segment").2;
+        let candidates = (0..end)
+            .map(|doc| {
+                (
+                    doc,
+                    1,
+                    if doc % 2 == 0 { FORM_EXACT } else { FORM_RANGE },
+                    false,
+                )
+            })
+            .collect();
+        let before = crate::pack::record_store::reads();
+        let spots = search
+            .spots(candidates, &QueryPostcode::default())
+            .expect("spots");
+        assert!(!spots.is_empty());
+        assert_eq!(crate::pack::record_store::reads(), before);
+    }
 
     #[test]
     fn a_structured_record_keeps_its_best_supported_spot() {
